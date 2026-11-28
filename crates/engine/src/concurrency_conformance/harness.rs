@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{CacheOpenOptions, Database, EngineError};
+use crate::{CacheOpenOptions, Database, DurableLocalOpenOptions, EngineError};
 
 /// What an operation reports, normalized so two runs of the same history
 /// compare equal: commit versions, timestamps and hashes are left out.
@@ -68,10 +68,52 @@ impl Verdict {
     }
 }
 
-pub(super) fn open_cache_database() -> Database {
-    Database::open_cache(CacheOpenOptions::new())
-        .expect("cache open succeeds")
-        .into_database()
+/// Where a run's database lives. Durable mode commits through the WAL, the
+/// group-commit path and the durable publish, which cache mode skips, so the
+/// same contract is held against both commit paths.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Mode {
+    Cache,
+    Durable,
+}
+
+/// One run's database. A durable one lives in its own directory, closed
+/// before the directory is removed.
+pub(super) struct RunDatabase {
+    pub(super) database: Database,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl RunDatabase {
+    pub(super) fn open(mode: Mode) -> Self {
+        match mode {
+            Mode::Cache => Self {
+                database: Database::open_cache(CacheOpenOptions::new())
+                    .expect("cache open succeeds")
+                    .into_database(),
+                _dir: None,
+            },
+            Mode::Durable => {
+                let dir = tempfile::tempdir().expect("a run directory");
+                let database = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
+                    .expect("durable open succeeds")
+                    .into_database();
+                Self {
+                    database,
+                    _dir: Some(dir),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RunDatabase {
+    fn drop(&mut self) {
+        // Closing stops the database's work before its directory goes. A
+        // failed close has nothing left to protect: the run's answers are
+        // already taken and the directory is removed next.
+        let _ = self.database.close();
+    }
 }
 
 /// An operation's answer: what `ok` makes of a success, or the error's code.
@@ -83,14 +125,20 @@ pub(super) fn answer<T>(result: Result<T, EngineError>, ok: impl FnOnce(T) -> An
 }
 
 /// Runs `first` then `second` from the seed, and counts `first`'s calls.
-fn run_serial(catalog: &Catalog, first: &Op, second: &Op) -> (Outcome, (u64, u64, u64)) {
-    let mut database = open_cache_database();
-    (catalog.seed)(&mut database);
+fn run_serial(
+    catalog: &Catalog,
+    first: &Op,
+    second: &Op,
+    mode: Mode,
+) -> (Outcome, (u64, u64, u64)) {
+    let mut run = RunDatabase::open(mode);
+    let database = &mut run.database;
+    (catalog.seed)(database);
     let before = database.persistence_calls_for_test();
-    let first_answer = (first.run)(&database);
+    let first_answer = (first.run)(database);
     let after = database.persistence_calls_for_test();
-    let second_answer = (second.run)(&database);
-    let state = (catalog.digest)(&mut database);
+    let second_answer = (second.run)(database);
+    let state = (catalog.digest)(database);
     (
         Outcome {
             first: first_answer,
@@ -132,11 +180,18 @@ const STUCK: Duration = Duration::from_secs(30);
 /// Runs `first` held at `window`, runs `second` to completion (or until it
 /// queues behind `first`'s branch writer), then resumes `first`. `None` when `first`
 /// never reaches the window.
-fn run_interleaved(catalog: &Catalog, first: &Op, second: &Op, window: Window) -> Option<Outcome> {
-    let mut database = open_cache_database();
-    (catalog.seed)(&mut database);
-    let (paused, resume) = arm(&database, window);
-    let shared = &database;
+fn run_interleaved(
+    catalog: &Catalog,
+    first: &Op,
+    second: &Op,
+    window: Window,
+    mode: Mode,
+) -> Option<Outcome> {
+    let mut run = RunDatabase::open(mode);
+    let database = &mut run.database;
+    (catalog.seed)(database);
+    let (paused, resume) = arm(database, window);
+    let shared = &*database;
     let answers = std::thread::scope(|scope| {
         // Owned by the scope, so a panic below drops the resume handle and the
         // held operation runs on instead of waiting forever.
@@ -174,7 +229,7 @@ fn run_interleaved(catalog: &Catalog, first: &Op, second: &Op, window: Window) -
         let second_answer = racing.join().expect("the racing operation does not panic");
         Some((first_answer, second_answer))
     })?;
-    let state = (catalog.digest)(&mut database);
+    let state = (catalog.digest)(database);
     Some(Outcome {
         first: answers.0,
         second: answers.1,
@@ -184,10 +239,10 @@ fn run_interleaved(catalog: &Catalog, first: &Op, second: &Op, window: Window) -
 
 /// Checks the ordered pair `(first, second)`: at every window of `first`,
 /// the outcome must equal one of the two serial orders.
-pub(super) fn check(catalog: &Catalog, first: &Op, second: &Op) -> Verdict {
+pub(super) fn check(catalog: &Catalog, first: &Op, second: &Op, mode: Mode) -> Verdict {
     let scenario = scenario_name(first, second);
-    let (first_then_second, (reads, scans, commits)) = run_serial(catalog, first, second);
-    let (second_then_first, _) = run_serial(catalog, second, first);
+    let (first_then_second, (reads, scans, commits)) = run_serial(catalog, first, second, mode);
+    let (second_then_first, _) = run_serial(catalog, second, first, mode);
     // Order the reverse run's answers by operation, not by who ran first.
     let second_then_first = Outcome {
         first: second_then_first.second,
@@ -201,7 +256,7 @@ pub(super) fn check(catalog: &Catalog, first: &Op, second: &Op) -> Verdict {
         .collect::<Vec<_>>();
     let mut checked = 0;
     for window in windows {
-        let Some(outcome) = run_interleaved(catalog, first, second, window) else {
+        let Some(outcome) = run_interleaved(catalog, first, second, window, mode) else {
             continue;
         };
         checked += 1;
@@ -226,11 +281,11 @@ pub(super) fn scenario_name(first: &Op, second: &Op) -> String {
 
 /// Every ordered pair of a catalog's operations, the same operation twice
 /// included.
-pub(super) fn check_catalog(catalog: &Catalog) -> Vec<Verdict> {
+pub(super) fn check_catalog(catalog: &Catalog, mode: Mode) -> Vec<Verdict> {
     let mut verdicts = Vec::new();
     for first in catalog.ops {
         for second in catalog.ops {
-            verdicts.push(check(catalog, first, second));
+            verdicts.push(check(catalog, first, second, mode));
         }
     }
     verdicts

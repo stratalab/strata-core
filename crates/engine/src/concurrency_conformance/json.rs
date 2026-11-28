@@ -1,5 +1,7 @@
 //! JSON operations on one space: a document `d` with an indexed field, a
-//! document `e` that does not exist yet, and one secondary index.
+//! document `e` that does not exist yet, one secondary index, and a full raw
+//! page of deleted documents between `d` and `e`, so a paged read of both
+//! refills past its tombstones and takes more than one scan.
 
 use serde_json::{json, Value};
 
@@ -47,6 +49,20 @@ fn seed(database: &mut Database) {
     service
         .create(doc("d"), value(json!({ "a": 1, "b": { "c": 2 } })))
         .expect("seed d");
+    service
+        .batch_set_or_create(
+            deleted().map(|id| JsonSetEntry::new(id, JsonPath::root(), value(json!({})))),
+        )
+        .expect("seed the documents to delete");
+    service
+        .batch_delete(deleted())
+        .expect("seed the tombstones");
+}
+
+/// Deleted documents between `d` and `e`: one full minimum raw page
+/// (`JSON_LIST_RAW_PAGE_MIN`).
+fn deleted() -> impl Iterator<Item = JsonDocumentId> {
+    (0..64).map(|index| doc(&format!("d{index:02}")))
 }
 
 fn write(result: Result<crate::JsonWriteOutcome, crate::EngineError>) -> Answer {
@@ -165,6 +181,21 @@ fn digest(database: &mut Database) -> Answer {
     json!({ "documents": documents, "indexes": indexes, "index_entries": entries })
 }
 
+/// A two-row page: its first raw scan is `d` and tombstones, so `e` comes
+/// from a refill (#3759).
+fn scan_2(database: &Database) -> Answer {
+    answer(json_service(database).scan(None, Some(2)), |rows| {
+        json!(rows
+            .iter()
+            .map(|row| json!({
+                "id": row.document_id().as_str(),
+                "value": row.value().as_inner(),
+                "document_version": row.document_version(),
+            }))
+            .collect::<Vec<_>>())
+    })
+}
+
 fn batch_exists_d_e(database: &Database) -> Answer {
     answer(
         json_service(database).batch_exists(&[doc("d"), doc("e")]),
@@ -235,6 +266,11 @@ pub(super) const CATALOG: Catalog = Catalog {
             label: "read json.batch_exists(d, e)",
             command: "json.batch_exists",
             run: batch_exists_d_e,
+        },
+        Op {
+            label: "read json.scan(2)",
+            command: "json.scan",
+            run: scan_2,
         },
     ],
     digest,
