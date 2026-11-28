@@ -14,7 +14,7 @@ use crate::diagnostics::EngineError;
 use crate::persistence::{
     decode_event_key_sequence, encode_event_key, encode_event_meta_key, encode_event_space_prefix,
     encode_event_type_index_key, encode_event_type_index_space_prefix, BranchWriter, CommitPlan,
-    OrderedTextScan, PersistenceReadRow, ReadSelector, RowAddress, RowClass, RowMutation,
+    OrderedTextScan, PersistenceReadRow, ReadSelector, RowAddress, RowClass, RowMutation, RowReads,
     StoragePersistence,
 };
 
@@ -32,6 +32,9 @@ const TYPE_INDEX_VALUE: &[u8] = b"\x01";
 /// Service for event log operations.
 pub struct EventService<'a> {
     persistence: &'a StoragePersistence,
+    /// Where this service's reads are answered: live, or one read view
+    /// while a read operation runs (#3782).
+    reads: RowReads<'a>,
     control: &'a ControlPlane,
     branch: BranchName,
     space: ProductSpace,
@@ -46,10 +49,34 @@ impl<'a> EventService<'a> {
     ) -> Self {
         Self {
             persistence,
+            reads: RowReads::Live(persistence),
             control,
             branch,
             space,
         }
+    }
+
+    /// Runs the read operation `read` against one read view of this
+    /// service's branch, so every read it makes answers from one snapshot
+    /// and a commit that lands while it runs is visible to all of it or to
+    /// none of it (#3782). A read running in a view never opens another.
+    fn in_one_view<T>(
+        &mut self,
+        read: impl FnOnce(&mut EventService<'_>) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        debug_assert!(
+            matches!(self.reads, RowReads::Live(_)),
+            "a read operation opens one view; a read running in a view does not open another"
+        );
+        let record = self.branch_record()?;
+        let view = self.persistence.read_view(record.storage_branch_id())?;
+        read(&mut EventService {
+            persistence: self.persistence,
+            reads: RowReads::View(&view),
+            control: self.control,
+            branch: self.branch.clone(),
+            space: self.space.clone(),
+        })
     }
 
     /// Appends one event to the log.
@@ -316,6 +343,22 @@ impl<'a> EventService<'a> {
         if limit == Some(0) {
             return Ok(EventRangePage::new(Vec::new(), false, None));
         }
+        // The log's length and the events below it come from one snapshot
+        // (#3782): a forced space delete restarts the sequence counter, so a
+        // length from one log must never bound pages read from another.
+        self.in_one_view(|reader| {
+            reader.range_in_view(start_seq, end_seq, limit, direction, event_type)
+        })
+    }
+
+    fn range_in_view(
+        &mut self,
+        start_seq: EventSequence,
+        end_seq: Option<EventSequence>,
+        limit: Option<usize>,
+        direction: EventRangeDirection,
+        event_type: Option<&EventType>,
+    ) -> Result<EventRangePage, EngineError> {
         let record = self.branch_record()?;
         let latest_len = self.latest_event_count(&record)?;
         let events = match direction {
@@ -392,6 +435,14 @@ impl<'a> EventService<'a> {
 
     /// Lists latest event types.
     pub fn list_types(&mut self) -> Result<EventTypeList, EngineError> {
+        // One seek per distinct type, all from one snapshot (#3783).
+        // The method path clippy suggests is not general enough: its service
+        // lifetime is the impl's, and `in_one_view` hands over a shorter one.
+        #[allow(clippy::redundant_closure_for_method_calls)]
+        self.in_one_view(|reader| reader.list_types_in_view())
+    }
+
+    fn list_types_in_view(&mut self) -> Result<EventTypeList, EngineError> {
         let record = self.branch_record()?;
         let event_types = self.indexed_types(&record, ReadSelector::Latest)?;
         Ok(EventTypeList::new(event_types))
@@ -446,6 +497,15 @@ impl<'a> EventService<'a> {
 
     /// Verifies visible event density and hash linkage.
     pub fn verify_chain(&mut self) -> Result<EventChainVerification, EngineError> {
+        // The metadata and the events it counts come from one snapshot, so an
+        // append that commits mid-check is in both or in neither (#3783).
+        // The method path clippy suggests is not general enough: its service
+        // lifetime is the impl's, and `in_one_view` hands over a shorter one.
+        #[allow(clippy::redundant_closure_for_method_calls)]
+        self.in_one_view(|reader| reader.verify_chain_in_view())
+    }
+
+    fn verify_chain_in_view(&mut self) -> Result<EventChainVerification, EngineError> {
         let record = self.branch_record()?;
         let metadata = self.read_metadata(&record, ReadSelector::Latest)?;
         let rows = self
@@ -463,7 +523,7 @@ impl<'a> EventService<'a> {
     ) -> Result<Option<EventVersionedRecord>, EngineError> {
         let record = self.branch_record()?;
         let address = self.event_address(&record, sequence);
-        let Some(row) = self.persistence.read_row(address, selector)? else {
+        let Some(row) = self.reads.read_row(address, selector)? else {
             return Ok(None);
         };
         // A tombstoned event row (e.g. from a forced space delete) is an absence,
@@ -517,7 +577,7 @@ impl<'a> EventService<'a> {
         selector: ReadSelector,
         limit: Option<usize>,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix(
+        self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::Event,
             encode_event_space_prefix(&self.space),
@@ -538,7 +598,7 @@ impl<'a> EventService<'a> {
         let upper = encode_event_key(&self.space, EventSequence::new(end));
         let mut events = Vec::new();
         while current < upper {
-            let rows = self.persistence.scan_range(
+            let rows = self.reads.scan_range(
                 record.storage_branch_id(),
                 RowClass::Event,
                 Some(current.clone()),
@@ -576,7 +636,7 @@ impl<'a> EventService<'a> {
         selector: ReadSelector,
     ) -> Result<EventLogMetadata, EngineError> {
         let address = self.metadata_address(record);
-        Self::metadata_from_row(self.persistence.read_row(address, selector)?.as_ref())
+        Self::metadata_from_row(self.reads.read_row(address, selector)?.as_ref())
     }
 
     /// The metadata a stored row holds: the empty log's when there is no
@@ -628,7 +688,7 @@ impl<'a> EventService<'a> {
     ) -> Result<Vec<EventType>, EngineError> {
         const PAGE: usize = 256;
         let scan = OrderedTextScan::new(
-            self.persistence,
+            self.reads,
             record.storage_branch_id(),
             RowClass::EventIndex,
             encode_event_type_index_space_prefix(&self.space),

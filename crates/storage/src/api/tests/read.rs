@@ -2239,7 +2239,7 @@ fn prefix_request(prefix: &[u8], bound: ReadBound) -> PrefixScanReadRequest {
 }
 
 #[test]
-fn scan_snapshot_answers_each_scan_as_scan_prefix_does() {
+fn read_snapshot_answers_each_scan_as_scan_prefix_does() {
     // #3758: a snapshot is a set of prefix scans over one loaded view; each
     // answer must be exactly what a lone `scan_prefix` returns: latest,
     // version-pinned, timestamp-pinned, limited and after-version scans
@@ -2267,7 +2267,7 @@ fn scan_snapshot_answers_each_scan_as_scan_prefix_does() {
         prefix_request(b"missing:", ReadBound::Latest),
     ];
 
-    let snapshot = runtime.scan_snapshot(branch()).expect("the snapshot loads");
+    let snapshot = runtime.read_snapshot(branch()).expect("the snapshot loads");
     for (index, request) in requests.iter().enumerate() {
         let from_snapshot = snapshot.scan_prefix(request).expect("snapshot scan");
         let single = runtime.scan_prefix(request).expect("single scan");
@@ -2295,15 +2295,100 @@ fn scan_snapshot_answers_each_scan_as_scan_prefix_does() {
         .is_empty());
 }
 
+fn range_request(start: &[u8], end: &[u8], bound: ReadBound) -> ScanReadRequest {
+    ScanReadRequest::new(
+        branch(),
+        engine_space(),
+        ScanRange::new(Some(api_key(start)), Some(api_key(end))).expect("valid range"),
+        bound,
+        None,
+    )
+}
+
 #[test]
-fn scan_snapshot_answers_from_the_view_loaded_when_it_was_taken() {
+fn read_snapshot_answers_each_point_read_and_range_scan_as_the_lone_reads_do() {
+    // #3782: a read snapshot also serves point reads and range scans, and
+    // each answer must be exactly what the lone `read_point` or `scan_range`
+    // returns: overwritten, tombstoned, absent, version- and timestamp-pinned
+    // and limited reads alike.
+    let mut runtime = open_runtime();
+    let first = commit_put(&mut runtime, b"node:a", b"one", 10);
+    commit_put(&mut runtime, b"node:b", b"bee", 20);
+    commit_put(&mut runtime, b"node:a", b"two", 30);
+    commit_delete(&mut runtime, b"node:b", 40);
+    let points = [
+        point_request(b"node:a", ReadBound::Latest),
+        point_request(b"node:b", ReadBound::Latest),
+        point_request(b"node:z", ReadBound::Latest),
+        point_request(b"node:a", ReadBound::AtVersion(first.commit_version())),
+        point_request(b"node:a", ReadBound::AtTimestamp(first.commit_timestamp())),
+    ];
+    let ranges = [
+        range_request(b"node:", b"node;", ReadBound::Latest),
+        range_request(
+            b"node:",
+            b"node;",
+            ReadBound::AtVersion(first.commit_version()),
+        ),
+        range_request(
+            b"node:",
+            b"node;",
+            ReadBound::AtTimestamp(first.commit_timestamp()),
+        ),
+        ScanReadRequest::new(
+            branch(),
+            engine_space(),
+            ScanRange::new(Some(api_key(b"node:")), None).expect("valid range"),
+            ReadBound::Latest,
+            Some(ReadLimit::new(1).expect("valid limit")),
+        ),
+        range_request(b"edge:", b"edge;", ReadBound::Latest),
+    ];
+
+    let snapshot = runtime.read_snapshot(branch()).expect("the snapshot loads");
+    for (index, request) in points.iter().enumerate() {
+        let from_snapshot = snapshot.read_point(request).expect("snapshot read");
+        let single = runtime.read_point(request).expect("single read");
+        assert_eq!(from_snapshot.row(), single.row(), "point {index}");
+    }
+    for (index, request) in ranges.iter().enumerate() {
+        let from_snapshot = snapshot.scan_range(request).expect("snapshot scan");
+        let single = runtime.scan_range(request).expect("single scan");
+        assert_eq!(from_snapshot, single, "range {index}");
+    }
+    // The oracle is not vacuous: the answers differ as the history says.
+    let latest = snapshot.read_point(&points[0]).expect("latest a");
+    assert_eq!(read_value(latest.row().expect("a")), b"two");
+    let deleted = snapshot.read_point(&points[1]).expect("deleted b");
+    assert!(deleted.row().expect("b tombstone").is_tombstone());
+    assert!(snapshot
+        .read_point(&points[2])
+        .expect("missing")
+        .row()
+        .is_none());
+    let pinned = snapshot.read_point(&points[3]).expect("pinned a");
+    assert_eq!(read_value(pinned.row().expect("a")), b"one");
+    let pinned_range = snapshot.scan_range(&ranges[1]).expect("pinned range");
+    assert_eq!(read_value(&pinned_range.rows()[0]), b"one");
+    assert_eq!(
+        snapshot
+            .scan_range(&ranges[3])
+            .expect("limited")
+            .rows()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn read_snapshot_answers_from_the_view_loaded_when_it_was_taken() {
     // #3758: the mechanism itself. Every scan comes from the snapshot loaded
     // when it was taken, so a commit that lands between two scans is visible
     // to neither.
     let mut runtime = open_runtime();
     commit_put(&mut runtime, b"node:a", b"a", 10);
 
-    let snapshot = runtime.scan_snapshot(branch()).expect("the snapshot loads");
+    let snapshot = runtime.read_snapshot(branch()).expect("the snapshot loads");
     let nodes = snapshot
         .scan_prefix(&prefix_request(b"node:", ReadBound::Latest))
         .expect("node scan");
@@ -2327,6 +2412,23 @@ fn scan_snapshot_answers_from_the_view_loaded_when_it_was_taken() {
         "a commit between two scans is not visible to the second"
     );
     assert_eq!(nodes_again, nodes, "the snapshot answers one frontier");
+    assert!(
+        snapshot
+            .read_point(&point_request(b"node:b", ReadBound::Latest))
+            .expect("point read")
+            .row()
+            .is_none(),
+        "a point read after the commits answers from the snapshot too"
+    );
+    assert_eq!(
+        snapshot
+            .scan_range(&range_request(b"node:", b"node;", ReadBound::Latest))
+            .expect("range scan")
+            .rows()
+            .len(),
+        1,
+        "a range scan after the commits answers from the snapshot too"
+    );
     // Direction control: a scan that begins after the commits sees them.
     let fresh = runtime
         .scan_prefix(&prefix_request(b"edge:", ReadBound::Latest))
@@ -2335,11 +2437,11 @@ fn scan_snapshot_answers_from_the_view_loaded_when_it_was_taken() {
 }
 
 #[test]
-fn scan_snapshot_refuses_another_branch_a_missing_branch_and_a_closed_runtime() {
+fn read_snapshot_refuses_another_branch_a_missing_branch_and_a_closed_runtime() {
     let mut runtime = open_runtime();
     commit_put(&mut runtime, b"node:a", b"a", 10);
     {
-        let snapshot = runtime.scan_snapshot(branch()).expect("the snapshot loads");
+        let snapshot = runtime.read_snapshot(branch()).expect("the snapshot loads");
         let error = snapshot
             .scan_prefix(&PrefixScanReadRequest::new(
                 other_branch(),
@@ -2351,6 +2453,24 @@ fn scan_snapshot_refuses_another_branch_a_missing_branch_and_a_closed_runtime() 
             .expect_err("a snapshot reads one branch");
         assert_eq!(error.class(), StorageApiErrorClass::InvalidArgument);
         assert_eq!(error.code(), "invalid_argument.storage_api.argument");
+        let point = snapshot
+            .read_point(&point_request_for(
+                other_branch(),
+                b"node:a",
+                ReadBound::Latest,
+            ))
+            .expect_err("a snapshot point read reads one branch");
+        assert_eq!(point.code(), "invalid_argument.storage_api.argument");
+        let range = snapshot
+            .scan_range(&ScanReadRequest::new(
+                other_branch(),
+                engine_space(),
+                ScanRange::new(Some(api_key(b"node:")), None).expect("valid range"),
+                ReadBound::Latest,
+                None,
+            ))
+            .expect_err("a snapshot range scan reads one branch");
+        assert_eq!(range.code(), "invalid_argument.storage_api.argument");
     }
 
     let single = runtime
@@ -2362,14 +2482,14 @@ fn scan_snapshot_refuses_another_branch_a_missing_branch_and_a_closed_runtime() 
             None,
         ))
         .expect_err("a missing branch fails a single scan");
-    let Err(missing) = runtime.scan_snapshot(other_branch()) else {
+    let Err(missing) = runtime.read_snapshot(other_branch()) else {
         panic!("a missing branch has no snapshot");
     };
     assert_eq!(missing.class(), single.class());
     assert_eq!(missing.code(), single.code());
 
     runtime.close().expect("close the runtime");
-    let Err(closed) = runtime.scan_snapshot(branch()) else {
+    let Err(closed) = runtime.read_snapshot(branch()) else {
         panic!("a closed runtime has no snapshot");
     };
     assert_eq!(closed.code(), "failed_precondition.storage_api.state");

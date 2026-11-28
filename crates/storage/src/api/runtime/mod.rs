@@ -100,13 +100,13 @@ use background::{
 };
 
 use data::{
-    before_timeline_error, cap_bound_at_visible, flush_request_for_boundary, map_api_commit_batch,
-    map_commit_summary, map_immutable_sources, map_scan_rows, map_storage_space, outside_timeline,
-    physical_key, read_point_in_view, read_row_from_storage, require_version_retained,
-    resolve_read_bound, timeline_committed_at_for_versions, timeline_proves_branch_birth,
+    before_timeline_error, flush_request_for_boundary, map_api_commit_batch, map_commit_summary,
+    map_immutable_sources, map_storage_space, outside_timeline, physical_key, read_point_in_view,
+    read_row_from_storage, require_version_retained, resolve_read_bound, scan_range_bounds,
+    scan_range_in_view, timeline_committed_at_for_versions, timeline_proves_branch_birth,
     timeline_resolve_wall_clock, timeline_view_or_index,
 };
-pub use data::{BranchScanSnapshot, PointBatchRead};
+pub use data::{BranchReadSnapshot, PointBatchRead};
 use diagnostics::{
     branch_for_diagnostics_scope, branch_generation_or_default, current_visible,
     diagnostics_mode_from_plan, diagnostics_pressure_report, diagnostics_source_layout_report,
@@ -1599,16 +1599,16 @@ impl<'a> StorageRuntime<'a> {
         request: &PrefixScanReadRequest,
     ) -> StorageApiResult<ScanReadOutcome> {
         // One path for every prefix scan: a lone scan is a snapshot of one.
-        self.scan_snapshot(request.branch_id())?
+        self.read_snapshot(request.branch_id())?
             .scan_prefix(request)
     }
 
-    /// Loads `branch_id`'s published snapshot once, for a read made of
-    /// several prefix scans that must answer from one frontier (#3758). The
-    /// visible frontier is loaded before the snapshot, as every off-lock
+    /// Loads `branch_id`'s published snapshot once, for a read operation made
+    /// of several reads that must answer from one frontier (#3758, #3782).
+    /// The visible frontier is loaded before the snapshot, as every off-lock
     /// read loads them (V before S, DUR-001).
-    pub fn scan_snapshot(&self, branch_id: BranchId) -> StorageApiResult<BranchScanSnapshot<'_>> {
-        Ok(BranchScanSnapshot::new(
+    pub fn read_snapshot(&self, branch_id: BranchId) -> StorageApiResult<BranchReadSnapshot<'_>> {
+        Ok(BranchReadSnapshot::new(
             branch_id,
             self.load_published_snapshot(branch_id)?,
         ))
@@ -1616,64 +1616,10 @@ impl<'a> StorageRuntime<'a> {
 
     pub fn scan_range(&self, request: &ScanReadRequest) -> StorageApiResult<ScanReadOutcome> {
         let bounds_timer = perf_trace::start_timer();
-        let storage_space = map_storage_space(request.storage_space())?;
-        let bounds = BranchScanBounds::range(
-            request.branch_id(),
-            API_PHYSICAL_SPACE,
-            storage_space,
-            request
-                .range()
-                .start()
-                .map_or(BranchUserKeyBound::Unbounded, |key| {
-                    BranchUserKeyBound::included(key.as_bytes())
-                }),
-            request
-                .range()
-                .end()
-                .map_or(BranchUserKeyBound::Unbounded, |key| {
-                    BranchUserKeyBound::excluded(key.as_bytes())
-                }),
-        )
-        .map_err(branch_error)?;
+        let bounds = scan_range_bounds(request)?;
         perf_trace::record_api_scan_bounds_elapsed(bounds_timer);
         let (visible, view) = self.load_published_snapshot(request.branch_id())?;
-        if matches!(request.bound(), ReadBound::Latest) {
-            let scan_timer = perf_trace::start_timer();
-            let rows = view
-                .scan_including_tombstones_visible(
-                    &bounds,
-                    BranchReadBound::at_version(CommitVersion::new(visible)),
-                    request.limit().map(ReadLimit::get),
-                )
-                .map_err(branch_error)?;
-            perf_trace::record_api_scan_runtime_elapsed(scan_timer);
-            let map_timer = perf_trace::start_timer();
-            let outcome = map_scan_rows(
-                rows.iter().map(crate::branch::read::BranchHistoryRow::row),
-                request.limit(),
-                None,
-            );
-            perf_trace::record_api_scan_map_elapsed(map_timer);
-            return outcome;
-        }
-
-        let resolved = resolve_read_bound(&view, request.bound())?;
-        let capped = cap_bound_at_visible(resolved.branch_bound, visible);
-        // #3560: the limit bounds the branch scan, not just the mapping (see `scan_prefix`).
-        let rows = view
-            .scan_including_tombstones_limited(
-                &bounds,
-                capped,
-                None,
-                request.limit().map(ReadLimit::get),
-                resolved.selected_timestamp,
-            )
-            .map_err(branch_error)?;
-        map_scan_rows(
-            rows.iter().map(crate::branch::read::BranchHistoryRow::row),
-            request.limit(),
-            resolved.selected_timestamp,
-        )
+        scan_range_in_view(&view, visible, request, &bounds)
     }
 
     pub fn scan_immutable_sources(

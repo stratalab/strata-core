@@ -44,7 +44,8 @@ branches, admin}` take `&mut self`, and the executor and IPC serialize every req
 the races below reach only embedded callers sharing a `&Database`.
 
 Notation: `L` = `ReadSelector::Latest`. Each storage call loads its own snapshot unless
-marked **[1 snap]** (`read_rows` / `read_points` / `scan_snapshot`).
+marked **[1 snap]** (`read_rows` / `read_points` / `scan_snapshot`, since renamed
+`read_snapshot`).
 
 ## KV + JSON (52 public methods traced)
 

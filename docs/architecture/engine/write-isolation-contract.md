@@ -142,8 +142,8 @@ distinct KV keys):
 | Slice | Content | Ledger effect |
 |---|---|---|
 | C1 | The branch writer guard + `begin_write` / `BranchWriter`. `commit` takes `&BranchWriter`, and every write method acquires its branch once at its public boundary and passes the guard down (no re-entry). The compiler finds every site. Events fold #3780 in: the guard replaces its per-log turn, and the condition and retry are dropped. The harness learns to detect a writer queued on the guard. ACID-008 is rewritten as "a write holds its branch's writer from its first read to its last commit", since the mechanism it described is gone. | **−238** (every writer gap) |
-| C2 | Read views (`read_view(branch)`: one snapshot, point reads and scans), and multi-read readers moved onto them: kv / json `batch_exists`, paged scans, event `verify_chain` / `list_types`, graph readers | **−12** |
-| C3 | Extend ACID-008 with the read rule: "a read answers from one snapshot". Harness in durable mode. Randomized linearizability checker (A3) as the nightly net. Close #3776–#3783 and #3774. | ledger **empty** |
+| C2 | Read views (`read_view(branch)`: one snapshot, point reads and scans), and multi-read readers moved onto them: kv / json `batch_exists`, paged scans, event `verify_chain` / `list_types`, graph readers. Each `&self` service reads through a `RowReads` field, live or one view, and runs a multi-read public read in `in_one_view`; `batch_exists` reads its batch with `read_rows`, as `batch_get` does. ACID-008 gains the read rule here rather than in C3, since this is the slice that makes it true. Vector readers stay off views while `Database::vector` is `&mut` (#3787). | **−12**: ledger **empty** |
+| C3 | Harness in durable mode. Randomized linearizability checker (A3) as the nightly net. Close #3782. | stays empty |
 
 C1 is one mechanical, compiler-driven change: `commit` gains a parameter, and every
 write site acquires the guard. It replaces the first draft's eight family-by-family PRs.

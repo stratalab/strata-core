@@ -637,10 +637,50 @@ fn kv_read_shapes_do_not_devolve_to_point_or_write_loops() {
     assert!(sample.contains(".scan_prefix("));
     assert!(!sample.contains(".read_row("));
 
-    let page = function_body(&text, "fn scan_keys_after_cursor");
+    // A page refills past tombstones with several range scans, so it runs in
+    // one read view and every refill answers from one snapshot (#3782, #3759).
+    let wrapper = function_body(&text, "fn scan_keys_after_cursor(");
+    assert!(wrapper.contains("self.in_one_view("));
+    let page = function_body(&text, "fn scan_keys_after_cursor_in_view(");
     assert!(page.contains(".scan_range("));
     assert!(page.contains("saturating_add(1)"));
     assert!(!page.contains(".persistence.scan_prefix("));
+}
+
+/// ACID-008's read rule, the part a text check can hold: the `&self`
+/// capability services make every point read and scan through their
+/// `reads` (live, or one read view while a read operation runs), never on
+/// `persistence` directly, so a read operation's body cannot step outside
+/// its view (#3782). Their reads on `persistence` are `read_rows` and
+/// history reads, each one snapshot by construction.
+#[test]
+fn capability_service_reads_go_through_their_row_reads() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("data");
+    for capability in ["kv", "json", "event", "graph"] {
+        let path = data.join(capability).join("service.rs");
+        let text: String = fs::read_to_string(&path)
+            .expect("read service source")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            text.contains(".reads.read_row(") || text.contains(".reads.scan_"),
+            "{capability} reads through `reads`"
+        );
+        for direct in [
+            ".persistence.read(",
+            ".persistence.read_row(",
+            ".persistence.scan_prefix(",
+            ".persistence.scan_range(",
+        ] {
+            assert!(
+                !text.contains(direct),
+                "{capability} reads `{direct}` outside its `reads`"
+            );
+        }
+    }
 }
 
 #[test]
