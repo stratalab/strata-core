@@ -21,9 +21,15 @@
 //! shrink. A new counterexample fails the suite, and so does a listed
 //! scenario that has become serializable: delete its entry.
 //!
+//! It runs in cache mode on every PR, and the event family in durable mode
+//! too. Every family's durable run, and a deep soak of the randomized
+//! linearizability checker ([`checker`]), are nightly (`--ignored`): a
+//! durable run opens one database per window, about 24 minutes for all five.
+//!
 //! The harness lives in the crate, not under `tests/`, so the test-only
 //! hooks it pauses on are built under default features.
 
+mod checker;
 mod event;
 mod graph;
 mod harness;
@@ -35,7 +41,7 @@ mod spaces;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use harness::{check_catalog, Catalog, Verdict};
+use harness::{check_catalog, Catalog, Mode, Verdict};
 
 /// Every catalog the harness runs.
 const CATALOGS: &[&Catalog] = &[
@@ -48,8 +54,8 @@ const CATALOGS: &[&Catalog] = &[
 
 /// Holds `catalog` to the ledger: every red pair is listed, and every
 /// listed pair of this catalog is still red.
-fn assert_catalog_matches_ledger(catalog: &Catalog) {
-    let verdicts = check_catalog(catalog);
+fn assert_catalog_matches_ledger(catalog: &Catalog, mode: Mode) {
+    let verdicts = check_catalog(catalog, mode);
     // A by-contract pair is known with issue 0: expected red, not a gap.
     let known = ledger::KNOWN_GAPS
         .iter()
@@ -72,7 +78,7 @@ fn assert_catalog_matches_ledger(catalog: &Catalog) {
             _ => {}
         }
     }
-    eprintln!("{}", report(catalog, &verdicts, &known));
+    eprintln!("{}", report(catalog, mode, &verdicts, &known));
     let mut failures = String::new();
     for verdict in &unexpected {
         let (window, outcome, forward, reverse) = verdict
@@ -96,14 +102,23 @@ fn assert_catalog_matches_ledger(catalog: &Catalog) {
     }
     assert!(
         failures.is_empty(),
-        "{} conformance:{failures}",
+        "{} conformance ({mode:?}):{failures}",
         catalog.family
     );
 }
 
 /// The family's matrix: one line per ordered pair.
-fn report(catalog: &Catalog, verdicts: &[Verdict], known: &BTreeMap<&str, u32>) -> String {
-    let mut lines = vec![format!("== {} ({} pairs)", catalog.family, verdicts.len())];
+fn report(
+    catalog: &Catalog,
+    mode: Mode,
+    verdicts: &[Verdict],
+    known: &BTreeMap<&str, u32>,
+) -> String {
+    let mut lines = vec![format!(
+        "== {} ({mode:?}, {} pairs)",
+        catalog.family,
+        verdicts.len()
+    )];
     for verdict in verdicts {
         let mark = match (
             verdict.is_serializable(),
@@ -128,27 +143,90 @@ fn report(catalog: &Catalog, verdicts: &[Verdict], known: &BTreeMap<&str, u32>) 
 
 #[test]
 fn kv_operations_are_serializable_or_known_gaps() {
-    assert_catalog_matches_ledger(&kv::CATALOG);
+    assert_catalog_matches_ledger(&kv::CATALOG, Mode::Cache);
 }
 
 #[test]
 fn json_operations_are_serializable_or_known_gaps() {
-    assert_catalog_matches_ledger(&json::CATALOG);
+    assert_catalog_matches_ledger(&json::CATALOG, Mode::Cache);
 }
 
 #[test]
 fn event_operations_are_serializable_or_known_gaps() {
-    assert_catalog_matches_ledger(&event::CATALOG);
+    assert_catalog_matches_ledger(&event::CATALOG, Mode::Cache);
 }
 
 #[test]
 fn graph_operations_are_serializable_or_known_gaps() {
-    assert_catalog_matches_ledger(&graph::CATALOG);
+    assert_catalog_matches_ledger(&graph::CATALOG, Mode::Cache);
 }
 
 #[test]
 fn first_writes_to_new_spaces_are_serializable_or_known_gaps() {
-    assert_catalog_matches_ledger(&spaces::CATALOG);
+    assert_catalog_matches_ledger(&spaces::CATALOG, Mode::Cache);
+}
+
+#[test]
+#[ignore = "nightly: a durable run opens one database per window"]
+fn kv_operations_are_serializable_or_known_gaps_in_durable_mode() {
+    assert_catalog_matches_ledger(&kv::CATALOG, Mode::Durable);
+}
+
+#[test]
+#[ignore = "nightly: a durable run opens one database per window"]
+fn json_operations_are_serializable_or_known_gaps_in_durable_mode() {
+    assert_catalog_matches_ledger(&json::CATALOG, Mode::Durable);
+}
+
+#[test]
+fn event_operations_are_serializable_or_known_gaps_in_durable_mode() {
+    assert_catalog_matches_ledger(&event::CATALOG, Mode::Durable);
+}
+
+#[test]
+#[ignore = "nightly: a durable run opens one database per window"]
+fn graph_operations_are_serializable_or_known_gaps_in_durable_mode() {
+    assert_catalog_matches_ledger(&graph::CATALOG, Mode::Durable);
+}
+
+#[test]
+#[ignore = "nightly: a durable run opens one database per window"]
+fn first_writes_to_new_spaces_are_serializable_or_known_gaps_in_durable_mode() {
+    assert_catalog_matches_ledger(&spaces::CATALOG, Mode::Durable);
+}
+
+/// The seed the per-PR checker run generates its histories from.
+const CHECKER_SEED: u64 = 0x5EED_3782;
+
+/// A few random histories of every catalog, on every PR.
+#[test]
+fn random_histories_of_every_catalog_are_linearizable() {
+    for catalog in CATALOGS {
+        checker::check_random_histories(catalog, Mode::Cache, CHECKER_SEED, 128);
+    }
+}
+
+/// The nightly soak of the checker, in both modes.
+/// `STRATA_CONCURRENCY_HISTORIES` histories per catalog and mode (default
+/// 200), generated from `STRATA_CONCURRENCY_SEED` (default the per-PR
+/// seed); a failure names the history's seed.
+#[test]
+#[ignore = "nightly soak of the randomized linearizability checker"]
+fn random_histories_of_every_catalog_are_linearizable_soak() {
+    let knob = |name: &str, default: u64| {
+        std::env::var(name).map_or(default, |value| {
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} is a number, not {value:?}"))
+        })
+    };
+    let histories = knob("STRATA_CONCURRENCY_HISTORIES", 200);
+    let seed = knob("STRATA_CONCURRENCY_SEED", CHECKER_SEED);
+    for mode in [Mode::Cache, Mode::Durable] {
+        for catalog in CATALOGS {
+            checker::check_random_histories(catalog, mode, seed, histories);
+        }
+    }
 }
 
 /// Every ledger entry names a pair some catalog runs, so the ledger cannot

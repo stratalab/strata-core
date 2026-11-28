@@ -478,6 +478,29 @@ jobs:
   # that hit its `timeout-minutes` (#3740); the script reads the job's
   # check-run annotations (hence `checks: read`) to tell a timeout from a
   # manual cancel.
+  concurrency-conformance:
+    # #3782: the concurrency contract (writes exclusive per branch, reads
+    # from one snapshot) in the runs per-PR CI cannot afford. Every harness
+    # family in durable mode (one durable database per window: about 25
+    # minutes on a workstation), and a soak of the randomized
+    # linearizability checker in cache and durable mode. Per-PR CI runs the
+    # cache harness, the event family in durable mode, and 128 histories
+    # per catalog. The run id seeds the night's histories, and a failure
+    # names its history's seed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Authorize private git dependencies
+        run: git config --global url."https://x-access-token:${{ secrets.STRATAHUB_READ_TOKEN }}@github.com/stratalab/stratahub".insteadOf "https://github.com/stratalab/stratahub"
+      - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Durable harness and linearizability soak
+        env:
+          STRATA_CONCURRENCY_HISTORIES: "400"
+          STRATA_CONCURRENCY_SEED: ${{ github.run_id }}
+        run: cargo test --locked -p strata-engine --lib concurrency_conformance -- --ignored
+
   nightly-red-reporter:
     needs:
       - memory-safety-miri
@@ -489,6 +512,7 @@ jobs:
       - release-mode-tests
       - differential
       - catalog-reachability
+      - concurrency-conformance
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -811,8 +811,14 @@ Tests:
   for a held append and land after it, in cache and durable mode; the writer is held through
   the commit; an append to another branch is not held up;
 - the concurrency conformance harness: every ordered pair of kv, json, event, graph and
-  space-registration operations, readers held between their reads included, is serializable
-  at every window;
+  space-registration operations, readers held between their reads included (paged kv and
+  json reads among them), is serializable at every window, in cache mode and in durable
+  mode (the event family per PR, every family nightly);
+- the randomized linearizability checker (`concurrency_conformance/checker.rs`): random
+  histories of two or three threads, with random pauses at persistence calls, each explained
+  by a serial order that keeps program order and real-time precedence and replays every
+  answer and the final state (128 histories per catalog per PR; a soak in both modes
+  nightly, in the `concurrency-conformance` lane);
 - the `read_view_tests` module (`data/`): kv and json paged scans and list pages held between
   their raw scans, kv and json `batch_exists` held between their keys, and event
   `list_types` held between its probes each answer from the snapshot they began on;
