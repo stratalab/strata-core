@@ -4,32 +4,7 @@
 /// Ordered pairs `first || second` whose interleaving matches neither serial
 /// order, each with the issue that tracks it. A fix deletes entries; the
 /// suite fails on an entry that has become serializable.
-pub(super) const KNOWN_GAPS: &[(&str, u32)] = &[
-    // batch readers: 1 pairs (#3757)
-    ("read kv.batch_exists(k, j) || kv.batch_delete(k, j)", 3757),
-    // event readers: 3 pairs (#3783)
-    ("read event.verify_chain || event.append(x)", 3783),
-    ("read event.verify_chain || event.append(y)", 3783),
-    ("read event.verify_chain || event.batch_append(x, z)", 3783),
-    // graph readers: 8 pairs (#3774)
-    ("read graph.neighbors(a) || graph.delete(g, force)", 3774),
-    ("read graph.neighbors(a) || graph.node.remove(b)", 3774),
-    ("read graph.node.get(b) || graph.delete(g, force)", 3774),
-    (
-        "read graph.nodes_by_type(T) || graph.delete(g, force)",
-        3774,
-    ),
-    ("read graph.nodes_by_type(T) || graph.node.remove(b)", 3774),
-    (
-        "read graph.ontology.summary || graph.delete(g, force)",
-        3774,
-    ),
-    (
-        "read graph.ontology.summary || graph.node.add(a as V)",
-        3774,
-    ),
-    ("read graph.ontology.summary || graph.node.remove(b)", 3774),
-];
+pub(super) const KNOWN_GAPS: &[(&str, u32)] = &[];
 
 /// Ordered pairs whose interleaving matches neither serial order, but which
 /// the operation's contract allows, with the contract. They must stay red:

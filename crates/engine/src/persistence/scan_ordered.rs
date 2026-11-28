@@ -23,7 +23,7 @@ use strata_core::BranchId;
 
 use crate::diagnostics::EngineError;
 
-use super::adapter::{PersistenceReadRow, StoragePersistence};
+use super::adapter::{PersistenceReadRow, RowReads};
 use super::key::{
     exclusive_after_key, next_prefix, next_text_component, text_bucket_key, text_bucket_start,
 };
@@ -36,7 +36,9 @@ const MAX_TEXT_LEN: usize = 1024;
 /// A string-ordered view of the text component that follows `fixed_prefix`
 /// in one row class.
 pub(crate) struct OrderedTextScan<'a> {
-    persistence: &'a StoragePersistence,
+    /// Each probe and refill is its own range scan, so a page answers from
+    /// one snapshot only when these are a read view's (#3782).
+    reads: RowReads<'a>,
     branch_id: BranchId,
     row_class: RowClass,
     fixed_prefix: Vec<u8>,
@@ -49,7 +51,7 @@ pub(crate) struct OrderedTextScan<'a> {
 
 impl<'a> OrderedTextScan<'a> {
     pub(crate) const fn new(
-        persistence: &'a StoragePersistence,
+        reads: RowReads<'a>,
         branch_id: BranchId,
         row_class: RowClass,
         fixed_prefix: Vec<u8>,
@@ -57,7 +59,7 @@ impl<'a> OrderedTextScan<'a> {
         malformed_key_code: &'static str,
     ) -> Self {
         Self {
-            persistence,
+            reads,
             branch_id,
             row_class,
             fixed_prefix,
@@ -236,7 +238,7 @@ impl<'a> OrderedTextScan<'a> {
         end: Vec<u8>,
         limit: usize,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_range(
+        self.reads.scan_range(
             self.branch_id,
             self.row_class,
             Some(start),

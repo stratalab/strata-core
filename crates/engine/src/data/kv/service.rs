@@ -12,7 +12,7 @@ use crate::diagnostics::{EngineError, EngineResult};
 use crate::persistence::{
     decode_kv_key, encode_kv_key, encode_kv_key_bytes, encode_kv_space_prefix, exclusive_after_key,
     next_prefix, BranchWriter, CommitPlan, PersistenceReadRow, ReadSelector, RowAddress, RowClass,
-    RowMutation, StoragePersistence,
+    RowMutation, RowReads, StoragePersistence,
 };
 
 use super::{
@@ -26,6 +26,9 @@ const KV_SCAN_RAW_PAGE_MAX: usize = 4096;
 /// Service for byte-oriented KV operations.
 pub struct KvService<'a> {
     persistence: &'a StoragePersistence,
+    /// Where this service's reads are answered: live, or one read view
+    /// while a read operation runs (#3782).
+    reads: RowReads<'a>,
     control: &'a ControlPlane,
     branch: BranchName,
     space: ProductSpace,
@@ -40,10 +43,34 @@ impl<'a> KvService<'a> {
     ) -> Self {
         Self {
             persistence,
+            reads: RowReads::Live(persistence),
             control,
             branch,
             space,
         }
+    }
+
+    /// Runs the read operation `read` against one read view of this
+    /// service's branch, so every read it makes answers from one snapshot
+    /// and a commit that lands while it runs is visible to all of it or to
+    /// none of it (#3782). A read running in a view never opens another.
+    fn in_one_view<T>(
+        &mut self,
+        read: impl FnOnce(&mut KvService<'_>) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        debug_assert!(
+            matches!(self.reads, RowReads::Live(_)),
+            "a read operation opens one view; a read running in a view does not open another"
+        );
+        let record = self.branch_record()?;
+        let view = self.persistence.read_view(record.storage_branch_id())?;
+        read(&mut KvService {
+            persistence: self.persistence,
+            reads: RowReads::View(&view),
+            control: self.control,
+            branch: self.branch.clone(),
+            space: self.space.clone(),
+        })
     }
 
     /// Writes a KV value.
@@ -78,7 +105,7 @@ impl<'a> KvService<'a> {
             let encoded_key = self.encode_batch_key(key, &mut seen)?;
             let address = RowAddress::new(record.storage_branch_id(), RowClass::Kv, encoded_key);
             let existed = self
-                .persistence
+                .reads
                 .read_row(address.clone(), ReadSelector::Latest)?
                 .is_some_and(|row| !row.is_tombstone());
             created.push(!existed);
@@ -97,7 +124,7 @@ impl<'a> KvService<'a> {
     pub fn get_versioned(&mut self, key: &KvKey) -> Result<Option<KvVersionedValue>, EngineError> {
         let branch_id = self.read_branch_id()?;
         let address = self.row_address_for_branch(branch_id, key);
-        let Some(row) = self.persistence.read_row(address, ReadSelector::Latest)? else {
+        let Some(row) = self.reads.read_row(address, ReadSelector::Latest)? else {
             return Ok(None);
         };
         versioned_value_from_row(&row)
@@ -112,7 +139,7 @@ impl<'a> KvService<'a> {
         let record = self.branch_record()?;
         let address = self.row_address(&record, key);
         let Some(row) = self
-            .persistence
+            .reads
             .read_row(address, ReadSelector::AtVersion(version))?
         else {
             return Ok(None);
@@ -140,7 +167,7 @@ impl<'a> KvService<'a> {
         let record = self.branch_record()?;
         let address = self.row_address(&record, key);
         let Some(row) = self
-            .persistence
+            .reads
             .read_row(address, ReadSelector::AtTimestamp(timestamp))?
         else {
             return Ok(None);
@@ -263,23 +290,23 @@ impl<'a> KvService<'a> {
     /// Checks multiple keys for latest visible values.
     pub fn batch_exists(&mut self, keys: &[KvKey]) -> Result<Vec<bool>, EngineError> {
         let record = self.branch_record()?;
-        let mut results = Vec::with_capacity(keys.len());
-        for key in keys {
-            let address = self.row_address(&record, key);
-            let exists = self
-                .persistence
-                .read_row(address, ReadSelector::Latest)?
-                .is_some_and(|row| !row.is_tombstone());
-            results.push(exists);
-        }
-        Ok(results)
+        let addresses = keys
+            .iter()
+            .map(|key| self.row_address(&record, key))
+            .collect();
+        // One snapshot for every key, as `batch_get` reads them (#3757): a
+        // commit that lands while the batch runs is seen by every key or none.
+        self.persistence
+            .read_rows(record.storage_branch_id(), addresses, ReadSelector::Latest)?
+            .map(|row| Ok(row?.is_some_and(|row| !row.is_tombstone())))
+            .collect()
     }
 
     /// Lists latest visible keys with an optional user-key prefix.
     pub fn list(&mut self, prefix: Option<&KvKey>) -> Result<Vec<KvKey>, EngineError> {
         let record = self.branch_record()?;
         let scan_prefix = self.scan_prefix(prefix);
-        self.persistence
+        self.reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::Kv,
@@ -351,7 +378,7 @@ impl<'a> KvService<'a> {
         timestamp: Timestamp,
     ) -> Result<Vec<KvKey>, EngineError> {
         let record = self.branch_record()?;
-        self.persistence
+        self.reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::Kv,
@@ -399,7 +426,7 @@ impl<'a> KvService<'a> {
         match limit {
             Some(limit) => self.scan_range_limited(&record, start, &end, limit),
             None => self
-                .persistence
+                .reads
                 .scan_range(
                     record.storage_branch_id(),
                     RowClass::Kv,
@@ -436,7 +463,7 @@ impl<'a> KvService<'a> {
     ) -> Result<u64, EngineError> {
         let record = self.branch_record()?;
         let count = self
-            .persistence
+            .reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::Kv,
@@ -458,7 +485,7 @@ impl<'a> KvService<'a> {
     ) -> Result<KvSample, EngineError> {
         let record = self.branch_record()?;
         let rows = self
-            .persistence
+            .reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::Kv,
@@ -509,7 +536,7 @@ impl<'a> KvService<'a> {
             let encoded_key = self.encode_batch_key(key, &mut seen)?;
             let address = RowAddress::new(record.storage_branch_id(), RowClass::Kv, encoded_key);
             let exists = self
-                .persistence
+                .reads
                 .read_row(address.clone(), ReadSelector::Latest)?
                 .is_some_and(|row| !row.is_tombstone());
             if exists {
@@ -587,6 +614,18 @@ impl<'a> KvService<'a> {
         limit: usize,
         selector: ReadSelector,
     ) -> Result<Vec<KvKey>, EngineError> {
+        self.in_one_view(|reader| {
+            reader.scan_keys_after_cursor_in_view(prefix, cursor, limit, selector)
+        })
+    }
+
+    fn scan_keys_after_cursor_in_view(
+        &mut self,
+        prefix: Option<&KvKey>,
+        cursor: Option<&KvKey>,
+        limit: usize,
+        selector: ReadSelector,
+    ) -> Result<Vec<KvKey>, EngineError> {
         let record = self.branch_record()?;
         let prefix_start = self.scan_prefix(prefix);
         let prefix_end = next_prefix(&prefix_start);
@@ -603,7 +642,7 @@ impl<'a> KvService<'a> {
         let mut keys = Vec::with_capacity(limit);
         while keys.len() < limit && start < prefix_end {
             let raw_limit = limit.saturating_sub(keys.len()).saturating_add(1);
-            let rows = self.persistence.scan_range(
+            let rows = self.reads.scan_range(
                 record.storage_branch_id(),
                 RowClass::Kv,
                 Some(start.clone()),
@@ -641,6 +680,16 @@ impl<'a> KvService<'a> {
     fn scan_range_limited(
         &mut self,
         record: &BranchCatalogRecord,
+        start: Vec<u8>,
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Vec<KvScanRow>, EngineError> {
+        self.in_one_view(|reader| reader.scan_range_limited_in_view(record, start, end, limit))
+    }
+
+    fn scan_range_limited_in_view(
+        &mut self,
+        record: &BranchCatalogRecord,
         mut start: Vec<u8>,
         end: &[u8],
         limit: usize,
@@ -649,7 +698,7 @@ impl<'a> KvService<'a> {
         while visible.len() < limit && start.as_slice() < end {
             let remaining = limit.saturating_sub(visible.len());
             let raw_limit = remaining.clamp(KV_SCAN_RAW_PAGE_MIN, KV_SCAN_RAW_PAGE_MAX);
-            let rows = self.persistence.scan_range(
+            let rows = self.reads.scan_range(
                 record.storage_branch_id(),
                 RowClass::Kv,
                 Some(start.clone()),

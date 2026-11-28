@@ -8,15 +8,15 @@ use strata_core::{CommitVersion, Timestamp};
 use strata_storage::api::{
     BranchAction, BranchCleanupSummary as StorageBranchCleanupSummary,
     BranchGeneration as StorageBranchGeneration, BranchOutcome as StorageBranchOutcome,
-    BranchRequest, BranchScanSnapshot, BranchStatus as StorageBranchStatus,
+    BranchReadSnapshot, BranchRequest, BranchStatus as StorageBranchStatus,
     BranchSummary as StorageBranchSummary, CommitBatch, CommitDurabilitySummary,
     CommitInstantsRequest, CommitMutation, CommitOptions, CommitTimelineEdge, HistoryReadRequest,
-    ImmutableSourceScanReadRequest, PointReadRequest, PrefixScanReadRequest, ReadBound, ReadLimit,
-    ScanRange, ScanReadOutcome, ScanReadRequest, StorageApiError, StorageApiErrorClass,
-    StorageBudgetPolicy, StorageBudgetSource, StorageCachePreheatPolicy, StorageCloseSummary,
-    StorageDurabilityPolicy, StorageImmutableSource, StorageKey, StorageMemoryBudget,
-    StorageOpenDisposition, StorageOpenOptions, StorageReadRow, StorageRuntime,
-    StorageRuntimeState, StorageSpaceId, StorageValue, TimelineBoundsRequest,
+    ImmutableSourceScanReadRequest, PointReadOutcome, PointReadRequest, PrefixScanReadRequest,
+    ReadBound, ReadLimit, ScanRange, ScanReadOutcome, ScanReadRequest, StorageApiError,
+    StorageApiErrorClass, StorageBudgetPolicy, StorageBudgetSource, StorageCachePreheatPolicy,
+    StorageCloseSummary, StorageDurabilityPolicy, StorageImmutableSource, StorageKey,
+    StorageMemoryBudget, StorageOpenDisposition, StorageOpenOptions, StorageReadRow,
+    StorageRuntime, StorageRuntimeState, StorageSpaceId, StorageValue, TimelineBoundsRequest,
     WallClockLookupRequest,
 };
 use strata_storage::api::{
@@ -475,32 +475,117 @@ impl PersistenceImmutableSource {
     }
 }
 
-/// One branch's storage snapshot for a read made of several prefix scans:
-/// every scan answers from the frontier loaded when the snapshot was taken,
-/// so a commit that lands between two of them is visible to every scan or to
-/// none (#3758). Each scan answers what [`StoragePersistence::scan_prefix`]
-/// answers at that frontier and passes the fault seam as one scan.
-pub(crate) struct PersistenceScanSnapshot<'a> {
+/// One branch's storage snapshot for a read operation made of several reads
+/// (#3758, #3782): every point read, prefix scan and range scan answers from
+/// the frontier loaded when the view was taken, so a commit that lands
+/// between two of them is visible to every read or to none. Each read answers
+/// what the same [`StoragePersistence`] read answers at that frontier and
+/// passes the fault seam as that read does. A read of another branch is
+/// refused.
+pub(crate) struct PersistenceReadView<'a> {
     persistence: &'a StoragePersistence,
-    branch_id: BranchId,
-    snapshot: BranchScanSnapshot<'a>,
+    snapshot: BranchReadSnapshot<'a>,
 }
 
-impl PersistenceScanSnapshot<'_> {
-    pub(crate) fn scan_prefix(
+impl PersistenceReadView<'_> {
+    fn read_row(
         &self,
+        address: RowAddress,
+        selector: ReadSelector,
+    ) -> Result<Option<PersistenceReadRow>, EngineError> {
+        self.persistence
+            .read_row_with(address, selector, |request| {
+                self.snapshot.read_point(request)
+            })
+    }
+
+    fn scan_prefix(
+        &self,
+        branch_id: BranchId,
         row_class: RowClass,
         prefix: Vec<u8>,
         selector: ReadSelector,
         limit: Option<usize>,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix_rows(limit, |limit| {
-            let request =
-                prefix_scan_request(self.branch_id, row_class, prefix, selector, limit, None)?;
+        self.persistence.scan_rows(limit, |limit| {
+            let request = prefix_scan_request(branch_id, row_class, prefix, selector, limit, None)?;
             self.snapshot
                 .scan_prefix(&request)
                 .map_err(map_storage_error)
         })
+    }
+
+    fn scan_range(
+        &self,
+        branch_id: BranchId,
+        row_class: RowClass,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        selector: ReadSelector,
+        limit: Option<usize>,
+    ) -> Result<Vec<PersistenceReadRow>, EngineError> {
+        self.persistence.scan_rows(limit, |limit| {
+            let request = scan_range_request(branch_id, row_class, start, end, selector, limit)?;
+            self.snapshot
+                .scan_range(&request)
+                .map_err(map_storage_error)
+        })
+    }
+}
+
+/// Where a capability service's reads are answered (#3782): storage as it is
+/// at each read, or one [`PersistenceReadView`]. A service reads live; a read
+/// operation made of several reads runs against a view, so it answers from
+/// one snapshot. Writes read live, under their branch's writer.
+#[derive(Clone, Copy)]
+pub(crate) enum RowReads<'a> {
+    Live(&'a StoragePersistence),
+    View(&'a PersistenceReadView<'a>),
+}
+
+impl RowReads<'_> {
+    pub(crate) fn read_row(
+        &self,
+        address: RowAddress,
+        selector: ReadSelector,
+    ) -> Result<Option<PersistenceReadRow>, EngineError> {
+        match self {
+            Self::Live(persistence) => persistence.read_row(address, selector),
+            Self::View(view) => view.read_row(address, selector),
+        }
+    }
+
+    pub(crate) fn scan_prefix(
+        &self,
+        branch_id: BranchId,
+        row_class: RowClass,
+        prefix: Vec<u8>,
+        selector: ReadSelector,
+        limit: Option<usize>,
+    ) -> Result<Vec<PersistenceReadRow>, EngineError> {
+        match self {
+            Self::Live(persistence) => {
+                persistence.scan_prefix(branch_id, row_class, prefix, selector, limit)
+            }
+            Self::View(view) => view.scan_prefix(branch_id, row_class, prefix, selector, limit),
+        }
+    }
+
+    pub(crate) fn scan_range(
+        &self,
+        branch_id: BranchId,
+        row_class: RowClass,
+        start: Option<Vec<u8>>,
+        end: Option<Vec<u8>>,
+        selector: ReadSelector,
+        limit: Option<usize>,
+    ) -> Result<Vec<PersistenceReadRow>, EngineError> {
+        match self {
+            Self::Live(persistence) => {
+                persistence.scan_range(branch_id, row_class, start, end, selector, limit)
+            }
+            Self::View(view) => view.scan_range(branch_id, row_class, start, end, selector, limit),
+        }
     }
 }
 
@@ -1003,11 +1088,21 @@ impl StoragePersistence {
         address: RowAddress,
         selector: ReadSelector,
     ) -> Result<Option<PersistenceReadRow>, EngineError> {
+        self.read_row_with(address, selector, |request| {
+            self.runtime.read_point(request)
+        })
+    }
+
+    /// What every point read shares around the storage call `read`: the fault
+    /// seam, the row mapping and the read-corruption injector.
+    fn read_row_with(
+        &self,
+        address: RowAddress,
+        selector: ReadSelector,
+        read: impl FnOnce(&PointReadRequest) -> Result<PointReadOutcome, StorageApiError>,
+    ) -> Result<Option<PersistenceReadRow>, EngineError> {
         self.guard_fault(FaultOp::Read)?;
-        let outcome = self
-            .runtime
-            .read_point(&point_read_request(address, selector)?)
-            .map_err(map_storage_error)?;
+        let outcome = read(&point_read_request(address, selector)?).map_err(map_storage_error)?;
         let mut row = outcome
             .into_row()
             .map(PersistenceReadRow::from_storage_owned);
@@ -1136,7 +1231,7 @@ impl StoragePersistence {
         limit: Option<usize>,
         after_version: Option<CommitVersion>,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.scan_prefix_rows(limit, |limit| {
+        self.scan_rows(limit, |limit| {
             let request =
                 prefix_scan_request(branch_id, row_class, prefix, selector, limit, after_version)?;
             self.runtime
@@ -1145,10 +1240,10 @@ impl StoragePersistence {
         })
     }
 
-    /// What every prefix scan shares around the storage call `scan`: the
-    /// fault seam, the zero-limit answer, the row mapping and the scanned-row
-    /// count.
-    fn scan_prefix_rows(
+    /// What every prefix and range scan shares around the storage call
+    /// `scan`: the fault seam, the zero-limit answer, the row mapping, the
+    /// read-corruption injector and the scanned-row count.
+    fn scan_rows(
         &self,
         limit: Option<usize>,
         scan: impl FnOnce(Option<ReadLimit>) -> Result<ScanReadOutcome, EngineError>,
@@ -1168,19 +1263,18 @@ impl StoragePersistence {
         Ok(rows)
     }
 
-    /// Loads one storage snapshot of `branch_id` for a read made of several
-    /// prefix scans, so they all answer from one frontier (#3758).
-    pub(crate) fn scan_snapshot(
+    /// Loads one storage snapshot of `branch_id` for a read operation made of
+    /// several reads, so they all answer from one frontier (#3758, #3782).
+    pub(crate) fn read_view(
         &self,
         branch_id: BranchId,
-    ) -> Result<PersistenceScanSnapshot<'_>, EngineError> {
+    ) -> Result<PersistenceReadView<'_>, EngineError> {
         let snapshot = self
             .runtime
-            .scan_snapshot(branch_id)
+            .read_snapshot(branch_id)
             .map_err(map_storage_error)?;
-        Ok(PersistenceScanSnapshot {
+        Ok(PersistenceReadView {
             persistence: self,
-            branch_id,
             snapshot,
         })
     }
@@ -1194,25 +1288,13 @@ impl StoragePersistence {
         selector: ReadSelector,
         limit: Option<usize>,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.guard_fault(FaultOp::Scan)?;
-        if limit == Some(0) {
-            return Ok(Vec::new());
-        }
-        let limit = read_limit(limit)?;
-        let outcome = self
-            .runtime
-            .scan_range(&scan_range_request(
-                branch_id, row_class, start, end, selector, limit,
-            )?)
-            .map_err(map_storage_error)?;
-        let mut rows: Vec<PersistenceReadRow> = outcome
-            .rows()
-            .iter()
-            .map(PersistenceReadRow::from_storage)
-            .collect();
-        self.corrupt_rows(FaultOp::Scan, &mut rows);
-        self.record_scanned_rows(rows.len());
-        Ok(rows)
+        self.scan_rows(limit, |limit| {
+            self.runtime
+                .scan_range(&scan_range_request(
+                    branch_id, row_class, start, end, selector, limit,
+                )?)
+                .map_err(map_storage_error)
+        })
     }
 
     pub(crate) fn scan_immutable_sources(

@@ -99,7 +99,7 @@ pub(crate) use runtime::{
     map_commit_error_for_test, map_lifecycle_error_for_test, map_maintenance_outcome_for_test,
 };
 pub use runtime::{
-    BranchScanSnapshot, PointBatchRead, ReclaimBudget, StorageCloseOptions, StorageRuntime,
+    BranchReadSnapshot, PointBatchRead, ReclaimBudget, StorageCloseOptions, StorageRuntime,
 };
 pub use strata_core::{BranchId, CommitVersion, Timestamp};
 

@@ -16,7 +16,7 @@ pub(crate) use adapter::{
     close_summary_is_durable, PersistenceBranchCleanup, PersistenceBranchOutcome,
     PersistenceBranchParent, PersistenceBranchStatus, PersistenceBranchSummary,
     PersistenceImmutableSource, PersistenceOpenSummary, PersistenceOpenTarget, PersistenceReadRow,
-    StoragePersistence,
+    RowReads, StoragePersistence,
 };
 pub(crate) use key::{
     branch_catalog_key, branch_default_key, branch_index_key, branch_pending_index_key,

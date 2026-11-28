@@ -25,7 +25,7 @@ use crate::persistence::{
     encode_graph_reverse_edge_prefix, encode_graph_type_index_graph_prefix,
     encode_graph_type_index_key, encode_graph_type_index_type_prefix, encode_json_key,
     encode_kv_key_bytes, BranchWriter, CommitPlan, OrderedTextScan, PersistenceReadRow,
-    ReadSelector, RowAddress, RowClass, RowMutation, StoragePersistence,
+    ReadSelector, RowAddress, RowClass, RowMutation, RowReads, StoragePersistence,
 };
 
 use super::{
@@ -52,6 +52,9 @@ type MutationKey = (RowClass, Vec<u8>);
 /// Service for graph core operations.
 pub struct GraphService<'a> {
     persistence: &'a StoragePersistence,
+    /// Where this service's reads are answered: live, or one read view
+    /// while a read operation runs (#3782).
+    reads: RowReads<'a>,
     control: &'a ControlPlane,
     branch: BranchName,
     space: ProductSpace,
@@ -66,10 +69,34 @@ impl<'a> GraphService<'a> {
     ) -> Self {
         Self {
             persistence,
+            reads: RowReads::Live(persistence),
             control,
             branch,
             space,
         }
+    }
+
+    /// Runs the read operation `read` against one read view of this
+    /// service's branch, so every read it makes answers from one snapshot
+    /// and a commit that lands while it runs is visible to all of it or to
+    /// none of it (#3782). A read running in a view never opens another.
+    fn in_one_view<T>(
+        &self,
+        read: impl FnOnce(&GraphService<'_>) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        debug_assert!(
+            matches!(self.reads, RowReads::Live(_)),
+            "a read operation opens one view; a read running in a view does not open another"
+        );
+        let record = self.branch_record()?;
+        let view = self.persistence.read_view(record.storage_branch_id())?;
+        read(&GraphService {
+            persistence: self.persistence,
+            reads: RowReads::View(&view),
+            control: self.control,
+            branch: self.branch.clone(),
+            space: self.space.clone(),
+        })
     }
 
     /// Creates a graph, returning the new metadata and the create commit.
@@ -354,7 +381,7 @@ impl<'a> GraphService<'a> {
             return Ok(GraphNamePage::new(Vec::new(), false, None));
         }
         let mut graphs = self
-            .persistence
+            .reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::GraphMetadata,
@@ -456,6 +483,14 @@ impl<'a> GraphService<'a> {
         name: &GraphName,
         selector: ReadSelector,
     ) -> Result<Option<GraphInfo>, EngineError> {
+        self.in_one_view(|reader| reader.graph_info_in_view(name, selector))
+    }
+
+    fn graph_info_in_view(
+        &self,
+        name: &GraphName,
+        selector: ReadSelector,
+    ) -> Result<Option<GraphInfo>, EngineError> {
         let record = self.branch_record()?;
         self.graph_metadata_row(&record, name, selector)?
             .map(|row| self.graph_info_from_row(&record, &row, selector))
@@ -479,7 +514,7 @@ impl<'a> GraphService<'a> {
         target: &GraphBindingTarget,
     ) -> Result<Vec<(GraphName, GraphNodeId, GraphNodeRecord)>, EngineError> {
         let mut verified = Vec::new();
-        for row in self.persistence.scan_prefix(
+        for row in self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::GraphBindingIndex,
             encode_graph_binding_target_prefix(&self.space, target),
@@ -674,7 +709,7 @@ impl<'a> GraphService<'a> {
                 return Ok(GraphTargetStatus::Unsupported);
             }
         };
-        let row = self.persistence.read_row(
+        let row = self.reads.read_row(
             RowAddress::new(record.storage_branch_id(), class, key),
             selector,
         )?;
@@ -830,6 +865,15 @@ impl<'a> GraphService<'a> {
         node_id: &GraphNodeId,
         selector: ReadSelector,
     ) -> Result<Option<GraphNode>, EngineError> {
+        self.in_one_view(|reader| reader.get_node_in_view(graph, node_id, selector))
+    }
+
+    fn get_node_in_view(
+        &self,
+        graph: &GraphName,
+        node_id: &GraphNodeId,
+        selector: ReadSelector,
+    ) -> Result<Option<GraphNode>, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         self.node_row_with_selector(&record, graph, node_id, selector)?
@@ -879,6 +923,14 @@ impl<'a> GraphService<'a> {
     /// over the ordered live nodes. Returns the total live node count and the
     /// sample.
     pub fn sample_nodes(
+        &self,
+        graph: &GraphName,
+        count: usize,
+    ) -> Result<(u64, Vec<GraphNode>), EngineError> {
+        self.in_one_view(|reader| reader.sample_nodes_in_view(graph, count))
+    }
+
+    fn sample_nodes_in_view(
         &self,
         graph: &GraphName,
         count: usize,
@@ -961,6 +1013,17 @@ impl<'a> GraphService<'a> {
         limit: usize,
         selector: ReadSelector,
     ) -> Result<GraphNodePage, EngineError> {
+        self.in_one_view(|reader| reader.list_nodes_in_view(graph, prefix, cursor, limit, selector))
+    }
+
+    fn list_nodes_in_view(
+        &self,
+        graph: &GraphName,
+        prefix: Option<&GraphNodeId>,
+        cursor: Option<&GraphNodeId>,
+        limit: usize,
+        selector: ReadSelector,
+    ) -> Result<GraphNodePage, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         if limit == 0 {
@@ -970,7 +1033,7 @@ impl<'a> GraphService<'a> {
         // reads its rows plus one lookahead, in node-id order, and decodes
         // only those (#3458).
         let mut nodes = OrderedTextScan::new(
-            self.persistence,
+            self.reads,
             record.storage_branch_id(),
             RowClass::GraphNode,
             encode_graph_node_prefix(&self.space, graph),
@@ -1409,6 +1472,17 @@ impl<'a> GraphService<'a> {
         dst: &GraphNodeId,
         selector: ReadSelector,
     ) -> Result<Option<GraphEdge>, EngineError> {
+        self.in_one_view(|reader| reader.get_edge_in_view(graph, src, edge_type, dst, selector))
+    }
+
+    fn get_edge_in_view(
+        &self,
+        graph: &GraphName,
+        src: &GraphNodeId,
+        edge_type: &GraphEdgeType,
+        dst: &GraphNodeId,
+        selector: ReadSelector,
+    ) -> Result<Option<GraphEdge>, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         self.edge_row_with_selector(&record, graph, src, edge_type, dst, selector)?
@@ -1515,6 +1589,23 @@ impl<'a> GraphService<'a> {
         limit: usize,
         selector: ReadSelector,
     ) -> Result<GraphNeighborPage, EngineError> {
+        self.in_one_view(|reader| {
+            reader.neighbors_in_view(
+                graph, node_id, direction, edge_type, cursor, limit, selector,
+            )
+        })
+    }
+
+    fn neighbors_in_view(
+        &self,
+        graph: &GraphName,
+        node_id: &GraphNodeId,
+        direction: GraphDirection,
+        edge_type: Option<&GraphEdgeType>,
+        cursor: Option<&str>,
+        limit: usize,
+        selector: ReadSelector,
+    ) -> Result<GraphNeighborPage, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         let position = cursor.map(parse_neighbor_cursor).transpose()?;
@@ -1610,7 +1701,7 @@ impl<'a> GraphService<'a> {
         // it may still hold neighbors past the cursor. Each distinct type is
         // one seek, however many edges it has.
         let type_scan = OrderedTextScan::new(
-            self.persistence,
+            self.reads,
             record.storage_branch_id(),
             row_class,
             self.edge_prefix(graph, node_id, leg),
@@ -1672,7 +1763,7 @@ impl<'a> GraphService<'a> {
         hits: &mut Vec<GraphNeighbor>,
     ) -> Result<(), EngineError> {
         let rows = OrderedTextScan::new(
-            self.persistence,
+            self.reads,
             record.storage_branch_id(),
             row_class,
             prefix,
@@ -1772,6 +1863,16 @@ impl<'a> GraphService<'a> {
         limit: usize,
         selector: ReadSelector,
     ) -> Result<GraphEdgePage, EngineError> {
+        self.in_one_view(|reader| reader.list_edges_in_view(graph, cursor, limit, selector))
+    }
+
+    fn list_edges_in_view(
+        &self,
+        graph: &GraphName,
+        cursor: Option<&str>,
+        limit: usize,
+        selector: ReadSelector,
+    ) -> Result<GraphEdgePage, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         if limit == 0 {
@@ -1844,12 +1945,24 @@ impl<'a> GraphService<'a> {
         limit: usize,
         selector: ReadSelector,
     ) -> Result<GraphBindingPage, EngineError> {
+        self.in_one_view(|reader| {
+            reader.bindings_for_entity_in_view(target, cursor, limit, selector)
+        })
+    }
+
+    fn bindings_for_entity_in_view(
+        &self,
+        target: &GraphBindingTarget,
+        cursor: Option<&str>,
+        limit: usize,
+        selector: ReadSelector,
+    ) -> Result<GraphBindingPage, EngineError> {
         let record = self.branch_record()?;
         if limit == 0 {
             return Ok(GraphBindingPage::new(Vec::new(), false, None));
         }
         let bindings = self
-            .persistence
+            .reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::GraphBindingIndex,
@@ -2142,6 +2255,14 @@ impl<'a> GraphService<'a> {
         graph: &GraphName,
         selector: ReadSelector,
     ) -> Result<Option<GraphOntology>, EngineError> {
+        self.in_one_view(|reader| reader.ontology_in_view(graph, selector))
+    }
+
+    fn ontology_in_view(
+        &self,
+        graph: &GraphName,
+        selector: ReadSelector,
+    ) -> Result<Option<GraphOntology>, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         let Some(row) = self.ontology_row(&record, graph, selector)? else {
@@ -2333,6 +2454,19 @@ impl<'a> GraphService<'a> {
         limit: usize,
         selector: ReadSelector,
     ) -> Result<GraphNodePage, EngineError> {
+        self.in_one_view(|reader| {
+            reader.nodes_by_type_in_view(graph, object_type, cursor, limit, selector)
+        })
+    }
+
+    fn nodes_by_type_in_view(
+        &self,
+        graph: &GraphName,
+        object_type: &GraphTypeName,
+        cursor: Option<&GraphNodeId>,
+        limit: usize,
+        selector: ReadSelector,
+    ) -> Result<GraphNodePage, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         if limit == 0 {
@@ -2343,7 +2477,7 @@ impl<'a> GraphService<'a> {
         // page (#3473).
         let mut node_ids = Vec::with_capacity(limit + 1);
         for row in OrderedTextScan::new(
-            self.persistence,
+            self.reads,
             record.storage_branch_id(),
             RowClass::GraphTypeIndex,
             encode_graph_type_index_type_prefix(&self.space, graph, object_type),
@@ -2417,6 +2551,14 @@ impl<'a> GraphService<'a> {
         graph: &GraphName,
         selector: ReadSelector,
     ) -> Result<Option<GraphOntologySummary>, EngineError> {
+        self.in_one_view(|reader| reader.ontology_summary_in_view(graph, selector))
+    }
+
+    fn ontology_summary_in_view(
+        &self,
+        graph: &GraphName,
+        selector: ReadSelector,
+    ) -> Result<Option<GraphOntologySummary>, EngineError> {
         let record = self.branch_record()?;
         self.require_graph_with_selector(&record, graph, selector)?;
         let Some(row) = self.ontology_row(&record, graph, selector)? else {
@@ -2427,7 +2569,7 @@ impl<'a> GraphService<'a> {
         let mut object_types = Vec::with_capacity(ontology.object_types().len());
         for (name, def) in ontology.object_types() {
             let count = self
-                .persistence
+                .reads
                 .scan_prefix(
                     record.storage_branch_id(),
                     RowClass::GraphTypeIndex,
@@ -2496,7 +2638,7 @@ impl<'a> GraphService<'a> {
         graph: &GraphName,
         selector: ReadSelector,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix(
+        self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::GraphTypeIndex,
             encode_graph_type_index_graph_prefix(&self.space, graph),
@@ -2544,35 +2686,39 @@ impl<'a> GraphService<'a> {
         budget: &GraphAnalyticsBudget,
         selector: ReadSelector,
     ) -> Result<GraphAdjacencyIndex, EngineError> {
-        let record = self.branch_record()?;
-        self.require_graph_with_selector(&record, graph, selector)?;
-        // #3758: the nodes and the edges come from one snapshot, so a commit
-        // that lands between the two scans is visible to both or to neither —
-        // never an edge whose endpoint the node scan did not see.
-        let snapshot = self.persistence.scan_snapshot(record.storage_branch_id())?;
-        let mut builder = GraphAdjacencyIndexBuilder::new(graph.clone(), *budget);
-        for row in snapshot.scan_prefix(
-            RowClass::GraphNode,
-            encode_graph_node_prefix(&self.space, graph),
-            selector,
-            None,
-        )? {
-            if row.is_tombstone() {
-                continue;
+        // #3758, #3782: the existence check, the nodes and the edges come from
+        // one snapshot, so a commit that lands between two of the reads is
+        // visible to all of them or to none: never an edge whose endpoint the
+        // node scan did not see.
+        let (mut builder, edge_rows) = self.in_one_view(|reader| {
+            let record = reader.branch_record()?;
+            reader.require_graph_with_selector(&record, graph, selector)?;
+            let mut builder = GraphAdjacencyIndexBuilder::new(graph.clone(), *budget);
+            for row in reader.reads.scan_prefix(
+                record.storage_branch_id(),
+                RowClass::GraphNode,
+                encode_graph_node_prefix(&reader.space, graph),
+                selector,
+                None,
+            )? {
+                if row.is_tombstone() {
+                    continue;
+                }
+                let (_, node_id) = decode_graph_node_key(&reader.space, row.key())?;
+                builder.add_node(node_id)?;
             }
-            let (_, node_id) = decode_graph_node_key(&self.space, row.key())?;
-            builder.add_node(node_id)?;
-        }
-        builder.finish_nodes();
-        let edge_rows = snapshot.scan_prefix(
-            RowClass::GraphEdge,
-            encode_graph_edge_prefix(&self.space, graph),
-            selector,
-            None,
-        )?;
-        // Both scans are read: release the view before decoding the edges, so
-        // the build pins old tables no longer than its reads need them.
-        drop(snapshot);
+            builder.finish_nodes();
+            let edge_rows = reader.reads.scan_prefix(
+                record.storage_branch_id(),
+                RowClass::GraphEdge,
+                encode_graph_edge_prefix(&reader.space, graph),
+                selector,
+                None,
+            )?;
+            Ok((builder, edge_rows))
+        })?;
+        // Every read is done and the view is released before the edges are
+        // decoded, so the build pins old tables no longer than its reads need.
         for row in edge_rows {
             if row.is_tombstone() {
                 continue;
@@ -2604,7 +2750,7 @@ impl<'a> GraphService<'a> {
     ) -> Result<Option<PersistenceReadRow>, EngineError> {
         let address = self.ontology_address(record, graph);
         Ok(self
-            .persistence
+            .reads
             .read_row(address, selector)?
             .filter(|row| !row.is_tombstone()))
     }
@@ -2782,7 +2928,7 @@ impl<'a> GraphService<'a> {
     ) -> Result<Option<PersistenceReadRow>, EngineError> {
         let address = self.metadata_address(record, graph);
         Ok(self
-            .persistence
+            .reads
             .read_row(address, selector)?
             .filter(|row| !row.is_tombstone()))
     }
@@ -3015,7 +3161,7 @@ impl<'a> GraphService<'a> {
     ) -> Result<Option<PersistenceReadRow>, EngineError> {
         let address = self.node_address(record, graph, node_id);
         Ok(self
-            .persistence
+            .reads
             .read_row(address, selector)?
             .filter(|row| !row.is_tombstone()))
     }
@@ -3052,7 +3198,7 @@ impl<'a> GraphService<'a> {
     ) -> Result<Option<PersistenceReadRow>, EngineError> {
         let address = self.edge_address(record, graph, src, edge_type, dst);
         Ok(self
-            .persistence
+            .reads
             .read_row(address, selector)?
             .filter(|row| !row.is_tombstone()))
     }
@@ -3076,7 +3222,7 @@ impl<'a> GraphService<'a> {
         graph: &GraphName,
         selector: ReadSelector,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix(
+        self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::GraphNode,
             encode_graph_node_prefix(&self.space, graph),
@@ -3091,7 +3237,7 @@ impl<'a> GraphService<'a> {
         graph: &GraphName,
         selector: ReadSelector,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix(
+        self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::GraphEdge,
             encode_graph_edge_prefix(&self.space, graph),
@@ -3106,7 +3252,7 @@ impl<'a> GraphService<'a> {
         graph: &GraphName,
         selector: ReadSelector,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix(
+        self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::GraphReverseEdge,
             encode_graph_reverse_edge_prefix(&self.space, graph),
@@ -3120,7 +3266,7 @@ impl<'a> GraphService<'a> {
         record: &BranchCatalogRecord,
         selector: ReadSelector,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix(
+        self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::GraphBindingIndex,
             encode_graph_binding_space_prefix(&self.space),
@@ -3142,7 +3288,7 @@ impl<'a> GraphService<'a> {
     ) -> Result<BTreeMap<EdgeIdentity, GraphEdgeRecord>, EngineError> {
         let branch_id = record.storage_branch_id();
         let mut incident = BTreeMap::new();
-        for row in self.persistence.scan_prefix(
+        for row in self.reads.scan_prefix(
             branch_id,
             RowClass::GraphEdge,
             encode_graph_outgoing_edge_prefix(&self.space, graph, node_id),
@@ -3154,7 +3300,7 @@ impl<'a> GraphService<'a> {
                 incident.insert(edge_identity(&edge), edge);
             }
         }
-        for row in self.persistence.scan_prefix(
+        for row in self.reads.scan_prefix(
             branch_id,
             RowClass::GraphReverseEdge,
             encode_graph_incoming_edge_prefix(&self.space, graph, node_id),

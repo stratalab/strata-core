@@ -1,15 +1,17 @@
 use super::error::{branch_error, commit_error, map_lifecycle_error};
 use super::{
     BranchHistoryOptions, BranchId, BranchReadBound, BranchReadView, BranchScanBounds,
-    CommitAdmissionPressureReason, CommitAdmissionPressureSeverity, CommitAdmissionSummary,
-    CommitBatch, CommitDurabilityClass, CommitDurabilitySummary, CommitExpectedVersion,
-    CommitSummary, CommitTimelineEntry, CommitTimelineLookup, CommitTimelineMiss,
-    CommitTimelineView, CommitVersion, FlushFrozenRequest, FlushTableIdentitySeed,
-    FlushTableObjectId, LifecycleStoragePressureReason, LifecycleStoragePressureSeverity,
-    LifecycleWriteAdmissionOutcome, LifecycleWriteAdmissionStatus, PhysicalKey, PointReadOutcome,
+    BranchUserKeyBound, CommitAdmissionPressureReason, CommitAdmissionPressureSeverity,
+    CommitAdmissionSummary, CommitBatch, CommitDurabilityClass, CommitDurabilitySummary,
+    CommitExpectedVersion, CommitSummary, CommitTimelineEntry, CommitTimelineLookup,
+    CommitTimelineMiss, CommitTimelineView, CommitVersion, FlushFrozenRequest,
+    FlushTableIdentitySeed, FlushTableObjectId, LifecycleStoragePressureReason,
+    LifecycleStoragePressureSeverity, LifecycleWriteAdmissionOutcome,
+    LifecycleWriteAdmissionStatus, PhysicalKey, PointReadOutcome, PointReadRequest,
     PrefixScanReadRequest, ReadBound, ReadLimit, ResolvedReadBound, RowStorageSpaceId,
-    ScanReadOutcome, StorageApiError, StorageApiLowerLayer, StorageApiResult, StorageKey,
-    StorageReadRow, StorageRow, StorageSpaceId, StorageValue, Timestamp, API_PHYSICAL_SPACE,
+    ScanReadOutcome, ScanReadRequest, StorageApiError, StorageApiLowerLayer, StorageApiResult,
+    StorageKey, StorageReadRow, StorageRow, StorageSpaceId, StorageValue, Timestamp,
+    API_PHYSICAL_SPACE,
 };
 use crate::api::read::WallClockLookupOutcome;
 use crate::api::{CommitTimelineEdge, StorageImmutableSource};
@@ -337,7 +339,7 @@ impl Iterator for PointBatchRead<'_> {
 /// Answers one prefix scan of `prefix` (the request's physical prefix) from
 /// an already loaded published snapshot `view`, whose visible frontier was
 /// `visible` when it was loaded. Every prefix scan reaches it through a
-/// [`BranchScanSnapshot`], whether the snapshot serves one scan or several
+/// [`BranchReadSnapshot`], whether the snapshot serves one scan or several
 /// (#3758).
 #[inline]
 fn scan_prefix_in_view(
@@ -391,21 +393,97 @@ fn scan_prefix_in_view(
     )
 }
 
-/// One branch's published snapshot, loaded once, for a read made of several
-/// prefix scans: every scan answers from the frontier loaded when the
-/// snapshot was taken, so a commit that lands between two of them is visible
-/// to every scan or to none (#3758). Each scan answers exactly what
-/// [`StorageRuntime::scan_prefix`](super::StorageRuntime::scan_prefix)
+/// The physical key range a range scan reads: from the request's start key,
+/// included, to its end key, excluded, either open when absent.
+pub(super) fn scan_range_bounds(request: &ScanReadRequest) -> StorageApiResult<BranchScanBounds> {
+    let storage_space = map_storage_space(request.storage_space())?;
+    BranchScanBounds::range(
+        request.branch_id(),
+        API_PHYSICAL_SPACE,
+        storage_space,
+        request
+            .range()
+            .start()
+            .map_or(BranchUserKeyBound::Unbounded, |key| {
+                BranchUserKeyBound::included(key.as_bytes())
+            }),
+        request
+            .range()
+            .end()
+            .map_or(BranchUserKeyBound::Unbounded, |key| {
+                BranchUserKeyBound::excluded(key.as_bytes())
+            }),
+    )
+    .map_err(branch_error)
+}
+
+/// Answers one range scan over `bounds` (the request's physical range) from
+/// an already loaded published snapshot `view`, whose visible frontier was
+/// `visible` when it was loaded. A lone
+/// [`StorageRuntime::scan_range`](super::StorageRuntime::scan_range) and a
+/// [`BranchReadSnapshot`] both answer through it.
+#[inline]
+pub(super) fn scan_range_in_view(
+    view: &BranchReadView,
+    visible: u64,
+    request: &ScanReadRequest,
+    bounds: &BranchScanBounds,
+) -> StorageApiResult<ScanReadOutcome> {
+    if matches!(request.bound(), ReadBound::Latest) {
+        let scan_timer = perf_trace::start_timer();
+        let rows = view
+            .scan_including_tombstones_visible(
+                bounds,
+                BranchReadBound::at_version(CommitVersion::new(visible)),
+                request.limit().map(ReadLimit::get),
+            )
+            .map_err(branch_error)?;
+        perf_trace::record_api_scan_runtime_elapsed(scan_timer);
+        let map_timer = perf_trace::start_timer();
+        let outcome = map_scan_rows(
+            rows.iter().map(crate::branch::read::BranchHistoryRow::row),
+            request.limit(),
+            None,
+        );
+        perf_trace::record_api_scan_map_elapsed(map_timer);
+        return outcome;
+    }
+
+    let resolved = resolve_read_bound(view, request.bound())?;
+    let capped = cap_bound_at_visible(resolved.branch_bound, visible);
+    // #3560: the limit bounds the branch scan, not just the mapping (see `scan_prefix`).
+    let rows = view
+        .scan_including_tombstones_limited(
+            bounds,
+            capped,
+            None,
+            request.limit().map(ReadLimit::get),
+            resolved.selected_timestamp,
+        )
+        .map_err(branch_error)?;
+    map_scan_rows(
+        rows.iter().map(crate::branch::read::BranchHistoryRow::row),
+        request.limit(),
+        resolved.selected_timestamp,
+    )
+}
+
+/// One branch's published snapshot, loaded once, for a read operation made
+/// of several reads: every point read, prefix scan and range scan answers
+/// from the frontier loaded when the snapshot was taken, so a commit that
+/// lands between two of them is visible to every read or to none (#3758,
+/// #3782). Each read answers exactly what the lone
+/// [`StorageRuntime`](super::StorageRuntime) read of the same request
 /// answers at that frontier. It borrows the runtime, so the runtime cannot
 /// close while it is held.
-pub struct BranchScanSnapshot<'r> {
+pub struct BranchReadSnapshot<'r> {
     branch_id: BranchId,
     visible: u64,
     view: Arc<BranchReadView>,
     runtime: PhantomData<&'r ()>,
 }
 
-impl BranchScanSnapshot<'_> {
+impl BranchReadSnapshot<'_> {
     /// `visible` and `view` are the frontier and snapshot loaded together.
     pub(super) fn new(branch_id: BranchId, (visible, view): (u64, Arc<BranchReadView>)) -> Self {
         Self {
@@ -422,18 +500,40 @@ impl BranchScanSnapshot<'_> {
         &self,
         request: &PrefixScanReadRequest,
     ) -> StorageApiResult<ScanReadOutcome> {
-        if request.branch_id() != self.branch_id {
-            return Err(StorageApiError::InvalidArgument {
-                field: "branch_id",
-                reason: "a scan snapshot reads one branch",
-            });
-        }
+        self.require_own_branch(request.branch_id())?;
         let prefix = physical_key(
             request.branch_id(),
             request.storage_space(),
             request.prefix(),
         )?;
         scan_prefix_in_view(&self.view, self.visible, request, &prefix)
+    }
+
+    /// Reads one point at this snapshot's frontier. A request on another
+    /// branch is refused, since the snapshot holds one branch's view.
+    pub fn read_point(&self, request: &PointReadRequest) -> StorageApiResult<PointReadOutcome> {
+        self.require_own_branch(request.branch_id())?;
+        let key = physical_key(request.branch_id(), request.storage_space(), request.key())?;
+        read_point_in_view(&self.view, self.visible, request.bound(), &key)
+    }
+
+    /// Scans one key range at this snapshot's frontier. A request on another
+    /// branch is refused, since the snapshot holds one branch's view.
+    pub fn scan_range(&self, request: &ScanReadRequest) -> StorageApiResult<ScanReadOutcome> {
+        self.require_own_branch(request.branch_id())?;
+        let bounds = scan_range_bounds(request)?;
+        scan_range_in_view(&self.view, self.visible, request, &bounds)
+    }
+
+    fn require_own_branch(&self, branch_id: BranchId) -> StorageApiResult<()> {
+        if branch_id == self.branch_id {
+            Ok(())
+        } else {
+            Err(StorageApiError::InvalidArgument {
+                field: "branch_id",
+                reason: "a read snapshot reads one branch",
+            })
+        }
     }
 }
 

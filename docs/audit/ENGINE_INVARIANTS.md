@@ -715,15 +715,15 @@ checkpoint, and close (`service/wal.rs`); verify no time-based fsync mechanism e
 shed-prefix direction is pinned by the process-crash testkit
 (`sigkilled_child_recovers_a_prefix_of_acknowledged_history`).
 
-### ACID-008: A write holds its branch's writer from its first read to its last commit
+### ACID-008: A write holds its branch's writer from its first read to its last commit; a read answers from one snapshot
 
 The engine's capability services borrow `&self`, so threads sharing one `Database` run
 operations at once. Strata's model is that reads are concurrent and writes are exclusive per
 branch (`docs/architecture/engine/write-isolation-contract.md`). Every engine write operation
 takes its branch's `BranchWriter` (`persistence/writer.rs`) at its public boundary, before its
 first read of the branch, and keeps it through its last commit. `StoragePersistence::commit`
-requires `&BranchWriter`, so no commit reaches storage without one, and it debug-asserts that
-the plan's branch is the writer's.
+requires `&BranchWriter`, so no commit reaches storage without one, and it asserts, in
+release builds too, that the plan's branch is the writer's.
 
 So nothing commits to the branch between a write's reads and its commit. A value derived
 from what the write read cannot overwrite a commit it never saw: an event log's next sequence
@@ -749,9 +749,33 @@ The rules:
   writer, and drops it between the pending-sweep commits and the promotion commit; that is
   sound only because the `&mut` borrow already excludes every other writer, and it must
   take the writer before planning if branch operations ever move to `&self`.
-- Reads take no writer. A reader that reads more than once can still straddle a commit
-  until it reads from one view (#3782, C2). Those pairs are the harness ledger's remaining
-  `KNOWN_GAPS`.
+- Reads take no writer, and never wait for one.
+
+The read half: a read operation made of more than one storage read answers from one
+snapshot. It runs against one `PersistenceReadView` (`StoragePersistence::read_view`, over
+storage's `BranchReadSnapshot`), which answers every point read, prefix scan and range scan
+from the frontier loaded when the view was taken. A commit that lands while the read runs is
+visible to all of it or to none of it: an existence check and the read it guards, an index
+and the rows it hydrates, a log's metadata and the events it counts, every refill of a page.
+
+The rules:
+- A capability service makes its point reads and scans through its `reads: RowReads`
+  field, never on `persistence` directly. A service reads live; its `in_one_view` runs a
+  read operation's body on a copy whose `reads` is one view. Writes read live, under their
+  writer. The reads a service still makes on `persistence` are one snapshot each by
+  construction: `read_rows`, and `get_versions`' history read, whose commit-time lookup is
+  keyed by versions that never change.
+- A multi-read public read runs its body in one view (graph's readers, event `range`,
+  `verify_chain` and `list_types`, kv and json paged scans). A read running in a view never opens another
+  (debug-asserted): a second view would tear the read again.
+- A batch of point reads with nothing else to read may use `read_rows`, which reads its
+  batch from one snapshot (`batch_get`, `batch_exists`).
+- A read that makes one storage read, or reads a pinned `as_of` position, needs no view:
+  history at a pinned position does not change.
+- The view is released before work that needs no more reads (`adjacency_index` decodes its
+  edges after it), so a read pins old tables no longer than its reads need them.
+- Vector readers are not on views yet. They are latent while `Database::vector` takes
+  `&mut self`, and must move before it takes `&self` (#3787).
 
 The cost, accepted: same-branch writes are serial, covering fsync included, so under
 `Always` durability concurrent writers of one branch no longer share an fsync (the #3782
@@ -769,8 +793,13 @@ the regression.
 - no path reachable while it is held takes the same branch's writer again, or runs caller
   code (an iterator or closure the caller passed in).
 
+For every public read of the `&self` capability services (kv, json, event, graph), verify
+that it makes one storage read, or reads `read_rows` alone, or runs its body in
+`in_one_view`; and that no point read or scan goes through `persistence` instead of
+`reads`.
+
 Verify that `commit` still requires `&BranchWriter`, and that the conformance harness
-(`concurrency_conformance/`) lists no writer pair in `KNOWN_GAPS`.
+(`concurrency_conformance/`) lists nothing in `KNOWN_GAPS`.
 
 Tests:
 - `a_branch_has_one_writer_at_a_time_and_branches_do_not_wait_for_each_other` and
@@ -782,7 +811,13 @@ Tests:
   for a held append and land after it, in cache and durable mode; the writer is held through
   the commit; an append to another branch is not held up;
 - the concurrency conformance harness: every ordered pair of kv, json, event, graph and
-  space-registration writers is serializable at every window;
+  space-registration operations, readers held between their reads included, is serializable
+  at every window;
+- the `read_view_tests` module (`data/`): kv and json paged scans and list pages held between
+  their raw scans, kv and json `batch_exists` held between their keys, and event
+  `list_types` held between its probes each answer from the snapshot they began on;
+- the `read_snapshot_*` tests (`storage/src/api/tests/read.rs`): a snapshot answers each
+  point read, prefix scan and range scan as the lone read does, from the frontier it loaded;
 - `concurrent_appenders_through_one_handle_keep_every_acknowledged_event`
   (`tests/engine_event.rs`).
 
@@ -1124,15 +1159,15 @@ branch (`data/graph/analytics.rs::sssp_with`). Tests:
 `subgraph_keeps_self_loops_and_is_deterministic` (`traversal.rs`), and the `historical ==
 latest` comparisons in `tests/engine_graph_analytics.rs`.
 
-The snapshot is ONE storage read: `adjacency_index_with_selector` takes its node scan and its
-edge scan from one `StoragePersistence::scan_snapshot` (`persistence/adapter.rs`), so both
-answer from the frontier loaded with it and a commit between them is visible to both or to
-neither (#3758). Two independently loaded `Latest` scans let an edge reach the builder
-without its endpoint, failing a healthy database with `data_loss.engine.graph_index`; a
-build that scans through `self.persistence` directly instead of the snapshot is the
-regression. Tests: `test_graph_adjacency_reads_one_version_across_concurrent_commits_*`
-(`data/graph/adjacency_snapshot_tests.rs`) and
-`scan_snapshot_answers_from_the_view_loaded_when_it_was_taken` (storage `api/tests/read.rs`).
+The snapshot is ONE storage read: `adjacency_index_with_selector` takes its existence check,
+its node scan and its edge scan from one read view (`in_one_view`, over
+`StoragePersistence::read_view`), so all three answer from the frontier loaded with it and a
+commit between them is visible to all or to none (#3758, ACID-008). Two independently loaded
+`Latest` scans let an edge reach the builder without its endpoint, failing a healthy database
+with `data_loss.engine.graph_index`; a build that reads outside the view is the regression.
+Tests: `test_graph_adjacency_reads_one_version_across_concurrent_commits_*`
+(`data/graph/adjacency_snapshot_tests.rs`), the harness's `read graph.adjacency` pairs, and
+`read_snapshot_answers_from_the_view_loaded_when_it_was_taken` (storage `api/tests/read.rs`).
 
 ### ARCH-014: A graph's metadata row is rewritten by every commit that changes its nodes or edges
 

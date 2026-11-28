@@ -325,4 +325,11 @@ exclude_re = [
     # and `vector_durable_artifact_io_failure_does_not_fail_query` (verified
     # by hand).
     "replace vector_artifact_store_for_target -> VectorArtifactStore with Default::default\\(\\)",
+    # `EventService::scan_sequence_window`'s `while current < upper` (#3782
+    # C2 rerouted the scan below it, and the lane mutates the line above a
+    # change). `<=` is equivalent: both callers return before the loop when
+    # `start >= end`, so it starts with `current < upper`, and after a page
+    # `current` is the last event key plus one `0x00` byte, one byte longer
+    # than `upper`, so the two are never equal.
+    "replace < with <= in EventService<'a>::scan_sequence_window",
 ]

@@ -15,7 +15,7 @@ use crate::persistence::{
     decode_json_document_id, decode_json_index_name, encode_json_index_entry_key,
     encode_json_index_entry_prefix, encode_json_index_meta_key, encode_json_index_meta_prefix,
     encode_json_key, encode_json_space_prefix, BranchWriter, CommitPlan, PersistenceReadRow,
-    ReadSelector, RowAddress, RowClass, RowMutation, StoragePersistence,
+    ReadSelector, RowAddress, RowClass, RowMutation, RowReads, StoragePersistence,
 };
 
 use super::{
@@ -33,6 +33,9 @@ const JSON_LIST_RAW_PAGE_MAX: usize = 1024;
 /// Service for JSON document operations.
 pub struct JsonService<'a> {
     persistence: &'a StoragePersistence,
+    /// Where this service's reads are answered: live, or one read view
+    /// while a read operation runs (#3782).
+    reads: RowReads<'a>,
     control: &'a ControlPlane,
     branch: BranchName,
     space: ProductSpace,
@@ -89,10 +92,34 @@ impl<'a> JsonService<'a> {
     ) -> Self {
         Self {
             persistence,
+            reads: RowReads::Live(persistence),
             control,
             branch,
             space,
         }
+    }
+
+    /// Runs the read operation `read` against one read view of this
+    /// service's branch, so every read it makes answers from one snapshot
+    /// and a commit that lands while it runs is visible to all of it or to
+    /// none of it (#3782). A read running in a view never opens another.
+    fn in_one_view<T>(
+        &mut self,
+        read: impl FnOnce(&mut JsonService<'_>) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        debug_assert!(
+            matches!(self.reads, RowReads::Live(_)),
+            "a read operation opens one view; a read running in a view does not open another"
+        );
+        let record = self.branch_record()?;
+        let view = self.persistence.read_view(record.storage_branch_id())?;
+        read(&mut JsonService {
+            persistence: self.persistence,
+            reads: RowReads::View(&view),
+            control: self.control,
+            branch: self.branch.clone(),
+            space: self.space.clone(),
+        })
     }
 
     /// Creates a new document at the root path.
@@ -106,7 +133,7 @@ impl<'a> JsonService<'a> {
         let writer = self.persistence.begin_write(record.storage_branch_id());
         let address = self.row_address(&record, &id);
         if self
-            .persistence
+            .reads
             .read_row(address.clone(), ReadSelector::Latest)?
             .is_some_and(|row| !row.is_tombstone())
         {
@@ -178,7 +205,7 @@ impl<'a> JsonService<'a> {
     ) -> Result<Option<JsonVersionedValue>, EngineError> {
         let record = self.branch_record()?;
         let address = self.row_address(&record, id);
-        let Some(row) = self.persistence.read_row(address, ReadSelector::Latest)? else {
+        let Some(row) = self.reads.read_row(address, ReadSelector::Latest)? else {
             return Ok(None);
         };
         Self::versioned_value_from_row(id, path, &row)
@@ -194,7 +221,7 @@ impl<'a> JsonService<'a> {
         let record = self.branch_record()?;
         let address = self.row_address(&record, id);
         let Some(row) = self
-            .persistence
+            .reads
             .read_row(address, ReadSelector::AtVersion(version))?
         else {
             return Ok(None);
@@ -229,7 +256,7 @@ impl<'a> JsonService<'a> {
         let record = self.branch_record()?;
         let address = self.row_address(&record, id);
         let Some(row) = self
-            .persistence
+            .reads
             .read_row(address, ReadSelector::AtTimestamp(timestamp))?
         else {
             return Ok(None);
@@ -353,7 +380,7 @@ impl<'a> JsonService<'a> {
         let record = self.branch_record()?;
         let address = self.row_address(&record, id);
         Ok(self
-            .persistence
+            .reads
             .read_row(address, ReadSelector::Latest)?
             .is_some_and(|row| !row.is_tombstone()))
     }
@@ -361,16 +388,13 @@ impl<'a> JsonService<'a> {
     /// Checks multiple documents for latest visible values.
     pub fn batch_exists(&mut self, ids: &[JsonDocumentId]) -> Result<Vec<bool>, EngineError> {
         let record = self.branch_record()?;
-        let mut results = Vec::with_capacity(ids.len());
-        for id in ids {
-            let address = self.row_address(&record, id);
-            let exists = self
-                .persistence
-                .read_row(address, ReadSelector::Latest)?
-                .is_some_and(|row| !row.is_tombstone());
-            results.push(exists);
-        }
-        Ok(results)
+        let addresses = ids.iter().map(|id| self.row_address(&record, id)).collect();
+        // One snapshot for every document, as `batch_get` reads them (#3757):
+        // a commit that lands while the batch runs is seen by every id or none.
+        self.persistence
+            .read_rows(record.storage_branch_id(), addresses, ReadSelector::Latest)?
+            .map(|row| Ok(row?.is_some_and(|row| !row.is_tombstone())))
+            .collect()
     }
 
     /// Deletes a root document or one path.
@@ -386,10 +410,7 @@ impl<'a> JsonService<'a> {
         // #3782: one writer per branch, held from the first read to the last commit.
         let writer = self.persistence.begin_write(record.storage_branch_id());
         let address = self.row_address(&record, &id);
-        let Some(row) = self
-            .persistence
-            .read_row(address.clone(), ReadSelector::Latest)?
-        else {
+        let Some(row) = self.reads.read_row(address.clone(), ReadSelector::Latest)? else {
             return Ok(JsonDeleteOutcome::new(false, None));
         };
         if row.is_tombstone() {
@@ -524,9 +545,7 @@ impl<'a> JsonService<'a> {
                 ));
             }
             let address = self.row_address(&record, &id);
-            let maybe_row = self
-                .persistence
-                .read_row(address.clone(), ReadSelector::Latest)?;
+            let maybe_row = self.reads.read_row(address.clone(), ReadSelector::Latest)?;
             let exists = maybe_row.as_ref().is_some_and(|row| !row.is_tombstone());
             if let Some(row) = maybe_row.filter(|row| !row.is_tombstone()) {
                 let document = Self::document_from_row(&id, &row)?;
@@ -574,7 +593,7 @@ impl<'a> JsonService<'a> {
         for entry in &entries {
             if !states.contains_key(entry.id()) {
                 let address = self.row_address(&record, entry.id());
-                let state = match self.persistence.read_row(address, ReadSelector::Latest)? {
+                let state = match self.reads.read_row(address, ReadSelector::Latest)? {
                     Some(row) if !row.is_tombstone() => {
                         let document = Self::document_from_row(entry.id(), &row)?;
                         BatchDeleteState::existing(document)
@@ -661,7 +680,7 @@ impl<'a> JsonService<'a> {
     ) -> Result<u64, EngineError> {
         let record = self.branch_record()?;
         let count = self
-            .persistence
+            .reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::Json,
@@ -683,7 +702,7 @@ impl<'a> JsonService<'a> {
     ) -> Result<JsonSample, EngineError> {
         let record = self.branch_record()?;
         let rows = self
-            .persistence
+            .reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::Json,
@@ -732,7 +751,7 @@ impl<'a> JsonService<'a> {
         match limit {
             Some(limit) => self.scan_range_limited(&record, start, &end, limit),
             None => self
-                .persistence
+                .reads
                 .scan_range(
                     record.storage_branch_id(),
                     RowClass::Json,
@@ -760,7 +779,7 @@ impl<'a> JsonService<'a> {
         let writer = self.persistence.begin_write(record.storage_branch_id());
         let meta_address = self.index_meta_address(&record, &name);
         if self
-            .persistence
+            .reads
             .read_row(meta_address.clone(), ReadSelector::Latest)?
             .is_some_and(|row| !row.is_tombstone())
         {
@@ -812,7 +831,7 @@ impl<'a> JsonService<'a> {
         let writer = self.persistence.begin_write(record.storage_branch_id());
         let meta_address = self.index_meta_address(&record, name);
         let exists = self
-            .persistence
+            .reads
             .read_row(meta_address.clone(), ReadSelector::Latest)?
             .is_some_and(|row| !row.is_tombstone());
         if !exists {
@@ -820,7 +839,7 @@ impl<'a> JsonService<'a> {
         }
         let mut mutations = vec![RowMutation::delete(meta_address)];
         for row in self
-            .persistence
+            .reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::JsonIndex,
@@ -890,7 +909,7 @@ impl<'a> JsonService<'a> {
         create_if_missing: bool,
     ) -> Result<(JsonDocument, Option<JsonValue>), EngineError> {
         let address = self.row_address(record, &id);
-        match self.persistence.read_row(address, ReadSelector::Latest)? {
+        match self.reads.read_row(address, ReadSelector::Latest)? {
             Some(row) if !row.is_tombstone() => {
                 let mut document = Self::document_from_row(&id, &row)?;
                 let old_value = document.value().clone();
@@ -937,6 +956,18 @@ impl<'a> JsonService<'a> {
         limit: usize,
         selector: ReadSelector,
     ) -> Result<Vec<JsonDocumentId>, EngineError> {
+        self.in_one_view(|reader| {
+            reader.scan_ids_after_cursor_in_view(prefix, cursor, limit, selector)
+        })
+    }
+
+    fn scan_ids_after_cursor_in_view(
+        &mut self,
+        prefix: Option<&JsonDocumentId>,
+        cursor: Option<&JsonDocumentId>,
+        limit: usize,
+        selector: ReadSelector,
+    ) -> Result<Vec<JsonDocumentId>, EngineError> {
         let record = self.branch_record()?;
         let prefix_start = self.scan_prefix(prefix);
         let prefix_end = next_prefix(&prefix_start);
@@ -956,7 +987,7 @@ impl<'a> JsonService<'a> {
             let raw_limit = remaining
                 .saturating_add(1)
                 .clamp(JSON_LIST_RAW_PAGE_MIN, JSON_LIST_RAW_PAGE_MAX);
-            let rows = self.persistence.scan_range(
+            let rows = self.reads.scan_range(
                 record.storage_branch_id(),
                 RowClass::Json,
                 Some(start.clone()),
@@ -994,6 +1025,16 @@ impl<'a> JsonService<'a> {
     fn scan_range_limited(
         &mut self,
         record: &BranchCatalogRecord,
+        start: Vec<u8>,
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Vec<JsonSampleRow>, EngineError> {
+        self.in_one_view(|reader| reader.scan_range_limited_in_view(record, start, end, limit))
+    }
+
+    fn scan_range_limited_in_view(
+        &mut self,
+        record: &BranchCatalogRecord,
         mut start: Vec<u8>,
         end: &[u8],
         limit: usize,
@@ -1002,7 +1043,7 @@ impl<'a> JsonService<'a> {
         while visible.len() < limit && start.as_slice() < end {
             let remaining = limit.saturating_sub(visible.len());
             let raw_limit = remaining.clamp(JSON_LIST_RAW_PAGE_MIN, JSON_LIST_RAW_PAGE_MAX);
-            let rows = self.persistence.scan_range(
+            let rows = self.reads.scan_range(
                 record.storage_branch_id(),
                 RowClass::Json,
                 Some(start.clone()),
@@ -1083,7 +1124,7 @@ impl<'a> JsonService<'a> {
         record: &BranchCatalogRecord,
         selector: ReadSelector,
     ) -> Result<Vec<PersistenceReadRow>, EngineError> {
-        self.persistence.scan_prefix(
+        self.reads.scan_prefix(
             record.storage_branch_id(),
             RowClass::Json,
             encode_json_space_prefix(&self.space),
@@ -1096,7 +1137,7 @@ impl<'a> JsonService<'a> {
         &mut self,
         record: &BranchCatalogRecord,
     ) -> Result<Vec<JsonIndexDefinition>, EngineError> {
-        self.persistence
+        self.reads
             .scan_prefix(
                 record.storage_branch_id(),
                 RowClass::JsonIndex,
