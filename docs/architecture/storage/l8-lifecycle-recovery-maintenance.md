@@ -630,6 +630,10 @@ operation has a precise rollback contract.
 
 ## Recovery Sequence
 
+> The current order, and what each step must restore, are stated in
+> [Storage Recovery Contract](./recovery-contract.md). The sketch below predates
+> the fork rebuild, timeline completion and coverage steps.
+
 Durable recovery should be explicit and testable:
 
 ```text

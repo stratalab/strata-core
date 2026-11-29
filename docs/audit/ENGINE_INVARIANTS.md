@@ -934,11 +934,21 @@ reachable when artifacts are absent.
 
 ### ARCH-004: One recovery model with deterministic ordering
 
-Recovery follows one fixed sequence: manifest/assembly → checkpoint install → quarantine
-inventory → per-branch table-manifest recovery → flush-watermark validation →
-orphaned-delta detection → WAL replay → checkpoint/manifest COMBINE → timeline re-seed →
-fork-child re-materialization → recovered-clock restoration. Each step's output MUST NOT
-depend on a later step's output. Replay MUST be deterministic (same records → same state)
+Recovery follows one fixed sequence (stated per step in
+`docs/architecture/storage/recovery-contract.md`):
+1. Assembly.
+2. The seeded branch: checkpoint install and timeline seed, quarantine inventory, its table
+   manifest, flush-watermark validation, orphaned-delta detection, the WAL fence scan, then
+   its checkpoint/manifest COMBINE and timeline re-seed.
+3. Catalog replay, pending releases, then the non-seeded branches' manifests, orphans,
+   checkpoint rows, COMBINE and timelines.
+4. WAL replay, ending with recovered-clock restoration.
+5. Fork-child re-materialization and fork timeline completion.
+6. Timestamp-coverage re-establishment, then format upgrade.
+
+Each step's output MUST NOT depend on a later step's output. Clock restoration precedes the
+fork rebuild safely: a rebuilt row copies a live source's row, which the clocks already
+cover. Replay MUST be deterministic (same records → same state)
 and idempotent (ACID-005). There is one version domain — `WalRecord` is keyed by
 commit_version; no separate txn-id axis exists to diverge.
 

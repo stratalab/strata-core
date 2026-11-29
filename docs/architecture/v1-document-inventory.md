@@ -96,7 +96,8 @@ later milestone.
 | `docs/architecture/storage/implementation-patterns.md` | Exists | Binding repeatable implementation patterns. |
 | `docs/architecture/storage/target-crate-shape-and-test-harness.md` | Exists | Binding target crate shape and test harness plan. |
 | `docs/architecture/storage/storage-space-id-registry.md` | Exists | Binding storage-owned storage-space registry. |
-| `docs/architecture/storage/commit-timeline-substrate.md` | Exists | Binding commit timeline placement contract. |
+| `docs/architecture/storage/commit-timeline-substrate.md` | Exists | Historical; superseded by the recovery contract. |
+| `docs/architecture/storage/recovery-contract.md` | Exists | Binding recovery contract: what durable recovery restores, from which source (#3808). |
 | `docs/spec/strata-storage-format-v1.md` | Exists | Draft public storage format specification; unstable until M3 freeze. |
 
 ## Engine Documents
