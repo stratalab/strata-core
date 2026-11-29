@@ -4100,9 +4100,12 @@ fn replay_admitted_record<S>(
 /// and replay only the WAL it replays. After a flush, commits can live in
 /// tables alone; without this term the timestamp floor restarts at the
 /// default, and the next commit lands at or below the history it follows.
+///
+/// The return type is spelled out rather than `LifecycleResult` so the
+/// mutation gate can build mutants for it (#3337).
 fn restored_branch_state_maxima(
     branch_catalog: &LifecycleBranchCatalog,
-) -> LifecycleResult<(CommitVersion, Option<Timestamp>)> {
+) -> Result<(CommitVersion, Option<Timestamp>), LifecycleError> {
     branch_catalog
         .list_branches(false)
         .into_iter()
