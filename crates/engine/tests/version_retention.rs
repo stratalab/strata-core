@@ -224,3 +224,50 @@ fn keep_all_history_survives_close_and_reopen_end_to_end() {
         .expect("oldest value exists after reopen");
     assert_eq!(oldest.as_bytes(), &[b'v', 0]);
 }
+
+/// #3792: a branch forked from flushed history defers the close checkpoint, so
+/// the source's flushed commits had no timeline group at reopen and an as-of
+/// read at one of their own timestamps was refused as after the latest commit.
+/// A crash after a flush did the same with no branch at all.
+#[test]
+fn flushed_history_reads_by_time_after_a_fork_close_or_a_crash() {
+    for (fork, clean_close) in [(true, true), (true, false), (false, false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut stamps = Vec::new();
+        {
+            let mut db = open(dir.path(), VersionRetention::KeepAll);
+            for index in 0..4u8 {
+                let outcome = db
+                    .kv(branch("default"), space("default"))
+                    .expect("default KV opens")
+                    .put(key(b"k"), value(&[b'v', index]))
+                    .expect("put succeeds")
+                    .commit();
+                stamps.push(outcome.timestamp());
+            }
+            db.flush_storage_branch_for_test(&branch("default"))
+                .expect("flush");
+            if fork {
+                db.branches()
+                    .expect("branch service opens")
+                    .fork_current(&branch("default"), branch("feature"))
+                    .expect("fork succeeds");
+            }
+            if clean_close {
+                db.close().expect("clean close");
+            }
+        }
+        let db = common::open_durable_database(dir.path()).expect("durable reopen");
+        let oldest = db
+            .kv(branch("default"), space("default"))
+            .expect("default KV opens")
+            .get_at(&key(b"k"), stamps[0])
+            .expect("flushed history reads by time after reopen")
+            .expect("value exists at its own timestamp");
+        assert_eq!(
+            oldest.as_bytes(),
+            &[b'v', 0],
+            "fork={fork} close={clean_close}"
+        );
+    }
+}

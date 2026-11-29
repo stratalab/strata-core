@@ -2494,3 +2494,118 @@ fn read_snapshot_refuses_another_branch_a_missing_branch_and_a_closed_runtime() 
     };
     assert_eq!(closed.code(), "failed_precondition.storage_api.state");
 }
+
+/// #3792: a durable runtime whose maintenance can be driven by hand, reopened
+/// on the same directory.
+#[cfg(feature = "localfs")]
+fn open_maintained(root: &std::path::Path) -> StorageApiResult<StorageRuntime<'static>> {
+    let backend: &'static StorageBackend =
+        crate::testkit::leak_static(StorageBackend::local_fs(root.to_path_buf()));
+    StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+            .with_maintenance_scheduling_policy(
+                crate::api::StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            ),
+        backend,
+    )
+    .map(crate::api::StorageOpenOutcome::into_runtime)
+}
+
+#[cfg(feature = "localfs")]
+fn value_at_timestamp(runtime: &StorageRuntime<'static>, micros: u64) -> Option<Vec<u8>> {
+    runtime
+        .read_point(&point_request(
+            b"timed",
+            ReadBound::AtTimestamp(Timestamp::from_micros(micros)),
+        ))
+        .expect("as-of read")
+        .row()
+        .map(|row| read_value(row).to_vec())
+}
+
+/// #3792: commits flushed after the last checkpoint are in neither its
+/// timeline group nor the rows WAL replay re-applies (their rows are already in
+/// the flushed table), so a crash used to drop them from the timeline while it
+/// still claimed to be complete: an as-of read between them answered from the
+/// last checkpointed commit, a stale value. Replay records their stamps from the
+/// WAL record instead.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_after_a_flush_keeps_the_flushed_commits_on_the_timeline() {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+    let root = temp_dir_for_api_test("read-flushed-commits-after-crash");
+    {
+        let mut runtime = open_maintained(&root).expect("durable open");
+        commit_put(&mut runtime, b"timed", b"p1", 10);
+        commit_put(&mut runtime, b"timed", b"p2", 20);
+        runtime
+            .enqueue_maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Checkpoint,
+                MaintenanceScope::Global,
+            ))
+            .expect("enqueue checkpoint");
+        runtime.drain_maintenance().expect("drain checkpoint");
+        commit_put(&mut runtime, b"timed", b"p3", 30);
+        commit_put(&mut runtime, b"timed", b"p4", 40);
+        runtime.flush_default_branch_for_test().expect("flush");
+        commit_put(&mut runtime, b"timed", b"p5", 50);
+        // Dropped without a close: a crash.
+    }
+    let runtime = reopen_after_drop(|| open_maintained(&root)).expect("reopen");
+    for (micros, expected) in [(15, b"p1"), (35, b"p3"), (45, b"p4"), (50, b"p5")] {
+        assert_eq!(
+            value_at_timestamp(&runtime, micros),
+            Some(expected.to_vec()),
+            "as of {micros}"
+        );
+    }
+}
+
+/// #3792: with no checkpoint at all, a crash after a flush left the timeline
+/// empty, so every as-of read of the flushed history was refused. Its stamps
+/// come back from the WAL; a time before the first commit still names it.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_before_any_checkpoint_keeps_flushed_history_readable_by_time() {
+    let root = temp_dir_for_api_test("read-flushed-history-no-checkpoint");
+    {
+        let mut runtime = open_maintained(&root).expect("durable open");
+        commit_put(&mut runtime, b"timed", b"p1", 10);
+        commit_put(&mut runtime, b"timed", b"p2", 20);
+        runtime.flush_default_branch_for_test().expect("flush");
+    }
+    let runtime = reopen_after_drop(|| open_maintained(&root)).expect("reopen");
+    assert_eq!(value_at_timestamp(&runtime, 15), Some(b"p1".to_vec()));
+    assert_eq!(value_at_timestamp(&runtime, 20), Some(b"p2".to_vec()));
+    let error = runtime
+        .read_point(&point_request(
+            b"timed",
+            ReadBound::AtTimestamp(Timestamp::from_micros(5)),
+        ))
+        .expect_err("before the first commit");
+    let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+        panic!("expected OutsideCommitTimeline, got {error:?}");
+    };
+    assert_eq!(edge, CommitTimelineEdge::BeforeFirstCommit);
+}
+
+/// #3792: replay also restores a flushed commit's wall-clock instant from its
+/// WAL record, so a wall-clock as-of resolves to it after a crash.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_after_a_flush_keeps_the_flushed_commits_wall_clock_instant() {
+    let root = temp_dir_for_api_test("read-flushed-instant-after-crash");
+    let instant = Timestamp::from_micros(1_788_000_000_000_000);
+    let committed = {
+        let mut runtime = open_maintained(&root).expect("durable open");
+        let committed = commit_put_with_committed_at(&mut runtime, b"timed", b"p1", 10, instant);
+        runtime.flush_default_branch_for_test().expect("flush");
+        committed
+    };
+    let runtime = reopen_after_drop(|| open_maintained(&root)).expect("reopen");
+    let resolved = runtime
+        .resolve_wall_clock(WallClockLookupRequest::new(branch(), instant))
+        .expect("the flushed commit's instant is on the timeline");
+    assert_eq!(resolved.version(), committed.commit_version());
+    assert_eq!(resolved.committed_at(), instant);
+}

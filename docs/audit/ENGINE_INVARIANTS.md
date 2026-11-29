@@ -2013,7 +2013,15 @@ Commits materialize NO timeline rows (W3.1c). The retained-timeline index is the
 current timeline source: it observes each commit's stamp at the single apply funnel —
 `retained_timeline().observe(...)` in `append_committed_rows_atomically` /
 `append_committed_row` (`branch/state/append.rs`), with the batch path observing only after
-full-batch success so a rollback leaves no trace. Completeness is a LIFECYCLE-layer mark
+full-batch success so a rollback leaves no trace. The one other observer is WAL replay of a
+commit whose rows are already durable (`AlreadyApplied` in `commit/replay.rs`, through
+`CommitBranchApplyTarget::observe_already_applied_commit`, #3792): a flush seals them, so the
+funnel never runs, and a commit the last checkpoint's group predates would otherwise drop out
+of an index that still claims to be complete — an as-of read inside that run answered from the
+older commit before it. The record is the commit's own stamp and carries its wall-clock
+instant. This covers every commit replay visits; on a single-branch runtime a flush also
+advances the replay start past flushed commits no group covers, which replay then never sees
+(#3798). Completeness is a LIFECYCLE-layer mark
 (`mark_complete_from_birth` for in-process creation; recovery seeds/marks per DUR-011) —
 direct state construction is incomplete-by-default. Consumers materialize views from the
 index (`timeline_view_or_index`), re-consult after seeding on the scan fallback, and CLAMP
@@ -2022,7 +2030,11 @@ beyond the tip is unprovable, never proven-absent. Testkit corollary: harness or
 the index, never a timeline-space scan (the #2848/#2896 class).
 
 **Audit**: Verify `prepare_commit_rows` emits no timeline rows (`commit/cache.rs`); verify
-`observe` has no caller outside the append funnel; verify the batch-path late observation;
+`observe` has no caller outside the append funnel and the replay `AlreadyApplied` arm, and that
+the arm also restores `committed_at`
+(`test_a_crash_after_a_flush_keeps_the_flushed_commits_on_the_timeline`,
+`test_a_crash_after_a_flush_keeps_the_flushed_commits_wall_clock_instant` in
+`api/tests/read.rs`); verify the batch-path late observation;
 verify `timeline_view_or_index` and both lookup surfaces clamp and re-seed
 (`api/runtime/data.rs`, `timeline_index.rs`). DUR-011 holds the content-vs-coverage
 authority law this mechanism serves.
