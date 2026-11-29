@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use strata_core::{BranchId, CommitVersion};
+use strata_core::{BranchId, CommitVersion, Timestamp};
 
 use crate::api::{StorageKey, StorageSpaceId, StorageValue};
 
@@ -50,6 +50,31 @@ struct LoggedCommit {
     version: CommitVersion,
     state: AckState,
     mutations: Vec<RecordedMutation>,
+    /// The commit timestamp the runtime acknowledged, when the caller
+    /// recorded one (the whole-DB simulation's timestamp oracles need it).
+    #[cfg_attr(
+        not(any(test, feature = "fault-injection")),
+        expect(
+            dead_code,
+            reason = "read only by the whole-DB simulation's timestamp oracles, which compile with `test` or `fault-injection`"
+        )
+    )]
+    timestamp: Option<Timestamp>,
+}
+
+/// Where a timestamp lands on a branch's modeled commit timeline: the
+/// at-or-before rule of the temporal contract (decision 6).
+#[cfg(any(test, feature = "fault-injection"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModelTimestampResolution {
+    /// The branch has no commit with a recorded timestamp.
+    Empty,
+    /// Before the branch's earliest commit.
+    BeforeFirst,
+    /// After the branch's latest commit.
+    AfterLatest,
+    /// The greatest version whose timestamp is at or before the request.
+    Matched(CommitVersion),
 }
 
 /// `(space, key)` map key for reconstructed state.
@@ -87,7 +112,137 @@ impl ExpectedState {
             version,
             state: AckState::Acknowledged,
             mutations,
+            timestamp: None,
         });
+    }
+
+    /// `record_ack` with the commit timestamp the runtime acknowledged.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn record_ack_at(
+        &mut self,
+        branch: BranchId,
+        version: CommitVersion,
+        timestamp: Timestamp,
+        mutations: Vec<RecordedMutation>,
+    ) {
+        self.log.push(LoggedCommit {
+            branch,
+            version,
+            state: AckState::Acknowledged,
+            mutations,
+            timestamp: Some(timestamp),
+        });
+    }
+
+    /// The greatest recorded `(version, timestamp)` below `version` on the
+    /// branches `include` admits: commit versions and timestamps come from one
+    /// allocator, so a new commit's timestamp must exceed it. Callers admit
+    /// only branches whose surviving rows the model knows exactly. The
+    /// recovered floor covers surviving rows alone, so a deleted generation's
+    /// or a shed commit's stamps may be reissued (MVCC-007).
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn latest_stamp_below(
+        &self,
+        version: CommitVersion,
+        include: impl Fn(BranchId) -> bool,
+    ) -> Option<(CommitVersion, Timestamp)> {
+        self.log
+            .iter()
+            .filter(|commit| commit.version < version && include(commit.branch))
+            .filter_map(|commit| commit.timestamp.map(|ts| (commit.version, ts)))
+            .max()
+    }
+
+    /// The recorded timestamp of the commit at exactly `version`.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn timestamp_at(
+        &self,
+        branch: BranchId,
+        version: CommitVersion,
+    ) -> Option<Timestamp> {
+        self.log
+            .iter()
+            .find(|commit| commit.branch == branch && commit.version == version)
+            .and_then(|commit| commit.timestamp)
+    }
+
+    /// Every `(version, timestamp)` on `branch`'s modeled timeline, ascending
+    /// by version.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn timeline(&self, branch: BranchId) -> Vec<(CommitVersion, Timestamp)> {
+        let mut timeline: Vec<(CommitVersion, Timestamp)> = self
+            .log
+            .iter()
+            .filter(|commit| commit.branch == branch)
+            .filter_map(|commit| commit.timestamp.map(|ts| (commit.version, ts)))
+            .collect();
+        timeline.sort_unstable();
+        timeline.dedup();
+        timeline
+    }
+
+    /// Resolve `timestamp` on `branch`'s modeled timeline at-or-before; when
+    /// several commits share a timestamp the greatest version wins.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn resolve_timestamp(
+        &self,
+        branch: BranchId,
+        timestamp: Timestamp,
+    ) -> ModelTimestampResolution {
+        let timeline = self.timeline(branch);
+        let (Some(first), Some(latest)) = (timeline.first(), timeline.last()) else {
+            return ModelTimestampResolution::Empty;
+        };
+        if timestamp < first.1 {
+            return ModelTimestampResolution::BeforeFirst;
+        }
+        if timestamp > latest.1 {
+            return ModelTimestampResolution::AfterLatest;
+        }
+        timeline
+            .iter()
+            .filter(|(_, ts)| *ts <= timestamp)
+            .map(|(version, _)| *version)
+            .max()
+            .map_or(
+                ModelTimestampResolution::BeforeFirst,
+                ModelTimestampResolution::Matched,
+            )
+    }
+
+    /// Every change `branch`'s modeled history holds for one key, newest
+    /// first: `(version, value)`, a `None` value marking a tombstone.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn key_history(
+        &self,
+        branch: BranchId,
+        space: &StorageSpaceId,
+        key: &StorageKey,
+    ) -> Vec<(CommitVersion, Option<StorageValue>)> {
+        let mut history: Vec<(CommitVersion, Option<StorageValue>)> = self
+            .log
+            .iter()
+            .filter(|commit| commit.branch == branch)
+            .flat_map(|commit| {
+                commit
+                    .mutations
+                    .iter()
+                    .filter_map(move |mutation| match mutation {
+                        RecordedMutation::Put {
+                            space: s,
+                            key: k,
+                            value,
+                        } if s == space && k == key => Some((commit.version, Some(value.clone()))),
+                        RecordedMutation::Delete { space: s, key: k } if s == space && k == key => {
+                            Some((commit.version, None))
+                        }
+                        _ => None,
+                    })
+            })
+            .collect();
+        history.sort_by(|a, b| b.0.cmp(&a.0));
+        history.dedup_by(|a, b| a.0 == b.0);
+        history
     }
 
     /// Record the crash op (or an op whose `commit()` returned `Err`) as
@@ -115,6 +270,7 @@ impl ExpectedState {
             version,
             state: AckState::InDoubt,
             mutations,
+            timestamp: None,
         });
         version
     }
@@ -253,7 +409,7 @@ impl ExpectedState {
 mod tests {
     use super::{ExpectedState, OracleDurability, RecordedMutation};
     use crate::api::{StorageKey, StorageSpaceId, StorageValue};
-    use strata_core::{BranchId, CommitVersion};
+    use strata_core::{BranchId, CommitVersion, Timestamp};
 
     fn space() -> StorageSpaceId {
         StorageSpaceId::new(vec![0x20]).expect("space")
@@ -388,6 +544,116 @@ mod tests {
                 CommitVersion::new(1),
                 CommitVersion::ZERO
             ],
+        );
+    }
+
+    fn other_branch() -> BranchId {
+        BranchId::from_bytes([2; BranchId::BYTE_LEN])
+    }
+
+    fn v(version: u64) -> CommitVersion {
+        CommitVersion::new(version)
+    }
+
+    fn t(micros: u64) -> Timestamp {
+        Timestamp::from_micros(micros)
+    }
+
+    /// `branch()`: v2@t20, v4@t40 and v5@t40 (a tie); `other_branch()`: v3@t30
+    /// and v6@t60.
+    fn stamped_model() -> ExpectedState {
+        let mut model = ExpectedState::new(OracleDurability::Standard);
+        model.record_ack_at(branch(), v(2), t(20), vec![put(0, 2)]);
+        model.record_ack_at(other_branch(), v(3), t(30), vec![put(0, 3)]);
+        model.record_ack_at(branch(), v(4), t(40), vec![put(0, 4)]);
+        model.record_ack_at(branch(), v(5), t(40), vec![del(0)]);
+        model.record_ack_at(other_branch(), v(6), t(60), vec![put(1, 6)]);
+        model
+    }
+
+    #[test]
+    fn resolve_timestamp_is_at_or_before_and_ties_go_to_the_greatest_version() {
+        use super::ModelTimestampResolution::{AfterLatest, BeforeFirst, Empty, Matched};
+        let model = stamped_model();
+        let resolve = |micros| model.resolve_timestamp(branch(), t(micros));
+        assert_eq!(resolve(19), BeforeFirst);
+        assert_eq!(
+            resolve(20),
+            Matched(v(2)),
+            "the first commit's own timestamp"
+        );
+        assert_eq!(
+            resolve(39),
+            Matched(v(2)),
+            "at-or-before, never the next commit"
+        );
+        assert_eq!(
+            resolve(40),
+            Matched(v(5)),
+            "a tie resolves to the greatest version"
+        );
+        assert_eq!(resolve(41), AfterLatest);
+        assert_eq!(
+            model.resolve_timestamp(BranchId::from_bytes([9; BranchId::BYTE_LEN]), t(40)),
+            Empty
+        );
+        // A commit recorded without a timestamp is not on the timeline.
+        let mut unstamped = ExpectedState::new(OracleDurability::Standard);
+        unstamped.record_ack(branch(), v(1), vec![put(0, 1)]);
+        assert_eq!(unstamped.resolve_timestamp(branch(), t(1)), Empty);
+    }
+
+    #[test]
+    fn timeline_and_timestamp_at_stay_on_their_branch() {
+        let model = stamped_model();
+        assert_eq!(
+            model.timeline(branch()),
+            vec![(v(2), t(20)), (v(4), t(40)), (v(5), t(40))]
+        );
+        assert_eq!(
+            model.timeline(other_branch()),
+            vec![(v(3), t(30)), (v(6), t(60))]
+        );
+        assert_eq!(model.timestamp_at(branch(), v(4)), Some(t(40)));
+        assert_eq!(
+            model.timestamp_at(branch(), v(3)),
+            None,
+            "v3 is the other branch's"
+        );
+        assert_eq!(model.timestamp_at(other_branch(), v(3)), Some(t(30)));
+    }
+
+    #[test]
+    fn latest_stamp_below_is_strictly_below_and_honors_the_filter() {
+        let model = stamped_model();
+        let all = |_: BranchId| true;
+        assert_eq!(model.latest_stamp_below(v(6), all), Some((v(5), t(40))));
+        assert_eq!(model.latest_stamp_below(v(7), all), Some((v(6), t(60))));
+        assert_eq!(model.latest_stamp_below(v(2), all), None, "strictly below");
+        let only_branch = |candidate: BranchId| candidate == branch();
+        assert_eq!(
+            model.latest_stamp_below(v(7), only_branch),
+            Some((v(5), t(40)))
+        );
+        let only_other = |candidate: BranchId| candidate == other_branch();
+        assert_eq!(
+            model.latest_stamp_below(v(6), only_other),
+            Some((v(3), t(30)))
+        );
+        assert_eq!(model.latest_stamp_below(v(7), |_: BranchId| false), None);
+    }
+
+    #[test]
+    fn key_history_is_newest_first_per_branch_and_key() {
+        let model = stamped_model();
+        assert_eq!(
+            model.key_history(branch(), &space(), &key(0)),
+            vec![(v(5), None), (v(4), Some(value(4))), (v(2), Some(value(2)))]
+        );
+        assert_eq!(model.key_history(branch(), &space(), &key(1)), Vec::new());
+        assert_eq!(
+            model.key_history(other_branch(), &space(), &key(1)),
+            vec![(v(6), Some(value(6)))]
         );
     }
 }

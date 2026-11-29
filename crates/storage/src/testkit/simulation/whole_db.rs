@@ -29,6 +29,10 @@
 //! health-vs-truth after every reopen. Every run's facts replay bit-exact
 //! from the seed.
 
+#[cfg(test)]
+mod recovery_pins;
+mod recovery_probes;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -44,7 +48,7 @@ use crate::api::{
 };
 use crate::testkit::recovery_oracle::model::{ExpectedState, OracleDurability, RecordedMutation};
 use crate::testkit::recovery_oracle::verify::{
-    classify_recovered, scan_recovered, CrashFamily, RecoveredState,
+    classify_recovered, scan_recovered, CrashFamily, RecoveredState, RecoveryOracleViolation,
 };
 use crate::testkit::recovery_oracle::workload::{
     default_branch, generate_workload, oracle_prefix_key, oracle_space, to_commit_mutation,
@@ -67,6 +71,119 @@ const RECLAIM_CADENCE_TICK_MS: u64 = 1_000;
 /// close drive runs to its fixed point (debt gone or a sweep deferred) and never
 /// depends on wall-clock time.
 const SIM_CLOSE_RECLAIM_BUDGET: Duration = Duration::from_secs(3_600);
+/// Decorrelates the recovery probes' rng stream from the action stream.
+const PROBE_SALT: u64 = 0x5052_4f42_455f_3031;
+
+/// Which actions a trajectory draws and which oracles watch it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent test switches: each grammar or oracle is on or off on its own"
+)]
+pub(crate) struct SimProfile {
+    /// The recovery grammar adds pruning compactions and branch clears to the
+    /// classic one; the classic grammar is the per-PR lane's, unchanged.
+    recovery_grammar: bool,
+    /// Branch clears join the recovery grammar.
+    clears: bool,
+    /// The version retention window every open runs with (pruning needs one).
+    retention_window: Option<u64>,
+    /// The recovery-contract probes (`recovery_probes`) run every step.
+    probes: bool,
+    /// A second branch lives from the first open on and is never deleted,
+    /// as the engine's system branch does: the product's shape, which keeps
+    /// the storage runtime off its single-branch paths.
+    system_branch: bool,
+}
+
+impl SimProfile {
+    /// The per-PR lane's trajectories, exactly.
+    pub(crate) const CLASSIC: Self = Self {
+        recovery_grammar: false,
+        clears: false,
+        retention_window: None,
+        probes: false,
+        system_branch: false,
+    };
+
+    /// The product's shape: a second branch is always live.
+    #[cfg(test)]
+    pub(crate) const fn with_system_branch(mut self) -> Self {
+        self.system_branch = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_probes(mut self) -> Self {
+        self.probes = true;
+        self
+    }
+
+    /// Pruning compactions under a retention window, plus the probes.
+    #[cfg(test)]
+    pub(crate) const fn pruning(retention_window: u64) -> Self {
+        Self {
+            recovery_grammar: true,
+            clears: false,
+            retention_window: Some(retention_window),
+            probes: true,
+            system_branch: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_clears(mut self) -> Self {
+        self.recovery_grammar = true;
+        self.clears = true;
+        self
+    }
+}
+
+/// What stopped an aborted trajectory, as a class rather than a message: the
+/// oracle or phase that failed. The recovery pins match on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SimAbort {
+    /// A reopen failed with this storage error code.
+    ReopenFailed { code: &'static str },
+    /// A reopened branch's state is not a prefix of its history.
+    ReopenPrefix(ViolationKind),
+    /// A branch's state stopped being a prefix of its history mid-epoch.
+    StepPrefix(ViolationKind),
+    /// The footprint oracle found this debt.
+    Footprint(FootprintDebt),
+}
+
+/// A prefix-oracle violation's variant (`RecoveryOracleViolation`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ViolationKind {
+    LostAck,
+    Phantom,
+    TornBatch,
+    Gap,
+}
+
+impl ViolationKind {
+    const fn of(violation: &RecoveryOracleViolation) -> Self {
+        match violation {
+            RecoveryOracleViolation::LostAck { .. } => Self::LostAck,
+            RecoveryOracleViolation::Phantom { .. } => Self::Phantom,
+            RecoveryOracleViolation::TornBatch { .. } => Self::TornBatch,
+            RecoveryOracleViolation::Gap { .. } => Self::Gap,
+        }
+    }
+}
+
+/// What a failed footprint audit found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FootprintDebt {
+    /// The diagnostics could not be read, or their state was not known.
+    Unreadable,
+    /// Unreferenced or quarantined table objects, with no deferral recorded.
+    TableObjects,
+    SupersededSnapshots,
+    TimelineSegments,
+}
+
 /// Every filesystem persistence model, for seeded epoch endings.
 const FS_MODELS: [FsModel; 4] = [
     FsModel::OrderedAtomic,
@@ -99,6 +216,11 @@ enum DbAction {
     /// One idle tick of the reclaim cadence: the clock advances past the
     /// quiescence debounce and the queue drains (slice 13).
     ReclaimCadence,
+    /// Recovery grammar: compact a seeded live branch, pruning under the
+    /// retention window.
+    Compact,
+    /// Recovery grammar: clear a seeded live branch.
+    Clear,
 }
 
 impl DbAction {
@@ -114,6 +236,8 @@ impl DbAction {
             DbAction::EnqueueCheckpoint => "enqueue_checkpoint",
             DbAction::AdvanceClock(_) => "advance_clock",
             DbAction::ReclaimCadence => "reclaim_cadence",
+            DbAction::Compact => "compact",
+            DbAction::Clear => "clear",
         }
     }
 }
@@ -133,8 +257,11 @@ pub(super) fn reopen_version_domain_bound(
     }
 }
 
-fn draw_action(rng: &mut SplitMix64) -> DbAction {
-    match rng.gen_u8_below(17) {
+fn draw_action(rng: &mut SplitMix64, profile: SimProfile) -> DbAction {
+    // The classic grammar draws below 17, exactly as before the recovery
+    // grammar existed, so the per-PR lane's seeds replay unchanged.
+    let arms = if profile.recovery_grammar { 20 } else { 17 };
+    match rng.gen_u8_below(arms) {
         // Commits dominate so every other action races real write load.
         0..=6 => DbAction::Commit,
         7 => DbAction::ForkCurrent,
@@ -145,7 +272,9 @@ fn draw_action(rng: &mut SplitMix64) -> DbAction {
         12 => DbAction::EnqueueFlush,
         13 => DbAction::EnqueueCheckpoint,
         14 | 15 => DbAction::AdvanceClock(u64::from(rng.gen_u8_below(50))),
-        _ => DbAction::ReclaimCadence,
+        16 => DbAction::ReclaimCadence,
+        19 if profile.clears => DbAction::Clear,
+        _ => DbAction::Compact,
     }
 }
 
@@ -191,6 +320,30 @@ impl EpochEnding {
     }
 }
 
+/// How a branch's current incarnation began, for finding signatures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BranchOrigin {
+    Root,
+    ForkCurrent,
+    ForkAtVersion,
+    Recreated,
+    Cleared,
+    Resurrected,
+}
+
+impl BranchOrigin {
+    const fn label(self) -> &'static str {
+        match self {
+            BranchOrigin::Root => "root",
+            BranchOrigin::ForkCurrent => "fork_current",
+            BranchOrigin::ForkAtVersion => "fork_at_version",
+            BranchOrigin::Recreated => "recreated",
+            BranchOrigin::Cleared => "cleared",
+            BranchOrigin::Resurrected => "resurrected",
+        }
+    }
+}
+
 /// Model-side branch bookkeeping.
 #[derive(Clone, Debug, PartialEq)]
 struct BranchBook {
@@ -199,6 +352,29 @@ struct BranchBook {
     /// The deletion was acknowledged by the runtime (drives the
     /// stay-dead-under-`ZeroLoss` oracle after a crash).
     delete_acked: bool,
+    origin: BranchOrigin,
+    /// The epoch this incarnation began in.
+    born_epoch: usize,
+    /// The model knows this branch's history exactly. A lossy crash whose
+    /// surviving watermark is ambiguous (shed commits that changed no live
+    /// state) clears it, and the probes then skip the branch.
+    model_exact: bool,
+    /// The highest retained-history floor observed on this incarnation.
+    max_floor: Option<CommitVersion>,
+}
+
+impl BranchBook {
+    const fn born(generation: u64, origin: BranchOrigin, epoch: usize, exact: bool) -> Self {
+        Self {
+            generation,
+            alive: true,
+            delete_acked: false,
+            origin,
+            born_epoch: epoch,
+            model_exact: exact,
+            max_floor: None,
+        }
+    }
 }
 
 /// Deterministic facts of one whole-DB run — state and sequencing only, so a
@@ -229,6 +405,18 @@ pub(super) struct WholeDbFacts {
     reclaim_passes: u64,
     /// Orphaned snapshots the `OrphanedSnapshot` endings actually planted.
     orphaned_snapshots_planted: usize,
+    /// Recovery-contract mismatches the probes recorded.
+    findings: Vec<recovery_probes::SimFinding>,
+    timestamp_probes_ok: usize,
+    version_probes_ok: usize,
+    history_probes_ok: usize,
+    /// Probes on a version below the floor that refused, as they must.
+    probes_refused_below_floor: usize,
+    probes_skipped_inexact: usize,
+    compactions: usize,
+    clears: usize,
+    clears_refused: usize,
+    max_floor_seen: u64,
 }
 
 /// One Audit-tier footprint reading (space-reclamation contract §3.5), a
@@ -305,6 +493,30 @@ impl WholeDbFacts {
     pub(super) fn epochs(&self) -> usize {
         self.epoch_endings.len()
     }
+    #[cfg(test)]
+    pub(crate) fn findings(&self) -> &[recovery_probes::SimFinding] {
+        &self.findings
+    }
+    /// The probe counters, for a sweep's non-vacuity check: timestamp,
+    /// version and history probes that passed, refusals below the floor,
+    /// compactions, clears, the highest floor any branch reached, probe
+    /// rounds skipped on branches the model no longer knows exactly, and
+    /// clears refused.
+    #[cfg(test)]
+    pub(crate) fn probe_counters(&self) -> [usize; 9] {
+        [
+            self.timestamp_probes_ok,
+            self.version_probes_ok,
+            self.history_probes_ok,
+            self.probes_refused_below_floor,
+            self.compactions,
+            self.clears,
+            // Saturates: a floor past `usize::MAX` reads as the maximum.
+            usize::try_from(self.max_floor_seen).unwrap_or(usize::MAX),
+            self.probes_skipped_inexact,
+            self.clears_refused,
+        ]
+    }
     pub(super) fn crashed_epochs(&self) -> usize {
         self.epoch_endings
             .iter()
@@ -317,9 +529,16 @@ fn pool_branch(slot: u8) -> BranchId {
     BranchId::from_bytes([0xB0 + slot; BranchId::BYTE_LEN])
 }
 
+/// The always-live second branch of the product-shaped profile.
+fn system_branch() -> BranchId {
+    BranchId::from_bytes([0xEE; BranchId::BYTE_LEN])
+}
+
 fn branch_label(branch: BranchId) -> String {
     if branch == default_branch() {
         "default".to_owned()
+    } else if branch == system_branch() {
+        "system".to_owned()
     } else {
         format!("pool-{:02x}", branch.as_bytes()[0])
     }
@@ -330,6 +549,21 @@ fn branch_label(branch: BranchId) -> String {
 /// branches, and insertion order is itself seed-deterministic.
 struct WholeDbSim {
     seed: u64,
+    profile: SimProfile,
+    /// The probes' own rng stream (see `recovery_probes`).
+    probe_rng: SplitMix64,
+    /// The epoch now running.
+    epoch: usize,
+    /// `STRATA_SIM_TRACE` set: every action prints as it runs.
+    trace: bool,
+    /// The branch the current action targeted, for the trace.
+    traced_branch: Option<BranchId>,
+    /// A commit's timestamp went backwards (as #3803's did). Every timestamp read
+    /// after it may resolve to the wrong commit, so later findings carry a
+    /// tag and a sweep can tell them from defects of their own.
+    timestamps_regressed: bool,
+    /// The class of the failure that aborted the trajectory, if one did.
+    abort: Option<SimAbort>,
     durability: StorageDurabilityPolicy,
     model: ExpectedState,
     books: Vec<(BranchId, BranchBook)>,
@@ -342,7 +576,12 @@ struct WholeDbSim {
 }
 
 impl WholeDbSim {
+    #[cfg(test)]
     fn new(seed: u64, total_steps: usize) -> Self {
+        Self::with_profile(seed, total_steps, SimProfile::CLASSIC)
+    }
+
+    fn with_profile(seed: u64, total_steps: usize, profile: SimProfile) -> Self {
         let durability = if seed & 1 == 0 {
             StorageDurabilityPolicy::Always
         } else {
@@ -355,14 +594,17 @@ impl WholeDbSim {
         };
         let books = vec![(
             default_branch(),
-            BranchBook {
-                generation: 1,
-                alive: true,
-                delete_acked: false,
-            },
+            BranchBook::born(1, BranchOrigin::Root, 0, true),
         )];
         Self {
             seed,
+            profile,
+            probe_rng: SplitMix64::new(seed ^ PROBE_SALT),
+            epoch: 0,
+            trace: std::env::var_os("STRATA_SIM_TRACE").is_some(),
+            traced_branch: None,
+            timestamps_regressed: false,
+            abort: None,
             durability,
             model: ExpectedState::new(oracle_durability),
             books,
@@ -428,7 +670,13 @@ impl WholeDbSim {
         for version in versions {
             if let Some(mutations) = self.model.mutations_at(source, version) {
                 let mutations = mutations.to_vec();
-                self.model.record_ack(target, version, mutations);
+                match self.model.timestamp_at(source, version) {
+                    Some(timestamp) => {
+                        self.model
+                            .record_ack_at(target, version, timestamp, mutations);
+                    }
+                    None => self.model.record_ack(target, version, mutations),
+                }
             }
         }
     }
@@ -444,8 +692,9 @@ impl WholeDbSim {
         rng: &mut SplitMix64,
         step: usize,
     ) -> Result<(), TestkitError> {
-        let action = draw_action(rng);
+        let action = draw_action(rng, self.profile);
         self.facts.action_trace.push(action.label());
+        let books_before = self.trace.then(|| self.books.clone());
         match action {
             DbAction::Commit => self.apply_commit(runtime, rng, step)?,
             DbAction::ForkCurrent | DbAction::ForkAtVersion => {
@@ -496,13 +745,15 @@ impl WholeDbSim {
                 }
                 self.model.forget_branch(target);
                 self.seed_fork_model(source, target, watermark);
+                let origin = if matches!(action, DbAction::ForkCurrent) {
+                    BranchOrigin::ForkCurrent
+                } else {
+                    BranchOrigin::ForkAtVersion
+                };
+                let exact = self.book(source).is_some_and(|book| book.model_exact);
                 self.upsert_book(
                     target,
-                    BranchBook {
-                        generation,
-                        alive: true,
-                        delete_acked: false,
-                    },
+                    BranchBook::born(generation, origin, self.epoch, exact),
                 );
                 self.facts.forks += 1;
             }
@@ -562,10 +813,9 @@ impl WholeDbSim {
                 // Fresh empty branch: the old log would poison the prefix
                 // search, and the recreate supersedes the acked deletion.
                 self.model.forget_branch(target);
+                let epoch = self.epoch;
                 let book = self.book_mut(target).expect("book exists");
-                book.generation = generation;
-                book.alive = true;
-                book.delete_acked = false;
+                *book = BranchBook::born(generation, BranchOrigin::Recreated, epoch, true);
                 self.facts.recreates += 1;
             }
             DbAction::DrainMaintenance => {
@@ -575,6 +825,7 @@ impl WholeDbSim {
             }
             DbAction::EnqueueFlush => {
                 let branch = self.pick_live(rng);
+                self.traced_branch = Some(branch);
                 let _ = runtime.enqueue_maintenance(&MaintenanceRequest::new(
                     MaintenanceTask::Flush,
                     MaintenanceScope::Branch(branch),
@@ -582,6 +833,7 @@ impl WholeDbSim {
             }
             DbAction::EnqueueCheckpoint => {
                 let branch = self.pick_live(rng);
+                self.traced_branch = Some(branch);
                 let _ = runtime.enqueue_maintenance(&MaintenanceRequest::new(
                     MaintenanceTask::Checkpoint,
                     MaintenanceScope::Branch(branch),
@@ -598,6 +850,38 @@ impl WholeDbSim {
                     .drain_maintenance()
                     .map_err(|err| self.error(step, format!("reclaim cadence drain: {err:?}")))?;
             }
+            DbAction::Compact => {
+                let branch = self.pick_live(rng);
+                self.traced_branch = Some(branch);
+                // The pruning dispatch: the public compaction drain never prunes.
+                runtime
+                    .force_branch_compaction_for_test(branch)
+                    .map_err(|err| self.error(step, format!("compact: {err:?}")))?;
+                self.facts.compactions += 1;
+            }
+            DbAction::Clear => {
+                let branch = self.pick_live(rng);
+                let generation = self.book(branch).map_or(1, |book| book.generation);
+                match runtime.branch(&BranchRequest::new(
+                    branch,
+                    BranchAction::Clear,
+                    Some(BranchGeneration::new(generation)),
+                )) {
+                    Ok(_) => {
+                        // A cleared branch is empty with no history; it keeps
+                        // its identity and generation.
+                        self.model.forget_branch(branch);
+                        let epoch = self.epoch;
+                        let book = self.book_mut(branch).expect("book exists");
+                        *book = BranchBook::born(generation, BranchOrigin::Cleared, epoch, true);
+                        self.facts.clears += 1;
+                    }
+                    Err(crate::api::StorageApiError::BranchHasDependentChildren { .. }) => {
+                        self.facts.clears_refused += 1;
+                    }
+                    Err(err) => return Err(self.error(step, format!("clear: {err:?}"))),
+                }
+            }
         }
 
         // Per-step safety on the touched surface: every live branch's visible
@@ -608,6 +892,38 @@ impl WholeDbSim {
         // Seeded temporal probe.
         if rng.next_u64() % TEMPORAL_PROBE_CADENCE == 0 {
             self.temporal_probe(runtime, rng, step)?;
+        }
+
+        if let Some(before) = books_before {
+            let changed: Vec<String> = self
+                .books
+                .iter()
+                .filter(|entry| !before.contains(entry))
+                .map(|(branch, book)| {
+                    format!(
+                        "{}:g{}{}{}",
+                        branch_label(*branch),
+                        book.generation,
+                        if book.alive { "" } else { ":dead" },
+                        format_args!(":{}", book.origin.label())
+                    )
+                })
+                .collect();
+            eprintln!(
+                "TRACE seed={} epoch={} step={step} {} {} {}",
+                self.seed,
+                self.epoch,
+                action.label(),
+                // An action that targets no branch traces none.
+                self.traced_branch
+                    .take()
+                    .map(branch_label)
+                    .unwrap_or_default(),
+                changed.join(" ")
+            );
+        }
+        if self.profile.probes {
+            self.recovery_probes(runtime, step)?;
         }
 
         // The failure ring must stay silent (the #2763 surface).
@@ -636,6 +952,7 @@ impl WholeDbSim {
             return Ok(());
         }
         let branch = self.pick_live(rng);
+        self.traced_branch = Some(branch);
         let mutations = self.workload[self.commit_index].clone();
         self.commit_index += 1;
         let batch = CommitBatch::new(
@@ -647,17 +964,50 @@ impl WholeDbSim {
         let summary = runtime
             .commit(&batch)
             .map_err(|err| self.error(step, format!("commit: {err:?}")))?;
+        if self.profile.probes {
+            let books = &self.books;
+            let exact_and_live = |candidate: BranchId| {
+                books
+                    .iter()
+                    .any(|(id, book)| *id == candidate && book.alive && book.model_exact)
+            };
+            if let Some((below, stamp)) = self
+                .model
+                .latest_stamp_below(summary.commit_version(), exact_and_live)
+            {
+                if summary.commit_timestamp() <= stamp {
+                    self.timestamps_regressed = true;
+                    let kind = self.branch_kind(branch);
+                    self.facts.findings.push(recovery_probes::SimFinding {
+                        step,
+                        signature: format!("commit.timestamp_not_after_prior[{kind}]"),
+                        detail: format!(
+                            "v{} at t{} on {}, but v{} was at t{}",
+                            summary.commit_version().as_u64(),
+                            summary.commit_timestamp().as_micros(),
+                            branch_label(branch),
+                            below.as_u64(),
+                            stamp.as_micros()
+                        ),
+                    });
+                }
+            }
+        }
         self.facts
             .acked_versions
             .push(summary.commit_version().as_u64());
-        self.model
-            .record_ack(branch, summary.commit_version(), mutations);
+        self.model.record_ack_at(
+            branch,
+            summary.commit_version(),
+            summary.commit_timestamp(),
+            mutations,
+        );
         Ok(())
     }
 
     /// The recovered-prefix oracle on one branch's live scan.
     fn assert_branch_prefix(
-        &self,
+        &mut self,
         runtime: &StorageRuntime<'_>,
         branch: BranchId,
         family: CrashFamily,
@@ -673,6 +1023,7 @@ impl WholeDbSim {
         )
         .map_err(|err| self.error(step, format!("{label} scan: {err}")))?;
         if let Err(violation) = classify_recovered(&self.model, branch, &recovered, family) {
+            self.abort = Some(SimAbort::StepPrefix(ViolationKind::of(&violation)));
             return Err(self.error(
                 step,
                 format!(
@@ -810,6 +1161,7 @@ impl WholeDbSim {
                 })?;
                 if let Err(violation) = classify_recovered(&self.model, branch, &recovered, family)
                 {
+                    self.abort = Some(SimAbort::ReopenPrefix(ViolationKind::of(&violation)));
                     return Err(self.error(
                         epoch,
                         format!(
@@ -828,11 +1180,22 @@ impl WholeDbSim {
                         .model
                         .max_version(branch)
                         .unwrap_or(CommitVersion::ZERO);
-                    let survived = self
+                    let matching: Vec<CommitVersion> = self
                         .model
                         .candidate_watermarks(branch, upper)
                         .into_iter()
-                        .find(|w| self.model.live_state_at(branch, *w) == recovered);
+                        .filter(|w| self.model.live_state_at(branch, *w) == recovered)
+                        .collect();
+                    if matching.len() != 1 {
+                        // Shed commits that changed no live state leave the
+                        // surviving watermark ambiguous, and a recovered state
+                        // no candidate matches (a fork child emptied of its
+                        // inherited rows) leaves it unknown.
+                        if let Some(book) = self.book_mut(branch) {
+                            book.model_exact = false;
+                        }
+                    }
+                    let survived = matching.first().copied();
                     if let Some(watermark) = survived {
                         if self.model.last_acked_version(branch) != Some(watermark) {
                             self.model.truncate_branch_above(branch, watermark);
@@ -870,6 +1233,8 @@ impl WholeDbSim {
                             &state,
                             CrashFamily::OnDiskDamage,
                         ) {
+                            self.abort =
+                                Some(SimAbort::ReopenPrefix(ViolationKind::of(&violation)));
                             return Err(self.error(
                                 epoch,
                                 format!(
@@ -881,10 +1246,22 @@ impl WholeDbSim {
                         let book = self.book_mut(branch).expect("book exists");
                         book.alive = true;
                         book.delete_acked = false;
+                        book.origin = BranchOrigin::Resurrected;
+                        book.model_exact = false;
                         self.facts.resurrections += 1;
                     }
                     _ => {}
                 }
+            }
+        }
+
+        if self.profile.probes {
+            let zero_loss = matches!(family, CrashFamily::ZeroLoss);
+            if zero_loss {
+                self.check_reopen_health(runtime, epoch)?;
+            }
+            for branch in self.live_branches() {
+                self.check_floor(runtime, branch, epoch, zero_loss)?;
             }
         }
 
@@ -964,7 +1341,8 @@ impl WholeDbSim {
                 .with_maintenance_scheduling_policy(
                     StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
                 )
-                .with_strict_recovery(false),
+                .with_strict_recovery(false)
+                .with_version_retention_window(self.profile.retention_window),
             &backend,
         )
         .map_err(|err| self.error(epoch, format!("post-close probe open: {err:?}")))?
@@ -1010,16 +1388,20 @@ impl WholeDbSim {
         phase: &'static str,
         expectation: FootprintExpectation,
     ) -> Result<(), TestkitError> {
-        let outcome = runtime
-            .diagnostics(
-                DiagnosticsRequest::new(DiagnosticsScope::Global)
-                    .with_detail(DiagnosticsDetail::Audit),
-            )
-            .map_err(|err| self.error(epoch, format!("footprint audit ({phase}): {err:?}")))?;
+        let outcome = match runtime.diagnostics(
+            DiagnosticsRequest::new(DiagnosticsScope::Global).with_detail(DiagnosticsDetail::Audit),
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.abort = Some(SimAbort::Footprint(FootprintDebt::Unreadable));
+                return Err(self.error(epoch, format!("footprint audit ({phase}): {err:?}")));
+            }
+        };
         let footprint = outcome.footprint();
         let quarantine = outcome.quarantine();
         let reclaim = outcome.reclaim();
         if footprint.state() != DiagnosticsFactState::Known {
+            self.abort = Some(SimAbort::Footprint(FootprintDebt::Unreadable));
             return Err(self.error(
                 epoch,
                 format!("footprint audit ({phase}): state {:?}", footprint.state()),
@@ -1047,6 +1429,7 @@ impl WholeDbSim {
         self.facts.footprint_audits.push(audit);
         let object_debt = audit.unreferenced_objects > 0 || audit.quarantined_objects > 0;
         if expectation.no_object_debt && object_debt && !audit.debt_deferred {
+            self.abort = Some(SimAbort::Footprint(FootprintDebt::TableObjects));
             return Err(self.error(
                 epoch,
                 format!(
@@ -1057,6 +1440,7 @@ impl WholeDbSim {
             ));
         }
         if expectation.no_superseded && audit.superseded_snapshots > 0 {
+            self.abort = Some(SimAbort::Footprint(FootprintDebt::SupersededSnapshots));
             return Err(self.error(
                 epoch,
                 format!(
@@ -1066,6 +1450,7 @@ impl WholeDbSim {
             ));
         }
         if expectation.no_superseded && audit.superseded_timeline_segments > 0 {
+            self.abort = Some(SimAbort::Footprint(FootprintDebt::TimelineSegments));
             return Err(self.error(
                 epoch,
                 format!(
@@ -1160,24 +1545,65 @@ fn is_degraded_admission_block(error: &TestkitError) -> bool {
 /// Run one whole-DB trajectory: `epochs` epochs of `steps_per_epoch` seeded
 /// actions, each epoch ending in a seeded clean drop or filesystem-model
 /// crash, with the model carried across reopens.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one linear trajectory driver: open, reconcile, steps, seeded ending per epoch"
-)]
 pub(super) fn run_whole_db_sim(
     root: &Path,
     seed: u64,
     epochs: usize,
     steps_per_epoch: usize,
 ) -> Result<WholeDbFacts, TestkitError> {
+    run_whole_db_sim_with(root, seed, epochs, steps_per_epoch, SimProfile::CLASSIC)
+}
+
+/// `run_whole_db_sim` under a chosen profile.
+pub(super) fn run_whole_db_sim_with(
+    root: &Path,
+    seed: u64,
+    epochs: usize,
+    steps_per_epoch: usize,
+    profile: SimProfile,
+) -> Result<WholeDbFacts, TestkitError> {
+    run_whole_db_sim_classified(root, seed, epochs, steps_per_epoch, profile)
+        .map_err(|(_, error)| error)
+}
+
+/// `run_whole_db_sim_with`, reporting an abort's class beside its error.
+pub(super) fn run_whole_db_sim_classified(
+    root: &Path,
+    seed: u64,
+    epochs: usize,
+    steps_per_epoch: usize,
+    profile: SimProfile,
+) -> Result<WholeDbFacts, (Option<SimAbort>, TestkitError)> {
+    let mut sim = WholeDbSim::with_profile(seed, epochs * steps_per_epoch, profile);
+    match drive(&mut sim, root, seed, epochs, steps_per_epoch, profile) {
+        Ok(()) => Ok(sim.facts),
+        Err(error) => Err((sim.abort, error)),
+    }
+}
+
+/// One trajectory's epochs: open, reconcile, steps, and a seeded ending each.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear trajectory driver: open, reconcile, steps, seeded ending per epoch"
+)]
+fn drive(
+    sim: &mut WholeDbSim,
+    root: &Path,
+    seed: u64,
+    epochs: usize,
+    steps_per_epoch: usize,
+    profile: SimProfile,
+) -> Result<(), TestkitError> {
     let mut rng = SplitMix64::new(seed ^ WHOLE_DB_SALT);
-    let mut sim = WholeDbSim::new(seed, epochs * steps_per_epoch);
     let mut family_next_open = CrashFamily::ZeroLoss;
 
     for epoch in 0..epochs {
+        sim.epoch = epoch;
         let backend = StorageBackend::write_ordering_reordering_local_fs(root.to_path_buf());
         let opened = StorageRuntime::open_with_backend(
-            super::faults::deterministic_options(sim.durability).with_strict_recovery(false),
+            super::faults::deterministic_options(sim.durability)
+                .with_strict_recovery(false)
+                .with_version_retention_window(profile.retention_window),
             &backend,
         );
         let (mut runtime, open_summary) = match opened {
@@ -1191,8 +1617,9 @@ pub(super) fn run_whole_db_sim(
                 if matches!(family_next_open, CrashFamily::OnDiskDamage) {
                     sim.facts.fail_loud_epochs += 1;
                     sim.facts.epoch_endings.push("fail_loud_open");
-                    return Ok(sim.facts);
+                    return Ok(());
                 }
+                sim.abort = Some(SimAbort::ReopenFailed { code: error.code() });
                 return Err(TestkitError::new(format!(
                     "[seed={seed} epoch={epoch}] reopen failed: {error:?}"
                 )));
@@ -1201,6 +1628,21 @@ pub(super) fn run_whole_db_sim(
         super::faults::require_manual_clock(&runtime, seed)?;
 
         let session_family = family_next_open;
+        if epoch == 0 && profile.system_branch {
+            runtime
+                .branch(&BranchRequest::new(
+                    system_branch(),
+                    BranchAction::Create,
+                    Some(BranchGeneration::new(1)),
+                ))
+                .map_err(|err| {
+                    TestkitError::new(format!("[seed={seed}] system branch: {err:?}"))
+                })?;
+            sim.books.push((
+                system_branch(),
+                BranchBook::born(1, BranchOrigin::Root, 0, true),
+            ));
+        }
         if epoch > 0 {
             sim.reconcile_after_reopen(
                 &mut runtime,
@@ -1224,11 +1666,14 @@ pub(super) fn run_whole_db_sim(
             }
         }
         if degraded {
-            return Ok(sim.facts);
+            return Ok(());
         }
 
         let ending = EpochEnding::draw(&mut rng);
         sim.facts.epoch_endings.push(ending.label());
+        if sim.trace {
+            eprintln!("TRACE seed={seed} epoch={epoch} ending {}", ending.label());
+        }
         let deferred = sim.fold_session_reclaim(&runtime, epoch)?;
         match ending {
             EpochEnding::CleanDrop => {
@@ -1278,10 +1723,12 @@ pub(super) fn run_whole_db_sim(
     }
 
     // Final quiesce epoch: clean reopen, reconcile, capture terminal state.
+    sim.epoch = epochs;
     let backend = StorageBackend::write_ordering_reordering_local_fs(root.to_path_buf());
     let opened = StorageRuntime::open_with_backend(
         super::faults::deterministic_options(StorageDurabilityPolicy::Standard)
-            .with_strict_recovery(false),
+            .with_strict_recovery(false)
+            .with_version_retention_window(profile.retention_window),
         &backend,
     );
     let (mut runtime, open_summary) = match opened {
@@ -1292,9 +1739,10 @@ pub(super) fn run_whole_db_sim(
         Err(_error) if matches!(family_next_open, CrashFamily::OnDiskDamage) => {
             sim.facts.fail_loud_epochs += 1;
             sim.facts.epoch_endings.push("fail_loud_open");
-            return Ok(sim.facts);
+            return Ok(());
         }
         Err(error) => {
+            sim.abort = Some(SimAbort::ReopenFailed { code: error.code() });
             return Err(TestkitError::new(format!(
                 "[seed={seed}] final reopen failed: {error:?}"
             )));
@@ -1318,7 +1766,7 @@ pub(super) fn run_whole_db_sim(
         sim.facts.final_states.push((branch_label(branch), state));
         sim.facts.final_live_branches.push(branch_label(branch));
     }
-    Ok(sim.facts)
+    Ok(())
 }
 
 #[cfg(test)]
