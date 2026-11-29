@@ -1056,9 +1056,10 @@ fn assert_floor_holds(
 
 /// #3515/#3794: a fork child inherits its source's retained-history floor, and
 /// the floor PERSISTS across reopen — after a clean close and after a crash — so
-/// a read below it on the child still raises (MVCC-009). It holds for a
-/// copy-on-write child and for a historical fork at the floor, both of which
-/// publish a manifest at the fork. The floor comes from a real prune: it
+/// a read below it on the child still raises (MVCC-009) and a read at it answers.
+/// It holds for a copy-on-write child and for a historical fork at the floor,
+/// both of which publish a manifest at the fork. The floor comes from a real
+/// prune: it
 /// rides the manifest's retained-history extension with the timestamp coverage
 /// that attests it, so a floor set without coverage (the test seam) is never
 /// durable and would prove nothing — this test once passed only because the
@@ -1107,6 +1108,27 @@ fn test_fork_child_inherited_floor_persists_across_reopen() {
                 floor,
                 versions[0],
                 &format!("crash={crash} {label}"),
+            );
+            // #3792: the floor version itself is on the child's timeline again
+            // (it was flushed, and replay records flushed commits' stamps).
+            let at_floor = runtime
+                .read_point(&PointReadRequest::new(
+                    forked,
+                    engine_space(),
+                    api_key(b"k"),
+                    ReadBound::AtVersion(floor),
+                ))
+                .expect("a read at the floor answers");
+            let written = versions
+                .iter()
+                .position(|version| *version == floor)
+                .expect("the floor is a committed version");
+            assert_eq!(
+                at_floor
+                    .row()
+                    .and_then(|row| row.value().map(|value| value.as_bytes().to_vec())),
+                Some(vec![b'v', u8::try_from(written).expect("small index")]),
+                "crash={crash} {label}: the value written at the floor"
             );
         }
     }

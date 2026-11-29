@@ -127,7 +127,20 @@ where
                 )?;
                 CommitReplayAction::Applied
             }
-            ReplayDuplicateState::Exact => CommitReplayAction::AlreadyApplied,
+            ReplayDuplicateState::Exact => {
+                // #3792: the rows are already durable, so the apply funnel will
+                // not record this commit on the retained timeline; the record
+                // carries its stamp and wall-clock instant.
+                self.branch.observe_already_applied_commit(
+                    stamp.commit_version(),
+                    stamp.commit_timestamp(),
+                );
+                if let Some(instant) = stamp.committed_at() {
+                    self.branch
+                        .observe_commit_instant(stamp.commit_version(), instant);
+                }
+                CommitReplayAction::AlreadyApplied
+            }
             ReplayDuplicateState::Mismatch => {
                 return Err(CommitRuntimeError::InvalidCommitState {
                     reason: "replay row conflicts with installed row facts",

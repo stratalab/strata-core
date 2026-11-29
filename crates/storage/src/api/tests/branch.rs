@@ -3673,3 +3673,52 @@ fn refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest() {
         "gen-2's direct inheritance survives reopen"
     );
 }
+
+/// #3792: a copy-on-write fork defers every checkpoint while its inherited
+/// layers are unmaterialized, so a clean close wrote no timeline group and the
+/// source's flushed history lost its timeline at reopen: as-of reads of it were
+/// refused on the source and, before the fork, on the child. Replay records the
+/// flushed commits' stamps from the WAL, which the deferred checkpoint keeps.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_flushed_history_keeps_its_timeline_when_a_fork_defers_the_close_checkpoint() {
+    let root = temp_dir_for_api_test("branch-flushed-history-fork-deferred");
+    let backend = StorageBackend::local_fs(root);
+    let child = branch_with(0x8e);
+    let open = || {
+        StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always),
+            &backend,
+        )
+    };
+    {
+        let mut runtime = open().expect("durable open").into_runtime();
+        put_at(&mut runtime, branch(), b"timed", b"one", 10);
+        put_at(&mut runtime, branch(), b"timed", b"two", 20);
+        runtime
+            .flush_default_branch_for_test()
+            .expect("flush so the child inherits a table");
+        runtime
+            .branch(&branch_request(
+                child,
+                BranchAction::ForkCurrent { source: branch() },
+            ))
+            .expect("fork child");
+        // The child's own commit after the fork: it was then labelled
+        // `before_first_commit` for its pre-fork history.
+        put_at(&mut runtime, child, b"timed", b"three", 30);
+        runtime.close().expect("clean close");
+    }
+    let runtime = reopen_after_drop(open).expect("reopen").into_runtime();
+    for target in [branch(), child] {
+        assert_eq!(
+            read_timed_at(&runtime, target, 15).expect("flushed history reads by time"),
+            Some(b"one".to_vec()),
+            "{target:?}"
+        );
+    }
+    assert_eq!(
+        read_timed_at(&runtime, child, 30).expect("the child's own commit reads"),
+        Some(b"three".to_vec())
+    );
+}

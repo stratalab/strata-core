@@ -290,7 +290,8 @@ impl RetainedCommitTimeline {
     }
 
     /// Record one applied commit. Called once per timeline row that reaches
-    /// the branch append funnel — the second row of a commit's pair (same
+    /// the branch append funnel, and by WAL replay for a commit whose rows are
+    /// already durable (#3792) — the second row of a commit's pair (same
     /// version, same timestamp) is deduplicated here. Anything inconsistent
     /// (version regression, same version with a different timestamp) marks
     /// the index incomplete: lookups then fall back to the scan forever,

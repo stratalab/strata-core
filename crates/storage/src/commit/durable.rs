@@ -160,6 +160,21 @@ pub(crate) trait CommitBranchApplyTarget {
     /// perf probes) simply leaves the instant unknown, which is a legal state
     /// rather than a defect.
     fn observe_commit_instant(&mut self, _commit_version: CommitVersion, _instant: Timestamp) {}
+    /// #3792: records the stamp of a replayed commit whose rows were already
+    /// durable before the crash (a flush sealed them), so replay applied
+    /// nothing and the apply funnel never saw it. Without this a flushed
+    /// commit the last checkpoint's timeline group predates drops out of the
+    /// retained timeline while it still claims to be complete. The WAL record
+    /// is the commit's own stamp, the same fact the funnel would record.
+    ///
+    /// Defaulted to a no-op, like `observe_commit_instant`, for targets with no
+    /// timeline index.
+    fn observe_already_applied_commit(
+        &mut self,
+        _commit_version: CommitVersion,
+        _commit_timestamp: Timestamp,
+    ) {
+    }
 }
 
 pub(crate) trait CommitVisiblePublisher {
@@ -214,6 +229,15 @@ impl CommitBranchApplyTarget for BranchLocalState {
     fn observe_commit_instant(&mut self, commit_version: CommitVersion, instant: Timestamp) {
         self.retained_timeline()
             .observe_committed_at(commit_version, instant);
+    }
+
+    fn observe_already_applied_commit(
+        &mut self,
+        commit_version: CommitVersion,
+        commit_timestamp: Timestamp,
+    ) {
+        self.retained_timeline()
+            .observe(commit_version, commit_timestamp);
     }
 }
 
