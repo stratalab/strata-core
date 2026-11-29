@@ -1042,3 +1042,103 @@ fn a_newer_manifest_is_refused_without_touching_the_database() {
     };
     assert_eq!(durable(file_digests(&root)), durable(before));
 }
+
+/// MVCC-007 across a reopen of a flushed store. Once every branch is flushed,
+/// a clean close leaves the commits only in tables: the next open replays no
+/// WAL for them and the checkpoint snapshot installs no rows. Recovery must
+/// still resume commit timestamps above every restored row on every branch.
+/// Otherwise the next commit lands at or below history it follows, and an
+/// at-timestamp read of that history answers with the newer value. The drop
+/// ending is the control: its WAL replays.
+#[test]
+#[cfg(feature = "localfs")]
+fn test_commit_timestamps_resume_above_flushed_history_across_a_reopen() {
+    for clean_close in [true, false] {
+        let root = temp_dir_for_api_test("timestamps-resume-after-flush");
+        let backend = StorageBackend::local_fs(root);
+        let open = || {
+            StorageRuntime::open_with_backend(
+                StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always),
+                &backend,
+            )
+        };
+        let main = StorageRuntime::default_branch_id_for_test();
+        let other = branch_id(0x77);
+        let put = |runtime: &StorageRuntime<'_>, branch: BranchId, value: u8| {
+            let batch = CommitBatch::new(
+                branch,
+                vec![CommitMutation::Put {
+                    storage_space: background_space(),
+                    key: key(b"k"),
+                    value: StorageValue::new(vec![value]),
+                    ttl: None,
+                }],
+                CommitOptions::default(),
+            )
+            .expect("valid put batch");
+            runtime.commit(&batch).expect("commit")
+        };
+
+        let mut runtime = open().expect("first open").into_runtime();
+        runtime
+            .branch(&BranchRequest::new(
+                other,
+                BranchAction::Create,
+                Some(BranchGeneration::new(1)),
+            ))
+            .expect("create second branch");
+        let first = put(&runtime, main, 1);
+        // The newest commit before the reopen is on the second branch, so a
+        // floor taken from one branch's rows is not enough.
+        let mut newest = put(&runtime, other, 2);
+        for value in 3..=4 {
+            newest = put(&runtime, other, value);
+        }
+        for branch in [main, other] {
+            runtime
+                .enqueue_maintenance(&MaintenanceRequest::new(
+                    MaintenanceTask::Flush,
+                    MaintenanceScope::Branch(branch),
+                ))
+                .expect("enqueue flush");
+        }
+        runtime.drain_maintenance().expect("drain flushes");
+        if clean_close {
+            runtime.close().expect("clean close");
+        }
+        drop(runtime);
+
+        let runtime = reopen_after_drop(open).expect("reopen").into_runtime();
+        let next = put(&runtime, main, 9);
+        assert!(
+            next.commit_version() > newest.commit_version(),
+            "clean_close={clean_close}: version {:?} after {:?}",
+            next.commit_version(),
+            newest.commit_version(),
+        );
+        assert!(
+            next.commit_timestamp() > newest.commit_timestamp(),
+            "clean_close={clean_close}: commit timestamp {:?} at {:?} is not after {:?} at {:?}",
+            next.commit_timestamp(),
+            next.commit_version(),
+            newest.commit_timestamp(),
+            newest.commit_version(),
+        );
+        let at_first = runtime
+            .read_point(&PointReadRequest::new(
+                main,
+                background_space(),
+                key(b"k"),
+                ReadBound::AtTimestamp(first.commit_timestamp()),
+            ))
+            .expect("read at the first commit's timestamp");
+        assert_eq!(
+            at_first
+                .row()
+                .and_then(|row| row.value())
+                .map(StorageValue::as_bytes),
+            Some(&[1_u8][..]),
+            "clean_close={clean_close}: history before the reopen answers with its own value",
+        );
+    }
+}

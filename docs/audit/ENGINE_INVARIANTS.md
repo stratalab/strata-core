@@ -507,9 +507,29 @@ an explicit timestamp below the floor is rejected, and recovery catches the floo
 recovered maximum. Timeline ordering (DUR-013's derived index) and as-of resolution depend
 on this floor.
 
+The recovered maximum has three terms, each load-bearing: the rows the checkpoint snapshot
+installs (`timestamp_max`), every replayed WAL stamp (`commit/replay.rs`), and every live
+restored branch state's `timestamp_max` (own rows and copy-on-write inherited layers; a fork
+child's materialized rows, including those `rebuild_fork_snapshot_rows` adds after the fold,
+are copies of its live source's rows and count through the source). The third covers
+commits that live in flushed tables alone. A clean close truncates the WAL behind a
+checkpoint that carries no rows for them, and a lossy crash can shed the WAL tail while
+keeping the tables. Without the term the floor restarted at the default timestamp, the next
+commit landed at or below the history it followed, and an as-of read of that history
+answered with the newer value (#3803).
+As with versions (MVCC-003), the floor holds within a durable lineage: it covers every
+surviving row, and the timestamps of a deleted generation or a shed commit may be reissued,
+since no read can reach anything that still carries them.
+
 **Audit**: Find `CommitTimestampGuard` (`commit/allocator.rs`); verify the clamp-up,
-below-floor rejection, and recovery catch-up arms. Tests: `commit_timestamp_guard_*`
-(`commit/tests/allocator.rs`).
+below-floor rejection, and recovery catch-up arms. In the recovered-clock computation
+(`lifecycle/durable/bootstrap.rs`), verify the timestamp catch-up takes the greater of the
+checkpoint term and `restored_timestamp_max`, which `restored_branch_state_maxima` folds
+over the same live branch states as `restored_catalog_max`. Tests:
+`commit_timestamp_guard_*` (`commit/tests/allocator.rs`);
+`test_commit_timestamps_resume_above_flushed_history_across_a_reopen`
+(`api/tests/open_close.rs`); `as_of_history_survives_a_clean_close_of_a_flushed_branch`
+(`crates/engine/tests/clean_close.rs`).
 
 ### MVCC-008: The recovered clock resumes above every catalog anchor
 

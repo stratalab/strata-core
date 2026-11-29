@@ -4089,6 +4089,41 @@ fn replay_admitted_record<S>(
     .map_err(commit_error)
 }
 
+/// The highest commit version and the highest commit timestamp held by the
+/// live restored branch states, after replay.
+///
+/// #3803 (MVCC-007): the timestamp covers each state's own rows and its
+/// copy-on-write inherited layers. A fork child's materialized rows,
+/// including those `rebuild_fork_snapshot_rows` adds after recovery folds
+/// this, are copies of its live source's rows, which the source's state
+/// counts. The checkpoint term covers only the rows its snapshot installs,
+/// and replay only the WAL it replays. After a flush, commits can live in
+/// tables alone; without this term the timestamp floor restarts at the
+/// default, and the next commit lands at or below the history it follows.
+fn restored_branch_state_maxima(
+    branch_catalog: &LifecycleBranchCatalog,
+) -> LifecycleResult<(CommitVersion, Option<Timestamp>)> {
+    branch_catalog
+        .list_branches(false)
+        .into_iter()
+        .map(|descriptor| {
+            let state = branch_catalog.branch_state(descriptor.branch_id())?;
+            Ok((
+                state.max_commit_version().unwrap_or(CommitVersion::ZERO),
+                state.timestamp_max(),
+            ))
+        })
+        .try_fold(
+            (CommitVersion::ZERO, None),
+            |(max_version, max_timestamp),
+             facts: LifecycleResult<(CommitVersion, Option<Timestamp>)>| {
+                facts.map(|(version, timestamp)| {
+                    (max_version.max(version), max_timestamp.max(timestamp))
+                })
+            },
+        )
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the streamed replay adds the WAL service to the explicit inputs"
@@ -4186,19 +4221,10 @@ fn replay_wal_into_catalog<S>(
     // without this term those durable, acknowledged rows would sit above `visible` — the
     // branch would reject all mutating commits (`require_branch_not_ahead_of_visible` fails
     // closed) and the allocator would re-issue their commit versions.
-    let restored_catalog_max = branch_catalog
-        .list_branches(false)
-        .into_iter()
-        .map(|descriptor| {
-            Ok(branch_catalog
-                .branch_state(descriptor.branch_id())?
-                .max_commit_version()
-                .unwrap_or(CommitVersion::ZERO))
-        })
-        .try_fold(
-            CommitVersion::ZERO,
-            |max, version: LifecycleResult<CommitVersion>| version.map(|version| max.max(version)),
-        )?;
+    // #3803 (MVCC-007): the same states also yield the highest commit
+    // timestamp; see `restored_branch_state_maxima`.
+    let (restored_catalog_max, restored_timestamp_max) =
+        restored_branch_state_maxima(branch_catalog)?;
     // #2850: fold in the catalog's version-domain ANCHORS as well. Branch
     // lifecycle publishes are durably fenced, so the catalog (with
     // `created_at`, fork anchors, and deletion watermarks) can survive a
@@ -4220,7 +4246,11 @@ fn replay_wal_into_catalog<S>(
         .max(restored_catalog_max)
         .max(catalog_anchor_max);
     allocator.catch_up_to_recovered_version(recovered_visible_version);
-    if let Some(timestamp) = recovery.checkpoint().timestamp_max() {
+    if let Some(timestamp) = recovery
+        .checkpoint()
+        .timestamp_max()
+        .max(restored_timestamp_max)
+    {
         allocator.catch_up_to_recovered_timestamp(timestamp);
     }
     let checkpoint_visible_publish = if recovered_visible_version > visible.visible_version() {
