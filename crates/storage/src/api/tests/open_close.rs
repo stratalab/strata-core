@@ -1056,9 +1056,14 @@ fn test_commit_timestamps_resume_above_flushed_history_across_a_reopen() {
     for clean_close in [true, false] {
         let root = temp_dir_for_api_test("timestamps-resume-after-flush");
         let backend = StorageBackend::local_fs(root);
+        // Inline scheduling: the queued flushes run only when the test
+        // drains them, so no background worker can start one first (#3811).
         let open = || {
             StorageRuntime::open_with_backend(
-                StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always),
+                StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                    .with_maintenance_scheduling_policy(
+                        StorageMaintenanceSchedulingPolicy::DeterministicInline,
+                    ),
                 &backend,
             )
         };
