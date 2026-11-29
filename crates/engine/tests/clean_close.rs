@@ -298,3 +298,82 @@ fn put_close_loop_leaves_no_empty_timeline_directories() {
     drop(kv);
     db.close().expect("close");
 }
+
+/// MVCC-007 through the product path. Once the default branch holds a durable
+/// base, a clean close leaves its commits in tables, so the reopen has no WAL
+/// to replay for them. The reopened clock must still resume above them: a
+/// write after the reopen may never answer an `as_of` read of the history
+/// before it.
+#[test]
+fn as_of_history_survives_a_clean_close_of_a_flushed_branch() {
+    const MEMORY_BUDGET: u64 = 8 * 1024 * 1024;
+    const VALUE_BYTES: usize = 32 * 1024;
+    const ROWS_PER_ROUND: u32 = 16;
+    const MAX_ROUNDS: u32 = 32;
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().join("db");
+    let open = || {
+        Database::open_local(
+            &root,
+            DurableLocalOpenOptions::new().with_memory_budget(MEMORY_BUDGET),
+        )
+        .map(DatabaseOpenOutcome::into_database)
+        .expect("budgeted durable open")
+    };
+    let payload = vec![b'w'; VALUE_BYTES];
+
+    let (before, newest) = {
+        let mut db = open();
+        let mut kv = db.kv(branch("default"), space("app")).expect("kv opens");
+        let before = kv
+            .put(key(b"probe"), value(b"before"))
+            .expect("first write")
+            .commit();
+        let mut newest = before;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for round in 0..MAX_ROUNDS {
+            for index in round * ROWS_PER_ROUND..(round + 1) * ROWS_PER_ROUND {
+                newest = kv
+                    .put(key(&row_key(index)), value(&payload))
+                    .expect("budgeted write")
+                    .commit();
+            }
+            if table_manifests(&root) >= 1 {
+                break;
+            }
+        }
+        while table_manifests(&root) < 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the default branch flushes a durable base under the budget"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(kv);
+        db.close().expect("clean close");
+        (before, newest)
+    };
+
+    // A clean close releases the writer lock before it returns.
+    let mut db = open();
+    let mut kv = db.kv(branch("default"), space("app")).expect("kv opens");
+    let after = kv
+        .put(key(b"probe"), value(b"after"))
+        .expect("write after the reopen")
+        .commit();
+    assert!(
+        after.timestamp() > newest.timestamp(),
+        "the reopened clock resumes above the flushed history: {:?} at {:?} after {:?} at {:?}",
+        after.timestamp(),
+        after.version(),
+        newest.timestamp(),
+        newest.version(),
+    );
+    let read = kv
+        .get_at(&key(b"probe"), before.timestamp())
+        .expect("as_of read")
+        .expect("the probe existed at its first write");
+    assert_eq!(read.as_bytes(), b"before");
+    drop(kv);
+    db.close().expect("close");
+}
