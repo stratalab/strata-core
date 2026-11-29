@@ -27,10 +27,11 @@ The target crate/module layout and local test harness invocation model live in
 [storage/target-crate-shape-and-test-harness.md](./storage/target-crate-shape-and-test-harness.md).
 The L1-L9 names are conceptual layers, not intended Rust module names.
 
-Durable storage-space allocation and timeline placement are pinned in:
-
-1. [storage/storage-space-id-registry.md](./storage/storage-space-id-registry.md)
-2. [storage/commit-timeline-substrate.md](./storage/commit-timeline-substrate.md)
+Durable storage-space allocation is pinned in
+[storage/storage-space-id-registry.md](./storage/storage-space-id-registry.md).
+What durable recovery restores, including the derived commit timeline, is stated
+in [storage/recovery-contract.md](./storage/recovery-contract.md), which
+supersedes the earlier timeline-placement note.
 
 Future object-durable and compute/storage separation guardrails live in
 [storage/future-object-durable-guardrails.md](./storage/future-object-durable-guardrails.md).

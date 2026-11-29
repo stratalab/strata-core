@@ -1,0 +1,227 @@
+# Storage Recovery Contract
+
+Status: accepted. Decisions D1 to D3 were settled on 2026-11-29. This is Phase B
+of the recovery-contract program (#3808). It states what durable recovery must
+restore, from which source, and with what guarantee. Phase C fixes the ledger
+against it, one issue per PR.
+
+## Purpose
+
+Recovery bugs kept arriving one at a time: #3766, #3790, #3792, #3793, #3795,
+#3797, #3798, #3803 and #3809. Each fix exposed a neighbour. The whole-DB
+simulation's recovery probes (#3810) show they come from three root mechanisms,
+not nine independent defects. This document names those mechanisms, states the
+contract each artifact must meet, and records the decisions that the fixes
+depend on.
+
+Scope: durable local mode. Cache mode has no recovery.
+
+## Terms
+
+- **Surviving row.** A data row that recovery restores, from a table, the
+  checkpoint snapshot or the WAL.
+- **Lineage.** The history a reopen continues. A lossy crash may shed
+  unsynced acks, and their versions and timestamps leave the lineage (MVCC-003,
+  MVCC-007).
+- **Proven / unproven.** A derived fact is proven when its sources provably
+  cover everything it claims. Otherwise it is unproven, and reads that need it
+  refuse or fall back. They never answer from it.
+- **Recovery-dependent child.** A fork child whose recovered rows depend on
+  another branch's recovered state rather than on its own durable artifacts.
+
+## Principles
+
+- **R1. Rows are authoritative.** Every derived fact (timeline, coverage,
+  clocks) is either rebuilt from surviving rows and catalog facts, or recorded
+  as unproven. A derived fact may never contradict the rows (DUR-011).
+- **R2. Completeness is proven, never assumed.** An index or coverage fact may
+  claim completeness only when its sources cover every surviving row it speaks
+  for. An empty scan of a source that no longer holds the facts proves nothing.
+- **R3. A branch recovers from its own durable artifacts.** No branch's
+  recovered rows or floor may depend on another branch's recovered state.
+  Inheritance is recorded durably at fork, as copy-on-write children already do.
+- **R4. Destructive operations are durable.** What a delete or a prune removed
+  stays removed across every recovery path: WAL replay, checkpoint install,
+  table manifests, timeline groups and fork rebuilds. Clear fails this today
+  (M3), and D3 removes it.
+- **R5. Clocks resume above the lineage.** Versions resume above every surviving
+  durable reference (MVCC-008); commit timestamps above every surviving row
+  (MVCC-007, #3803).
+- **R6. Floors never move down within a lineage.** A retained-history floor,
+  once durable, is restored, inherited and compacted without being lowered.
+  Only a lossy crash that sheds the floor's own publish may lower it.
+- **R7. Fail closed on contradiction; degrade on loss.** Contradictory durable
+  facts fail the open. Missing facts degrade, with a typed fault and health
+  class (`lifecycle/health.rs`).
+
+## Artifact contract
+
+| Artifact | Durable source of truth | Recovered how today | Contract | Gaps |
+|---|---|---|---|---|
+| Data rows | Tables (manifests), checkpoint snapshot, WAL tail | Manifest install, snapshot install, replay | R1, R4 | #3793, #3800, #3809 |
+| Version clock | Rows, WAL, checkpoint, catalog anchors | Max of four terms (MVCC-008) | R5 | none |
+| Timestamp clock | Rows, WAL, checkpoint | Max of three terms (MVCC-007) | R5 | fixed by #3807 |
+| Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, parent chain for fork children, a legacy row scan | R1, R2 | #3766, #3790, #3798 |
+| Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork | R3, R6 | #3795, #3801, #3806 |
+| Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
+| Clear | Catalog `state_revision` only | Not read at recovery | R4 | #3793, #3809 |
+| Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage | R1, R2 | #3798, #3804 |
+| Table objects | Manifests and the release ledger | Mark, sweep, purge | R4 | #3805 |
+
+## The three root mechanisms
+
+### M1. Completeness claimed without proof (R2)
+
+At recovery, `ensure_branch_timeline_complete` seeds an incomplete index from a
+scan of the legacy timeline-row space (`lifecycle/recovery.rs`). Since W3.1c no
+commit writes those rows, so the scan finds nothing and still marks the index
+complete. Commits that live only in tables, with no checkpoint group and below
+`replay_start`, then drop off a timeline that claims to be whole:
+- An at-timestamp read answers from the commit before the gap: a stale value
+  (#3798, `pin_3798_*`).
+- An exact version is refused, or the timeline reads as empty (#3798's product
+  route, seed 93).
+
+A fork child completed from its own rows, while its history is inherited, is
+the same defect on a child (#3766). Refusing its pre-fork reads honestly is
+#3790's availability gap.
+
+### M2. Eager fork children have no durable state of their own (R3)
+
+A copy-on-write child's inherited layers and floor ride its own table manifest,
+published at fork. An eager child gets its rows as a volatile L0 table instead.
+A fork is eager when its source has inherited layers (any fork of a fork), or
+when the source's tables up to the fork version are not yet durably cataloged
+(an early fork, before the source's first flush publishes its manifest). That
+table is not in the WAL, not in the durable catalog, and not in any manifest. So
+every open re-derives it from the source's recovered state
+(`rebuild_fork_snapshot_rows`). Three defects follow:
+- The child's floor is not re-inherited, so it reads as `None` after a reopen
+  (#3795, `pin_3795_*`).
+- Rows the source has since pruned are gone from the rebuild, and the child's
+  history omits them silently (#3795, seed 116).
+- A source cleared since the fork leaves nothing to rebuild, so the child
+  loses its inherited rows (#3809, `pin_3809_*`). Delete refuses this case
+  (`require_no_recovery_dependent_children`); clear does not check it.
+
+### M3. Clear is not durable (R4)
+
+Clear swaps in an empty in-memory state and bumps the catalog's
+`state_revision`. It writes no WAL record, no manifest change and no fence, and
+recovery never reads `state_revision`. Every recovery path then brings the
+pre-clear branch back: WAL records, checkpoint rows, table manifests and
+timeline groups (#3793, `pin_3793_*`). One trajectory fails the reopen outright
+on the flush watermark.
+
+## Decisions
+
+### D1. How do eager fork children become durable?
+
+**Decided: A.**
+
+- **A: publish at fork.** Seal the materialized rows into a
+  durable table and publish the child's manifest at fork, as copy-on-write
+  already does, with the inherited floor in its retained-history extension.
+  The child then recovers from its own artifacts (R3), which closes M2.
+  `rebuild_fork_snapshot_rows` and the dependent-child refusal shrink to the
+  crash window between the catalog publish and the manifest publish. Cost: one
+  table write of the fork-visible rows per eager fork. The fork already copies
+  those rows into memory.
+- B: copy-on-write over sources with inherited layers (layer chains). This
+  removes most eager forks, but it is a larger change to COW-001..006 and the
+  inherited-layer limits.
+- C: keep re-derivation and patch each gap: re-inherit the floor at recovery,
+  and make the source's clear and prune respect eager dependents. The second
+  part couples a source's retention to its children's fork points.
+
+### D2. How does the timeline prove completeness?
+
+**Decided: A.**
+
+- **A: provenance, with rows as the fallback.** An index records
+  how it became complete: from birth, from a checkpoint group, from the parent
+  chain, or from its own rows. It may claim complete only from sources that
+  cover the branch's surviving rows: own rows, plus inherited layers capped at
+  each fork version. Anything else stays unproven, and reads resolve from rows
+  (`resolve_timestamp_to_commit_version` already does, inherited layers
+  included). This closes M1 with no format change. Commits recovered only from
+  rows have no `committed_at`, so a wall-clock lookup on them refuses; that is
+  honest, and it is the price.
+- B: write timeline segments at every flush as well as at checkpoint. The index
+  is then always covered, at the cost of a flush-path write and a larger change
+  to the checkpoint-only segment lifecycle.
+
+### D3. What is clear?
+
+**Decided: A.**
+
+- **A: remove it.** Nothing outside `crates/storage` issues
+  `BranchAction::Clear`. Deleting the operation closes M3, #3793 and #3809 by
+  deletion, in line with this repo's rule of deletion over documentation.
+- B: clear is delete plus recreate under a new generation, so the existing
+  generation fence (`record_predates_current_generation`) covers every recovery
+  path.
+- C: a durable clear fence in the catalog. This is a format change, so it would
+  wait for a format batch.
+
+## Rules that need no decision
+
+- **Floors (R6).** Compaction install takes the max of the current and the
+  proof floor (#3801). A pruning publish may not record a floor above history
+  the WAL has not synced (DUR-004; #3806 checks whether this already holds).
+  The contiguity debug check at open accounts for versions below the floor
+  (#3804).
+- **Replay versus pruning (R4).** A replayed commit whose rows are all absent
+  and below both floors, each with a surviving newer version, settles as
+  already applied. That extends #3797's `Partial` rule to `Absent` (#3800).
+- **Clocks (R5).** Already met (#3807).
+- **Reclaim (R4).** A branch deleted just before a clean close leaves no
+  unreferenced table object without a recorded deferral (#3805).
+
+## Recovery order
+
+The code's order (`LifecycleRecoveryRuntime::recover`, then
+`prepare_catalog_and_replay`):
+1. Assembly: database manifest, WAL-chain check, segment inventory.
+2. Seeded branch: checkpoint install and timeline seed, quarantine, table
+   manifest, flush-watermark validation, orphan check, `replay_start`, WAL
+   fence scan and tail repair, health, then the checkpoint-and-manifest
+   combine with a timeline re-seed.
+3. Catalog replay, pending releases, then the non-seeded branches' manifests,
+   orphans, checkpoint rows, combine and timelines. Parentless branches
+   complete their timelines here (M1's site).
+4. WAL replay, ending with clock restoration.
+5. Fork rebuild, then fork timeline completion.
+6. Coverage re-establishment, then format upgrade.
+
+ARCH-004's statement of the order diverges from this. Only the seeded branch's
+manifest precedes flush-watermark validation, the combines precede replay, and
+clocks are restored before the fork rebuild. Clock restoration before the
+rebuild is safe: a rebuilt row is a copy of a live source's row, which the
+clocks already cover. ARCH-004 in the invariant catalog now states this order.
+
+## Documents this supersedes
+
+- `commit-timeline-substrate.md` describes timeline rows written by every
+  commit, and timeline validation at recovery. Neither exists: the timeline is
+  derived (DUR-013), segments are written only at checkpoint, and no recovery
+  step validates entries. That document is marked superseded by this one.
+- `l8-lifecycle-recovery-maintenance.md`'s Recovery Sequence predates the
+  current order and omits the fork rebuild, timeline completion and coverage
+  steps. It now points here.
+
+## Phase C slices
+
+In order of risk to users:
+
+1. **D2-A**, timeline provenance: #3798, then #3766 and #3790.
+2. **D1-A**, publish eager children at fork: #3795.
+3. **D3-A**, remove clear: closes #3793 and #3809. That slice also removes the
+   simulation's clear grammar (`with_clears`) and the two clear pins, instead of
+   promoting them.
+4. The floor and replay rules: #3801, #3800, #3804, and #3806 if it reproduces.
+5. #3805, close-time reclaim.
+
+Each slice promotes its issue's pin in
+`testkit/simulation/whole_db/recovery_pins.rs`, and adds or amends an invariant
+catalog entry for the rule it establishes.

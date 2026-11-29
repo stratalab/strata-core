@@ -31,6 +31,7 @@ Recommended order:
 11. [L6. Branch-Isolated LSM Runtime](./l6-branch-isolated-lsm-runtime.md)
 12. [L7. Commit Runtime](./l7-commit-runtime.md)
 13. [L8. Lifecycle / Recovery / Maintenance](./l8-lifecycle-recovery-maintenance.md)
+    and the [Storage Recovery Contract](./recovery-contract.md)
 14. [L9. Storage API Boundary](./l9-storage-api-boundary.md) final alignment pass
 15. [Future Object-Durable And Compute/Storage Separation Guardrails](./future-object-durable-guardrails.md)
 16. [Benchmarking Plan](./benchmarking-plan.md)

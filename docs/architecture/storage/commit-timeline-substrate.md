@@ -1,6 +1,11 @@
 # Storage Commit Timeline Substrate
 
-Status: current — describes shipped 1.2.x behaviour (#3134)
+> **Superseded** by [Storage Recovery Contract](./recovery-contract.md). The
+> timeline is now derived (DUR-013): commits write no timeline rows, sealed
+> timeline segments are written only at checkpoint, and no recovery step
+> validates timeline entries. Kept for its history.
+
+Status: historical — superseded by the recovery contract (#3808)
 
 ## Purpose
 
