@@ -51,6 +51,19 @@ impl BranchLocalState {
         source_floor
     }
 
+    /// #3515/#3794: a fork child inherits its source's retained history — the
+    /// floor ([`Self::fork_child_retained_floor`]) and the timestamp coverage
+    /// that attests it. A manifest records a floor only together with that
+    /// coverage (the retained-history extension), so a child that took the
+    /// floor alone lost it at the next reopen and then answered reads of
+    /// versions its source had pruned (MVCC-009).
+    pub(crate) fn inherit_retained_history(&mut self, source: &Self) {
+        self.set_retained_history_floor(Self::fork_child_retained_floor(
+            source.retained_history_floor(),
+        ));
+        self.set_timestamp_coverage(source.timestamp_coverage());
+    }
+
     pub(crate) fn attach_inherited_layers(
         &mut self,
         layers: Vec<BranchInheritedLayer>,
@@ -121,9 +134,7 @@ impl BranchLocalState {
         // that floor too. Without this a legal fork (at/above the floor) yields
         // a child that serves discarded pre-floor history and can fork
         // grandchildren below it (MVCC-009).
-        child.set_retained_history_floor(Self::fork_child_retained_floor(
-            self.retained_history_floor(),
-        ));
+        child.inherit_retained_history(self);
         let attach_outcome = child.attach_inherited_layers(layers)?;
         let outcome = BranchForkOutcome {
             source_branch_id: self.branch_id,
@@ -191,9 +202,7 @@ impl BranchLocalState {
         // #3515: inherit the source's retained-history floor (see the twin in
         // `fork_into_empty_child`) — the COW layer references the source's
         // pruned tables, so pre-floor history is unavailable to the child too.
-        child.set_retained_history_floor(Self::fork_child_retained_floor(
-            self.retained_history_floor(),
-        ));
+        child.inherit_retained_history(self);
         let attach_outcome = child.attach_inherited_layers(vec![layer])?;
         let outcome = BranchForkOutcome {
             source_branch_id: self.branch_id,
@@ -263,7 +272,46 @@ impl BranchLocalState {
 #[cfg(test)]
 mod tests {
     use super::BranchLocalState;
-    use strata_core::CommitVersion;
+    use crate::branch::config::BranchRuntimeConfig;
+    use crate::branch::read::BranchTimestampCoverage;
+    use strata_core::{BranchId, CommitVersion, Timestamp};
+
+    fn state(byte: u8) -> BranchLocalState {
+        BranchLocalState::new(
+            BranchId::from_bytes([byte; BranchId::BYTE_LEN]),
+            BranchRuntimeConfig::default(),
+        )
+        .expect("branch state")
+    }
+
+    /// #3794: a fork child takes its source's floor AND the coverage that
+    /// attests it, which is what lets its manifest carry the floor; an
+    /// unpruned source passes on no floor and its own coverage.
+    #[test]
+    fn a_fork_child_inherits_the_source_floor_with_its_coverage() {
+        let mut pruned = state(1);
+        pruned.set_retained_history_floor(Some(CommitVersion::new(5)));
+        pruned.set_timestamp_coverage(BranchTimestampCoverage::complete_since(
+            Timestamp::from_micros(50),
+        ));
+        let mut child = state(2);
+        child.inherit_retained_history(&pruned);
+        assert_eq!(child.retained_history_floor(), Some(CommitVersion::new(5)));
+        assert_eq!(
+            child.timestamp_coverage(),
+            BranchTimestampCoverage::complete_since(Timestamp::from_micros(50))
+        );
+
+        let mut unpruned = state(3);
+        unpruned.set_timestamp_coverage(BranchTimestampCoverage::complete());
+        let mut child = state(4);
+        child.inherit_retained_history(&unpruned);
+        assert_eq!(child.retained_history_floor(), None);
+        assert_eq!(
+            child.timestamp_coverage(),
+            BranchTimestampCoverage::complete()
+        );
+    }
 
     /// #3515: a fork child inherits the source's retained-history floor
     /// verbatim (`None` stays unbounded; a floor carries through unchanged).
