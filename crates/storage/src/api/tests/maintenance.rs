@@ -976,67 +976,140 @@ fn test_fork_current_child_inherits_retained_history_floor() {
     assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
 }
 
-/// #3515: the inherited floor PERSISTS across reopen — the child's floor is
-/// written into its manifest at fork (slice C's `manifest_retained_version_floor`
-/// derives from the branch's floor) and recovered on restart, so a below-floor
-/// read on the child still raises after a reopen.
+#[cfg(feature = "localfs")]
+fn pruning_options() -> StorageOpenOptions {
+    StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+        .with_version_retention_window(Some(1))
+}
+
+/// Commits `count` versions of `k` on `branch_id`, flushing every third, and
+/// returns them.
+#[cfg(feature = "localfs")]
+fn commit_flushed_versions(
+    runtime: &mut StorageRuntime<'static>,
+    branch_id: BranchId,
+    count: u8,
+) -> Vec<CommitVersion> {
+    let flush =
+        MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch_id));
+    let mut versions = Vec::new();
+    for index in 0..count {
+        let batch = CommitBatch::new(
+            branch_id,
+            vec![CommitMutation::Put {
+                storage_space: engine_space(),
+                key: api_key(b"k"),
+                value: StorageValue::new(vec![b'v', index]),
+                ttl: None,
+            }],
+            CommitOptions::default(),
+        )
+        .expect("valid put batch");
+        versions.push(runtime.commit(&batch).expect("commit").commit_version());
+        if index % 3 == 2 {
+            runtime.maintenance(&flush).expect("flush");
+        }
+    }
+    versions
+}
+
+#[cfg(feature = "localfs")]
+fn fork(runtime: &StorageRuntime<'static>, destination: BranchId, action: BranchAction) {
+    runtime
+        .branch(&BranchRequest::new(
+            destination,
+            action,
+            Some(BranchGeneration::new(1)),
+        ))
+        .expect("legal fork at or above the floor");
+}
+
+#[cfg(feature = "localfs")]
+fn assert_floor_holds(
+    runtime: &StorageRuntime<'static>,
+    branch_id: BranchId,
+    floor: CommitVersion,
+    below: CommitVersion,
+    label: &str,
+) {
+    assert_eq!(
+        runtime
+            .retained_history_floor_for_test(branch_id)
+            .expect("branch floor"),
+        Some(floor),
+        "{label}: the floor survives recovery"
+    );
+    let error = runtime
+        .read_point(&PointReadRequest::new(
+            branch_id,
+            engine_space(),
+            api_key(b"k"),
+            ReadBound::AtVersion(below),
+        ))
+        .expect_err("below the floor");
+    assert_eq!(
+        error.class(),
+        StorageApiErrorClass::HistoryUnavailable,
+        "{label}"
+    );
+}
+
+/// #3515/#3794: a fork child inherits its source's retained-history floor, and
+/// the floor PERSISTS across reopen — after a clean close and after a crash — so
+/// a read below it on the child still raises (MVCC-009). It holds for a
+/// copy-on-write child and for a historical fork at the floor, both of which
+/// publish a manifest at the fork. The floor comes from a real prune: it
+/// rides the manifest's retained-history extension with the timestamp coverage
+/// that attests it, so a floor set without coverage (the test seam) is never
+/// durable and would prove nothing — this test once passed only because the
+/// child's timeline was lost too (#3792).
 #[cfg(feature = "localfs")]
 #[test]
 fn test_fork_child_inherited_floor_persists_across_reopen() {
-    let (backend, mut runtime) = open_durable_runtime_with_backend(
-        "fork-floor-persist",
-        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard),
-    );
-    let mut versions = Vec::new();
-    for index in 0..4u8 {
-        versions.push(
-            runtime
-                .commit(&put_batch(b"k", &[b'v', index]))
-                .expect("commit version")
-                .commit_version(),
-        );
-    }
-    runtime
-        .maintenance(&MaintenanceRequest::new(
-            MaintenanceTask::Flush,
-            MaintenanceScope::Branch(branch()),
-        ))
-        .expect("flush");
-    runtime
-        .set_retained_history_floor_for_test(branch(), versions[2])
-        .expect("set retained history floor");
-    let child = branch_with(0xD3);
-    runtime
-        .branch(&BranchRequest::new(
+    for crash in [false, true] {
+        let (backend, mut runtime) =
+            open_durable_runtime_with_backend("fork-floor-persist", pruning_options());
+        let versions = commit_flushed_versions(&mut runtime, branch(), 6);
+        runtime
+            .force_branch_compaction_for_test(branch())
+            .expect("force pruning compaction");
+        let floor = runtime
+            .retained_history_floor_for_test(branch())
+            .expect("source floor")
+            .expect("the compaction pruned");
+        let child = branch_with(0xD3);
+        let historical = branch_with(0xD5);
+        fork(
+            &runtime,
             child,
+            BranchAction::ForkCurrent { source: branch() },
+        );
+        fork(
+            &runtime,
+            historical,
             BranchAction::ForkAtVersion {
                 source: branch(),
-                version: versions[3],
+                version: floor,
             },
-            Some(BranchGeneration::new(1)),
-        ))
-        .expect("legal fork at/above the floor");
-    // Close and reopen against the same backend.
-    drop(runtime);
-    let runtime = reopen_after_drop(|| {
-        StorageRuntime::open_with_backend(
-            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard),
-            backend,
-        )
-    })
-    .expect("reopen")
-    .into_runtime();
-
-    // The child's inherited floor survived recovery.
-    let error = runtime
-        .read_point(&PointReadRequest::new(
-            child,
-            engine_space(),
-            api_key(b"k"),
-            ReadBound::AtVersion(versions[0]),
-        ))
-        .expect_err("child refuses below-inherited-floor history after reopen");
-    assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
+        );
+        if !crash {
+            runtime.close().expect("clean close");
+        }
+        drop(runtime);
+        let runtime =
+            reopen_after_drop(|| StorageRuntime::open_with_backend(pruning_options(), backend))
+                .expect("reopen")
+                .into_runtime();
+        for (label, forked) in [("child", child), ("historical", historical)] {
+            assert_floor_holds(
+                &runtime,
+                forked,
+                floor,
+                versions[0],
+                &format!("crash={crash} {label}"),
+            );
+        }
+    }
 }
 
 /// #3516: explicit compaction (`maintenance(Compact)` → the fixed-point drain)

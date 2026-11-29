@@ -961,9 +961,7 @@ impl LifecycleBranchCatalog {
         // #3515: a materialized fork copies only the source's `<= V` rows, which
         // the source may have pruned below its retained-history floor — so the
         // child inherits that floor (the COW twins do the same in `fork.rs`).
-        child.set_retained_history_floor(BranchLocalState::fork_child_retained_floor(
-            source.retained_history_floor(),
-        ));
+        child.inherit_retained_history(source);
         Ok(child)
     }
 

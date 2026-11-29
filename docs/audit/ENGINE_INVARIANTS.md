@@ -551,6 +551,14 @@ no inherited layers. Otherwise the refusal MUST stay the retention variant: prun
 the earliest commits' stamps, and a fork child's own-row rebuild leaves its inherited history
 out, so "nothing earlier exists" is unprovable (#3588). An instant after the latest commit
 names that edge regardless.
+A fork child inherits its source's floor AND the timestamp coverage that attests it
+(`BranchLocalState::inherit_retained_history`, `branch/state/fork.rs`, at every fork path).
+The floor is durable only inside the manifest's retained-history extension, which is written
+only with `CompleteSince` coverage (`build_manifest_with_sequence`,
+`lifecycle/table_manifest.rs`); a child that took the floor alone lost it at the next reopen
+and answered reads of pruned versions (#3794). A copy-on-write child publishes its manifest at
+the fork; an eagerly copied child publishes none, and recovery rebuilds it from its source, so
+its inherited floor has no durable carrier yet (#3795).
 
 **Audit**: Verify every caller of `before_timeline_error` (`api/runtime/data.rs`: the
 at-timestamp read, wall-clock resolution, and the `ForkAtTimestamp` arm in
@@ -577,7 +585,10 @@ which runs that same `resolve_read_bound`, called from `read_rows` in
 `read_at_timestamp_before_the_timeline_under_a_floor_keeps_the_retention_refusal`
 (`api/tests/read.rs`),
 `a_fork_child_names_its_first_commit_only_from_a_timeline_that_covers_its_birth`
-(`api/tests/branch.rs`), and `opt_in_retention_prunes_old_versions_end_to_end`
+(`api/tests/branch.rs`), `test_fork_child_inherited_floor_persists_across_reopen`
+(`api/tests/maintenance.rs`, a real prune, then a current and a historical copy-on-write fork,
+after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_with_its_coverage`
+(`branch/state/fork.rs`), and `opt_in_retention_prunes_old_versions_end_to_end`
 (`tests/version_retention.rs`, through a real pruning compaction).
 
 ### MVCC-010: Paginated reads seek from version-independent key positions and re-seek past tombstones
