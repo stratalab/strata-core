@@ -7,7 +7,7 @@ use super::{
     CommitTimelineRowKind, CommitUnresolvedDurable, CommitUnresolvedDurableGate,
     CommitVisibilityFacts, CommitVisiblePublisher,
 };
-use crate::branch::read::{BranchOwnRowMatch, BranchReadView};
+use crate::branch::read::{BranchHistoryOptions, BranchOwnRowMatch, BranchReadView};
 use crate::format::WalRecord;
 use crate::observability::perf_trace;
 use crate::row::{StorageRow, StorageSpaceId};
@@ -112,7 +112,21 @@ where
 
         let matching_gate = self.matching_unresolved_gate(request)?;
         let rows = request.rows().to_vec();
-        let duplicate_state = classify_replay_rows(read_view, &rows)?;
+        let version_floor = read_view.retained_history_floor();
+        let timestamp_floor = read_view.timestamp_coverage().retained_timestamp_floor();
+        let duplicate_state = settle_partial_replay(
+            classify_replay_rows(read_view, &rows)?,
+            request.commit_version(),
+            request.commit_timestamp(),
+            version_floor,
+            timestamp_floor,
+            || match (version_floor, timestamp_floor) {
+                (Some(version_floor), Some(timestamp_floor)) => {
+                    missing_rows_superseded(read_view, &rows, version_floor, timestamp_floor)
+                }
+                _ => Ok(false),
+            },
+        )?;
         let stamp = request.stamp()?;
         let counts = replay_mutation_counts(&rows)?;
         let facts = replay_visibility_facts(stamp)?;
@@ -461,6 +475,82 @@ fn validate_replay_timeline_rows(
     Ok(())
 }
 
+/// #3797: a commit only part of whose rows are installed. A commit's rows reach
+/// the durable tables together (a flush seals whole commits; compaction only
+/// rewrites and prunes them), so its installed rows prove it was flushed. Its
+/// missing rows were pruned since exactly when the pruner could have dropped
+/// them (CMP-002): the commit is below both retained-history floors — the
+/// version floor and the timestamp floor its `CompleteSince` coverage records
+/// — and each missing row has a newer version of its key, the survivor pruning
+/// always keeps. Then the commit is already applied. Anything else, at or above
+/// a floor or with no survivor, is damage and stays `Partial`. The survivor
+/// probe runs only when the floors hold.
+fn settle_partial_replay(
+    state: ReplayDuplicateState,
+    commit_version: strata_core::CommitVersion,
+    commit_timestamp: strata_core::Timestamp,
+    retained_history_floor: Option<strata_core::CommitVersion>,
+    retained_timestamp_floor: Option<strata_core::Timestamp>,
+    missing_rows_superseded: impl FnOnce() -> CommitRuntimeResult<bool>,
+) -> CommitRuntimeResult<ReplayDuplicateState> {
+    if state != ReplayDuplicateState::Partial {
+        return Ok(state);
+    }
+    let below_version_floor = retained_history_floor.is_some_and(|floor| commit_version < floor);
+    let below_timestamp_floor =
+        retained_timestamp_floor.is_some_and(|floor| commit_timestamp < floor);
+    if below_version_floor && below_timestamp_floor && missing_rows_superseded()? {
+        Ok(ReplayDuplicateState::Exact)
+    } else {
+        Ok(state)
+    }
+}
+
+/// #3797: whether the pruner could have dropped every row of the commit the
+/// branch lacks. `DropOlderVersions` keeps tombstones, and drops a below-floor
+/// value only after keeping a newer one below both floors for the same key —
+/// its survivor. So a missing tombstone is damage, and a missing value needs a
+/// value of its key that is newer, below `version_floor`, and timestamped
+/// before `timestamp_floor`. A replayed commit is the branch's own, so any newer
+/// row of the key is its own too (inherited rows are no newer than the fork).
+fn missing_rows_superseded(
+    read_view: &BranchReadView,
+    rows: &[StorageRow],
+    version_floor: strata_core::CommitVersion,
+    timestamp_floor: strata_core::Timestamp,
+) -> CommitRuntimeResult<bool> {
+    for row in rows {
+        if classify_replay_row(read_view, row)?.0 == ReplayDuplicateState::Exact {
+            continue;
+        }
+        if row.is_tombstone() {
+            return Ok(false);
+        }
+        let below_floor_values = read_view
+            .history(
+                row.physical_key(),
+                BranchHistoryOptions::all()
+                    .before_version(version_floor)
+                    .include_tombstones(false),
+            )
+            .map_err(|source| {
+                CommitRuntimeError::lower_layer_with(
+                    CommitLowerLayer::BranchRuntime,
+                    "branch read view failed during the replay survivor probe",
+                    source,
+                )
+            })?;
+        let survivor = below_floor_values
+            .iter()
+            .take_while(|value| value.row().commit_version() > row.commit_version())
+            .any(|value| value.row().commit_timestamp() < timestamp_floor);
+        if !survivor {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn classify_replay_rows(
     read_view: &BranchReadView,
     rows: &[StorageRow],
@@ -575,4 +665,72 @@ fn replay_visibility_facts(stamp: CommitStamp) -> CommitRuntimeResult<CommitVisi
         Some(stamp.commit_version()),
         Some(stamp.commit_version()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle_partial_replay;
+    use super::ReplayDuplicateState::{Absent, Exact, Mismatch, Partial};
+    use strata_core::{CommitVersion, Timestamp};
+
+    /// #3797: only a partial commit below both floors whose missing rows all
+    /// have a survivor settles as already applied; every other classification
+    /// passes through, and the survivor probe runs only when the floors hold.
+    #[test]
+    fn settle_partial_replay_truth_table() {
+        let v = CommitVersion::new;
+        let t = Timestamp::from_micros;
+        let since = |micros| Some(t(micros));
+        let settle = |state, version, micros, floor, timestamp_floor, superseded: bool| {
+            settle_partial_replay(state, v(version), t(micros), floor, timestamp_floor, || {
+                Ok(superseded)
+            })
+            .expect("settle")
+        };
+        assert_eq!(settle(Partial, 4, 40, Some(v(5)), since(50), true), Exact);
+        assert_eq!(
+            settle(Partial, 4, 40, Some(v(5)), since(50), false),
+            Partial,
+            "a missing row with no survivor"
+        );
+        assert_eq!(
+            settle(Partial, 5, 40, Some(v(5)), since(50), true),
+            Partial,
+            "at the version floor"
+        );
+        assert_eq!(
+            settle(Partial, 4, 50, Some(v(5)), since(50), true),
+            Partial,
+            "at the timestamp floor"
+        );
+        assert_eq!(
+            settle(Partial, 4, 40, None, since(50), true),
+            Partial,
+            "no floor"
+        );
+        assert_eq!(
+            settle(Partial, 4, 40, Some(v(5)), None, true),
+            Partial,
+            "no timestamp floor"
+        );
+        for state in [Absent, Exact, Mismatch] {
+            assert_eq!(settle(state, 4, 40, Some(v(5)), since(50), true), state);
+        }
+        assert!(
+            settle_partial_replay(Partial, v(4), t(40), Some(v(5)), since(50), || {
+                Err(crate::commit::CommitRuntimeError::InvalidCommitState {
+                    reason: "probe failed",
+                })
+            })
+            .is_err(),
+            "a failed probe fails the replay"
+        );
+        let probed = std::cell::Cell::new(false);
+        let unprobed = settle_partial_replay(Partial, v(5), t(40), Some(v(5)), since(50), || {
+            probed.set(true);
+            Ok(true)
+        });
+        assert_eq!(unprobed.expect("settle"), Partial);
+        assert!(!probed.get(), "the probe waits for the floors");
+    }
 }

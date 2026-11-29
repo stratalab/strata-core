@@ -1,6 +1,6 @@
 use super::*;
 use crate::branch::config::BranchRuntimeConfig;
-use crate::branch::read::{BranchReadBound, BranchScanBounds};
+use crate::branch::read::{BranchReadBound, BranchScanBounds, BranchTimestampCoverage};
 use crate::branch::state::BranchLocalState;
 use crate::row::StorageRow;
 use std::error::Error as _;
@@ -451,6 +451,180 @@ fn replay_rejects_partial_existing_rows_without_catch_up_or_visibility() {
     assert_eq!(fixture.allocator.timestamp_guard().last_allocated(), None);
     assert_eq!(fixture.visible.visible_version(), CommitVersion::ZERO);
     assert_eq!(fixture.durable_gate.unresolved().expect("gate"), None);
+}
+
+/// #3797: the partly pruned commit the next two tests replay — version 12,
+/// writing `kept` and `pruned` — with rows whose timestamp is their version in
+/// milliseconds.
+const PARTLY_PRUNED_BRANCH: u8 = 95;
+const PARTLY_PRUNED_VERSION: u64 = 12;
+
+fn pruned_case_value(user_key: &[u8], version: u64, micros: u64) -> StorageRow {
+    StorageRow::put(
+        physical_key(branch_id(PARTLY_PRUNED_BRANCH), 0x20, user_key.to_vec()),
+        CommitVersion::new(version),
+        Timestamp::from_micros(micros),
+        Timestamp::EPOCH,
+        b"value".to_vec(),
+    )
+}
+
+fn pruned_case_record(rows: Vec<StorageRow>) -> WalRecord {
+    replay_record(
+        branch_id(PARTLY_PRUNED_BRANCH),
+        CommitVersion::new(PARTLY_PRUNED_VERSION),
+        Timestamp::from_micros(PARTLY_PRUNED_VERSION * 1_000),
+        rows,
+    )
+}
+
+fn pruned_case_commit() -> WalRecord {
+    pruned_case_record(vec![
+        pruned_case_value(b"kept", 12, 12_000),
+        pruned_case_value(b"pruned", 12, 12_000),
+    ])
+}
+
+/// A branch holding `seeds` and the commit's timeline rows, with both
+/// retained-history floors at version `floor` (timestamp `floor` ms).
+fn pruned_case_fixture(seeds: Vec<StorageRow>, floor: u64) -> ReplayFixture {
+    let mut fixture = ReplayFixture::new(branch_id(PARTLY_PRUNED_BRANCH));
+    let timeline_rows = pruned_case_commit()
+        .commit_payload()
+        .rows()
+        .iter()
+        .filter(|row| row.physical_key().storage_space_id() == StorageSpaceId::COMMIT_TIMELINE)
+        .cloned()
+        .collect::<Vec<_>>();
+    fixture
+        .state
+        .append_committed_rows_atomically([timeline_rows, seeds].concat())
+        .expect("seed what the prune left");
+    fixture
+        .state
+        .set_retained_history_floor(Some(CommitVersion::new(floor)));
+    fixture
+        .state
+        .set_timestamp_coverage(BranchTimestampCoverage::complete_since(
+            Timestamp::from_micros(floor * 1_000),
+        ));
+    fixture
+}
+
+/// #3797: a commit only part of whose rows are installed, below the branch's
+/// retained-history floors, whose missing row has a newer survivor — a commit
+/// flushed and then pruned in part. Replay takes it as already applied instead
+/// of failing recovery: it catches up and publishes as any applied commit, and
+/// re-applies nothing.
+#[test]
+fn replay_takes_a_partly_pruned_commit_below_the_floor_as_applied() {
+    let version = CommitVersion::new(PARTLY_PRUNED_VERSION);
+    let survivor = pruned_case_value(b"pruned", 13, 13_000);
+    let mut fixture = pruned_case_fixture(
+        vec![pruned_case_value(b"kept", 12, 12_000), survivor.clone()],
+        14,
+    );
+    let report = fixture
+        .replay(pruned_case_commit(), CommitDurabilityClass::Standard)
+        .expect("a partly pruned commit below the floor replays");
+    assert_eq!(report.action(), CommitReplayAction::AlreadyApplied);
+    assert_eq!(report.rows_applied(), 0);
+    assert_eq!(fixture.visible.visible_version(), version);
+    assert_eq!(
+        fixture.allocator.version_allocator().last_allocated(),
+        version
+    );
+    assert_eq!(
+        fixture.allocator.timestamp_guard().last_allocated(),
+        Some(Timestamp::from_micros(12_000))
+    );
+    assert_eq!(fixture.durable_gate.unresolved().expect("gate"), None);
+    let view = fixture.state.capture_read_view().expect("read view");
+    assert_eq!(
+        view.latest(survivor.physical_key())
+            .expect("latest read")
+            .expect("the survivor")
+            .row()
+            .commit_version(),
+        survivor.commit_version(),
+        "the pruned row is not brought back"
+    );
+}
+
+/// #3797: a partial commit the pruner would not have left is damage, and replay
+/// still fails closed without catching up: no survivor, a survivor only above a
+/// floor or only a tombstone, a missing tombstone, or a commit at the floor.
+#[test]
+fn replay_refuses_a_partial_commit_the_pruner_would_not_have_left() {
+    let kept = pruned_case_value(b"kept", 12, 12_000);
+    let pruned_tombstone = |version: u64| {
+        StorageRow::tombstone(
+            pruned_case_value(b"pruned", version, 0)
+                .physical_key()
+                .clone(),
+            CommitVersion::new(version),
+            Timestamp::from_micros(version * 1_000),
+        )
+    };
+    let survivor = pruned_case_value(b"pruned", 13, 13_000);
+    for (seeds, floor, record, case) in [
+        (vec![kept.clone()], 14, pruned_case_commit(), "no survivor"),
+        (
+            vec![kept.clone(), survivor.clone()],
+            12,
+            pruned_case_commit(),
+            "a commit at the floor",
+        ),
+        (
+            vec![kept.clone(), pruned_case_value(b"pruned", 15, 15_000)],
+            14,
+            pruned_case_commit(),
+            "a survivor only above the version floor",
+        ),
+        (
+            vec![kept.clone(), pruned_case_value(b"pruned", 13, 14_000)],
+            14,
+            pruned_case_commit(),
+            "a survivor only at the timestamp floor",
+        ),
+        // Monotonic commit timestamps make this unreachable; the version bound
+        // still refuses it on its own.
+        (
+            vec![kept.clone(), pruned_case_value(b"pruned", 15, 13_000)],
+            14,
+            pruned_case_commit(),
+            "a survivor above the version floor timestamped below the other",
+        ),
+        (
+            vec![kept.clone(), pruned_tombstone(13)],
+            14,
+            pruned_case_commit(),
+            "a survivor that is a tombstone",
+        ),
+        (
+            vec![kept.clone(), survivor.clone()],
+            14,
+            pruned_case_record(vec![kept.clone(), pruned_tombstone(12)]),
+            "a missing tombstone",
+        ),
+    ] {
+        let mut fixture = pruned_case_fixture(seeds, floor);
+        let error = fixture
+            .replay(record, CommitDurabilityClass::Standard)
+            .expect_err(case);
+        assert_eq!(
+            error,
+            CommitRuntimeError::InvalidCommitState {
+                reason: "replay rows are only partially installed",
+            },
+            "{case}"
+        );
+        assert_eq!(
+            fixture.visible.visible_version(),
+            CommitVersion::ZERO,
+            "{case}"
+        );
+    }
 }
 
 #[test]
