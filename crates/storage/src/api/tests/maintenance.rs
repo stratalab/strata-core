@@ -6382,3 +6382,97 @@ fn api_reopen_reconcile_sweeps_leftover_empty_timeline_dirs() {
     assert_eq!(empty_dirs(&root).1, Vec::<String>::new());
     drop(reopened);
 }
+
+/// #3797: with version retention, a crash after a pruning compaction left a
+/// commit the WAL still holds pruned in part, and the next open failed
+/// (`replay rows are only partially installed`). Replay takes it as already
+/// applied: the database reopens, keeps its floor, and serves the survivors.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_after_pruning_part_of_a_commit_reopens() {
+    let (backend, mut runtime) =
+        open_durable_runtime_with_backend("prune-partial-commit-crash", pruning_options());
+    let both = CommitBatch::new(
+        branch(),
+        [(b"k1", b"a0"), (b"k2", b"b0")]
+            .into_iter()
+            .map(|(key, value)| CommitMutation::Put {
+                storage_space: engine_space(),
+                key: api_key(key),
+                value: StorageValue::new(value.to_vec()),
+                ttl: None,
+            })
+            .collect(),
+        CommitOptions::default(),
+    )
+    .expect("valid put batch");
+    let first = runtime
+        .commit(&both)
+        .expect("two-key commit")
+        .commit_version();
+    let flush = MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch()));
+    for (index, value) in [b"a1", b"a2", b"a3", b"a4"].into_iter().enumerate() {
+        runtime
+            .commit(&put_batch(b"k1", value))
+            .expect("rewrite k1");
+        if index % 2 == 1 {
+            runtime.maintenance(&flush).expect("flush");
+        }
+    }
+    runtime
+        .force_branch_compaction_for_test(branch())
+        .expect("pruning compaction");
+    let floor = runtime
+        .retained_history_floor_for_test(branch())
+        .expect("floor")
+        .expect("the compaction pruned");
+    assert!(floor > first, "the two-key commit is below the floor");
+    drop(runtime);
+
+    let runtime =
+        reopen_after_drop(|| StorageRuntime::open_with_backend(pruning_options(), backend))
+            .expect("the database reopens after a crash")
+            .into_runtime();
+    for (key, expected) in [(b"k1", b"a4"), (b"k2", b"b0")] {
+        assert_eq!(
+            runtime
+                .read_point(&PointReadRequest::new(
+                    branch(),
+                    engine_space(),
+                    api_key(key),
+                    ReadBound::Latest,
+                ))
+                .expect("latest read")
+                .row()
+                .and_then(|row| row.value().map(|value| value.as_bytes().to_vec())),
+            Some(expected.to_vec())
+        );
+    }
+    let read = |key: &[u8], version| {
+        runtime.read_point(&PointReadRequest::new(
+            branch(),
+            engine_space(),
+            api_key(key),
+            ReadBound::AtVersion(version),
+        ))
+    };
+    assert_eq!(
+        runtime
+            .retained_history_floor_for_test(branch())
+            .expect("floor after reopen"),
+        Some(floor),
+        "the floor survives the crash"
+    );
+    for key in [b"k1", b"k2"] {
+        let error = read(key, first).expect_err("the pruned commit stays below the floor");
+        assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
+    }
+    assert_eq!(
+        read(b"k2", floor)
+            .expect("at the floor")
+            .row()
+            .and_then(|row| row.value().map(|value| value.as_bytes().to_vec())),
+        Some(b"b0".to_vec()),
+        "k2's only version survives at the floor"
+    );
+}

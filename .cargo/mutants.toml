@@ -332,4 +332,11 @@ exclude_re = [
     # `current` is the last event key plus one `0x00` byte, one byte longer
     # than `upper`, so the two are never equal.
     "replace < with <= in EventService<'a>::scan_sequence_window",
+    # `missing_rows_superseded`'s `value.commit_version() > row.commit_version()`
+    # (#3797). `>=` is equivalent: it runs only for a row the commit's own
+    # classification found Absent, and no row of that key can be at that
+    # version. An own row there classifies Equal or SameVersionDiffers instead,
+    # never Absent, and an inherited row is no newer than the fork, which
+    # precedes every own commit replay reconciles.
+    "replace > with >= in missing_rows_superseded",
 ]

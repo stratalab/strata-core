@@ -689,11 +689,27 @@ replaying it once (a crash during recovery can cause re-replay). V1 enforces thi
 EXPLICIT duplicate classification, not silent overwrite: `classify_replay_rows` inspects the
 target state and maps each record to Absent → apply, byte-identical Exact → AlreadyApplied
 (skipped and counted), value Mismatch / Partial overlap → fail closed. Divergent bytes at a
-replayed internal key are corruption, never resolved by overwrite.
+replayed internal key are corruption, never resolved by overwrite. One Partial is expected,
+not damage: a commit a pruning compaction dropped part of after it was flushed. A commit's rows
+reach the durable tables together (a flush seals whole commits; compaction only rewrites and
+prunes them), so its installed rows prove it was flushed, and `settle_partial_replay` takes it
+as AlreadyApplied, re-applying nothing, exactly when the pruner could have dropped the rest
+(CMP-002): the commit is below the branch's restored version floor AND below the timestamp
+floor its `CompleteSince` coverage records, and every missing row is a value with a newer value
+of its key below both floors (`missing_rows_superseded`) — the survivor `DropOlderVersions`
+keeps before dropping older values; it never drops tombstones, so a missing tombstone is damage.
+Anything else, at or above a floor, without that survivor, or a missing tombstone, still fails
+closed (#3797 — it failed the open after a crash under
+version retention). A fully pruned commit still classifies Absent and is re-applied below the
+floor, where reads refuse and the survivor shadows it, until the next prune (#3800).
 
-**Audit**: Find `classify_replay_rows` / `ReplayDuplicateState` (`commit/replay.rs`). Verify
-all four arms and that the fail-closed arms are reachable from the recovery path. Tests:
-`commit/tests/replay.rs`.
+**Audit**: Find `classify_replay_rows` / `ReplayDuplicateState` / `settle_partial_replay`
+(`commit/replay.rs`). Verify all four arms, that the fail-closed arms are reachable from the
+recovery path, and that only a Partial strictly below both of the view's floors with a
+survivor for every missing row settles. Tests: `commit/tests/replay.rs`
+(`replay_takes_a_partly_pruned_commit_below_the_floor_as_applied` with its at-floor control),
+`settle_partial_replay_truth_table` (`commit/replay.rs`), and
+`test_a_crash_after_pruning_part_of_a_commit_reopens` (`api/tests/maintenance.rs`).
 
 ### ACID-006: Always mode is fsync-before-visible
 

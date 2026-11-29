@@ -192,6 +192,15 @@ impl BranchTimestampCoverage {
         }
     }
 
+    /// #3797: the timestamp a pruning compaction recorded as its floor — the
+    /// start of `CompleteSince` coverage, below which it could drop rows.
+    pub(crate) const fn retained_timestamp_floor(self) -> Option<Timestamp> {
+        match self {
+            Self::CompleteSince { earliest_timestamp } => Some(earliest_timestamp),
+            Self::Complete | Self::Unknown => None,
+        }
+    }
+
     fn require_timestamp(
         self,
         branch_id: BranchId,
