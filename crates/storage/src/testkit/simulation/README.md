@@ -118,6 +118,28 @@ own perturbation/non-vacuity fact, never just "passes".
    permanent contract and removes the allowance (precedent: #2820 → #2824,
    #2823 → #2825).
 
+## Recovery probes and profiles (recovery-contract program, Phase A)
+
+A `SimProfile` picks the grammar and the oracles. `CLASSIC` is the corpus
+above, byte-identical to before. The probe profiles add recovery probes. They
+draw on their own rng stream, so a seed's action stream is unchanged, but
+their reads can seed a branch's retained-timeline index as any read does, so
+a finding reproduces under its own profile only. The probes check:
+timestamp reads at, after, before and past a commit; exact versions on and
+off the timeline, and refusal below the published floor; key history; floor
+monotonicity; reopen health; and commit-timestamp monotonicity. `pruning(w)` adds pruning compactions under a
+retention window, `with_clears()` adds branch clears, and
+`with_system_branch()` keeps a second branch always live (the engine's shape).
+
+A probe mismatch is a finding, not an abort: the trajectory continues, and
+the finding's signature names the probe, the branch's origin and the refusal
+code. `whole_db/recovery_pins.rs` holds:
+- the ignored sweep (`recovery_smoke_sweep`, knobs `STRATA_SMOKE_*`;
+  `STRATA_SIM_TRACE` prints every action);
+- two clean-seed controls;
+- one `pin_<issue>_*` per open recovery issue, asserting its signature class
+  at one seed.
+
 ## 4.12 — elle history checking
 
 **4.12a (landed): single-session lineage/temporal histories** — `history.rs`.
