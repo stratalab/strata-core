@@ -639,13 +639,12 @@ fn version_below_retained_floor(view: &BranchReadView, version: CommitVersion) -
 /// through, so an index proven afterwards says nothing about the scan that
 /// answered.
 pub(super) fn timeline_proves_branch_birth(view: &BranchReadView) -> bool {
-    let inherits_layers = view.inherited_layer_count() > 0;
     view.retained_history_floor().is_none()
-        && view
-            .retained_timeline()
-            .map_or(!inherits_layers, |(index, _)| {
-                index.proves_history(inherits_layers)
-            })
+        && crate::timeline_index::provenance_proves_history(
+            view.retained_timeline()
+                .and_then(|(index, _)| index.provenance()),
+            view.inherited_layer_count() > 0,
+        )
 }
 
 /// #3588: the refusal for a point earlier than anything the branch's timeline

@@ -395,12 +395,6 @@ impl RetainedCommitTimeline {
         state.provenance.filter(|_| state.complete)
     }
 
-    /// #3766: whether the index proves its branch's whole history
-    /// (`provenance_proves_history`).
-    pub(crate) fn proves_history(&self, inherits_layers: bool) -> bool {
-        provenance_proves_history(self.provenance(), inherits_layers)
-    }
-
     /// W3.1b oracle alias. `pub(crate)` and reached only from `cfg(test)`
     /// callers, so the `testkit` feature would only compile it unused.
     #[cfg(test)]
@@ -1296,11 +1290,6 @@ mod tests {
                 "{provenance:?} with inherited layers"
             );
         }
-        let index = RetainedCommitTimeline::new();
-        assert!(index.proves_history(false));
-        assert!(!index.proves_history(true));
-        index.seed_from_scan(&[entry(1, 10)], TimelineProvenance::UnverifiedFork);
-        assert!(!index.proves_history(false));
     }
 
     /// #3766: a parent chain proves a child's inherited history only from a

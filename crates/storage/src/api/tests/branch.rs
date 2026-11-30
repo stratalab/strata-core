@@ -459,11 +459,19 @@ fn a_fork_child_names_its_first_commit_only_from_a_timeline_that_covers_its_birt
     runtime
         .mark_retained_timeline_incomplete_for_test(branch())
         .expect("mark the source's index unproven");
-    let error = read_timed_at(&runtime, branch(), 5).expect_err("before the source's history");
-    let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
-        panic!("expected OutsideCommitTimeline, got {error:?}");
-    };
-    assert_eq!(edge, CommitTimelineEdge::BeforeFirstCommit);
+    // The first read answers from the rebuild; the second from the index the
+    // rebuild seeded, which still proves the branch's birth.
+    for attempt in 0..2 {
+        let error = read_timed_at(&runtime, branch(), 5).expect_err("before the source's history");
+        let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+            panic!("attempt {attempt}: expected OutsideCommitTimeline, got {error:?}");
+        };
+        assert_eq!(
+            edge,
+            CommitTimelineEdge::BeforeFirstCommit,
+            "attempt {attempt}"
+        );
+    }
 }
 
 /// #3766: a fork child whose index was rebuilt from its own rows leaves out

@@ -1692,7 +1692,10 @@ fn test_recovery_keeps_an_empty_fork_of_a_deleted_parent_proven() {
     crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
         .expect("post-replay pass");
     let index = retained_index(&catalog, fork);
-    assert!(index.proves_history(false));
+    assert!(crate::timeline_index::provenance_proves_history(
+        index.provenance(),
+        false
+    ));
     assert_eq!(
         index.materialized_entries(None),
         Some(vec![retained_entry(5)])
