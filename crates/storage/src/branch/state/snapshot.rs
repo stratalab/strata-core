@@ -18,7 +18,7 @@ use std::{
 };
 use strata_core::{BranchId, CommitVersion, Timestamp};
 
-const SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE: usize = 4_096;
+pub(crate) const SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE: usize = 4_096;
 const _: () = assert!(SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE > 0);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BranchSnapshotMissingBranchPolicy {

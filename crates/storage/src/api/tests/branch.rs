@@ -2638,7 +2638,8 @@ fn eager_fork_checkpoint_then_flush_survives_reopen() {
 /// not survive as the new generation's recovery provenance — pre-fix, the
 /// eager path published no child manifest, the stale gen-1 artifact remained
 /// on disk, and the recovered branch silently served gen 1's lineage
-/// (dropping `root-new`, inherited via the REAL parent). Both flushes are
+/// (dropping `root-new`, inherited via the REAL parent). Since #3795 the eager
+/// path publishes gen 2's own manifest in its place. Both flushes are
 /// load-bearing: the source flush gives gen 1's layer real tables (else the
 /// recovery rebuild heals the staleness), the child flush durably publishes
 /// gen 1's manifest.
@@ -2698,7 +2699,7 @@ fn eager_refork_over_deleted_name_recovers_current_lineage() {
             .expect("enqueue flush");
         runtime.drain_maintenance().expect("drain flush");
         // delete leaf gen 1, re-fork the name from MID (source has inherited
-        // layers -> EAGER path -> no manifest publish).
+        // layers -> EAGER path, durable since #3795 -> gen 2's manifest).
         runtime
             .branch(&branch_request(leaf, BranchAction::Delete))
             .expect("delete leaf gen 1");
@@ -2709,12 +2710,12 @@ fn eager_refork_over_deleted_name_recovers_current_lineage() {
                 Some(BranchGeneration::new(2)),
             ))
             .expect("re-fork leaf gen 2 from mid");
-        // The layer-less re-fork must have REMOVED gen 1's stale manifest
-        // (and the layered mid fork must have PUBLISHED one) — both sides of
-        // the boundary observed on disk.
+        // The eager re-fork replaced gen 1's stale manifest with gen 2's own
+        // (#3795), and the layered mid fork published one; the reopen below
+        // proves the manifest carries gen 2's lineage.
         assert!(
-            !table_manifest_path(&root, leaf).exists(),
-            "the eager re-fork removes the dead generation's manifest"
+            table_manifest_path(&root, leaf).exists(),
+            "the eager re-fork publishes the new generation's manifest"
         );
         assert!(
             table_manifest_path(&root, mid).exists(),
@@ -2745,6 +2746,11 @@ fn eager_refork_over_deleted_name_recovers_current_lineage() {
         Some(b"own-v".to_vec()),
         "recovered gen 2 keeps its own row"
     );
+    assert_eq!(
+        read_value(&runtime, leaf, b"leaf-ghost"),
+        None,
+        "gen 1's own row stays dead"
+    );
 }
 
 /// On-disk path of a branch's table-manifest object (`tables/<branch>/manifest`
@@ -2755,8 +2761,8 @@ fn table_manifest_path(root: &std::path::Path, branch_id: BranchId) -> std::path
 }
 
 /// #2833 direction control: an eager fork onto a FRESH name (no predecessor,
-/// nothing to remove) still recovers through the fork rebuild — the removal
-/// arm is a `NotFound` no-op there.
+/// nothing to remove) recovers its current lineage — the removal arm is a
+/// `NotFound` no-op there, and since #3795 the child's own manifest carries it.
 #[cfg(feature = "localfs")]
 #[test]
 fn eager_fork_on_fresh_name_recovers_current_lineage() {
@@ -4041,4 +4047,230 @@ fn test_flushed_history_keeps_its_timeline_when_a_fork_defers_the_close_checkpoi
         read_timed_at(&runtime, child, 30).expect("the child's own commit reads"),
         Some(b"three".to_vec())
     );
+}
+
+/// #3795: a fork into a re-created branch id removes the dead generation's
+/// manifest before the catalog names the new child. If the child's own
+/// manifest publish then fails (a crash between the two publishes looks the
+/// same), recovery finds no manifest and rebuilds the child from its source,
+/// instead of serving the dead generation's rows. Both fork shapes: eager (the
+/// source has nothing sealed) and copy-on-write (it has).
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_fork_into_a_recreated_name_never_recovers_the_dead_generation() {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+
+    for copy_on_write in [false, true] {
+        let root = temp_dir_for_api_test("fork-into-recreated-name");
+        let backend: &'static StorageBackend =
+            crate::testkit::leak_static(StorageBackend::local_fs(root));
+        let open = || {
+            StorageRuntime::open_with_backend(
+                StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                    .with_maintenance_scheduling_policy(
+                        crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+                    ),
+                backend,
+            )
+            .map(StorageOpenOutcome::into_runtime)
+        };
+        let flush = |runtime: &mut StorageRuntime<'static>, branch_id| {
+            runtime
+                .enqueue_maintenance(&MaintenanceRequest::new(
+                    MaintenanceTask::Flush,
+                    MaintenanceScope::Branch(branch_id),
+                ))
+                .expect("enqueue flush");
+            runtime.drain_maintenance().expect("drain flush");
+        };
+        let name = branch_with(0x8E);
+        {
+            let mut runtime = open().expect("durable open");
+            runtime.branch(&create_request(name)).expect("create");
+            put_at(&mut runtime, name, b"k", b"dead", 10);
+            put_at(&mut runtime, name, b"ghost", b"dead", 11);
+            flush(&mut runtime, name);
+            runtime
+                .branch(&branch_request(name, BranchAction::Delete))
+                .expect("delete; its manifest stays on disk");
+            put_at(&mut runtime, branch(), b"k", b"forked", 20);
+            if copy_on_write {
+                flush(&mut runtime, branch());
+            }
+            backend.inject_manifest_publish_fault(name, true);
+            runtime
+                .branch(&BranchRequest::new(
+                    name,
+                    BranchAction::ForkCurrent { source: branch() },
+                    Some(BranchGeneration::new(2)),
+                ))
+                .expect("fork into the re-created name");
+            // Dropped without a close: a crash.
+        }
+
+        let runtime = reopen_after_drop(open).expect("reopen");
+        assert_eq!(
+            read_value(&runtime, name, b"k"),
+            Some(b"forked".to_vec()),
+            "copy_on_write={copy_on_write}"
+        );
+        assert_eq!(
+            read_value(&runtime, name, b"ghost"),
+            None,
+            "copy_on_write={copy_on_write}: the dead generation's row stays dead"
+        );
+    }
+}
+
+/// #3795: an eager fork larger than one table writes its rows as several
+/// durable tables of equal size, each named by its own content. The child
+/// reads every row from them at once, and again after a crash.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_an_eager_fork_of_two_full_tables_reads_every_row_after_a_crash() {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+
+    let rows_per_table = crate::branch::state::snapshot::SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE;
+    let root = temp_dir_for_api_test("eager-fork-two-tables");
+    let backend = StorageBackend::local_fs(root);
+    let open = || {
+        StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                .with_maintenance_scheduling_policy(
+                    crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+                ),
+            &backend,
+        )
+        .map(StorageOpenOutcome::into_runtime)
+    };
+    let key = |index: usize| format!("row-{index:06}").into_bytes();
+    let middle = branch_with(0x8F);
+    let eager = branch_with(0x90);
+    let assert_rows = |runtime: &StorageRuntime<'_>, when: &str| {
+        for index in [
+            0,
+            rows_per_table - 1,
+            rows_per_table,
+            2 * rows_per_table - 1,
+        ] {
+            assert_eq!(
+                read_value(runtime, eager, &key(index)),
+                Some(index.to_be_bytes().to_vec()),
+                "{when}: row {index}"
+            );
+        }
+    };
+    {
+        let mut runtime = open().expect("durable open");
+        for start in (0..2 * rows_per_table).step_by(512) {
+            let mutations = (start..start + 512)
+                .map(|index| CommitMutation::Put {
+                    storage_space: engine_space(),
+                    key: api_key(&key(index)),
+                    value: StorageValue::new(index.to_be_bytes().to_vec()),
+                    ttl: None,
+                })
+                .collect::<Vec<_>>();
+            runtime
+                .commit(
+                    &CommitBatch::new(branch(), mutations, CommitOptions::default())
+                        .expect("batch"),
+                )
+                .expect("commit");
+        }
+        runtime
+            .enqueue_maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Flush,
+                MaintenanceScope::Branch(branch()),
+            ))
+            .expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain flush");
+        runtime
+            .branch(&branch_request(
+                middle,
+                BranchAction::ForkCurrent { source: branch() },
+            ))
+            .expect("copy-on-write fork");
+        // A fork of a fork copies its rows: an eager child.
+        runtime
+            .branch(&branch_request(
+                eager,
+                BranchAction::ForkCurrent { source: middle },
+            ))
+            .expect("eager fork");
+        assert_rows(&runtime, "after the fork");
+        // Dropped without a close: a crash.
+    }
+
+    let runtime = reopen_after_drop(open).expect("reopen");
+    assert_rows(&runtime, "after the crash");
+}
+
+/// #3795: an eager fork whose tables cannot be written (here, over a tiny
+/// generated-artifact budget) keeps its volatile copy. The fork succeeds,
+/// publishes no manifest and records no health debt (a degraded runtime stops
+/// pruning), and after a crash recovery rebuilds the child from its source.
+/// Direction control: the same fork under the default budget is durable and
+/// publishes its manifest.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_an_eager_fork_over_the_artifact_budget_falls_back_without_degrading() {
+    for over_budget in [true, false] {
+        let mut parts = crate::lifecycle::StorageRuntimeBudgetParts::default();
+        if over_budget {
+            parts.generated_artifact_bytes = 64;
+        }
+        let budget = crate::lifecycle::StorageRuntimeBudget::from_parts(parts).expect("budget");
+        let root = temp_dir_for_api_test("eager-fork-over-budget");
+        let backend = StorageBackend::local_fs(root.clone());
+        let open = || {
+            StorageRuntime::open_with_backend(
+                StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                    .with_storage_budget_for_test(budget),
+                &backend,
+            )
+            .map(StorageOpenOutcome::into_runtime)
+        };
+        let child = branch_with(0x91);
+        {
+            let mut runtime = open().expect("durable open");
+            put_at(&mut runtime, branch(), b"k", b"v", 10);
+            runtime
+                .branch(&branch_request(
+                    child,
+                    BranchAction::ForkCurrent { source: branch() },
+                ))
+                .expect("eager fork");
+            assert_eq!(
+                read_value(&runtime, child, b"k"),
+                Some(b"v".to_vec()),
+                "over_budget={over_budget}"
+            );
+            let health = runtime
+                .diagnostics(crate::api::DiagnosticsRequest::new(
+                    crate::api::DiagnosticsScope::Global,
+                ))
+                .expect("diagnostics")
+                .recovery()
+                .health();
+            assert_eq!(
+                health,
+                Some(crate::api::RecoveryHealthSummary::Healthy),
+                "over_budget={over_budget}"
+            );
+            assert_eq!(
+                table_manifest_path(&root, child).exists(),
+                !over_budget,
+                "over_budget={over_budget}: only a durable eager child publishes a manifest"
+            );
+            // Dropped without a close: a crash.
+        }
+
+        let runtime = reopen_after_drop(open).expect("reopen");
+        assert_eq!(
+            read_value(&runtime, child, b"k"),
+            Some(b"v".to_vec()),
+            "over_budget={over_budget}"
+        );
+    }
 }

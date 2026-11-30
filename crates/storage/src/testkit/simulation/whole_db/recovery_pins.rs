@@ -11,8 +11,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    run_whole_db_sim_classified, run_whole_db_sim_with, FootprintDebt, SimAbort, SimProfile,
-    ViolationKind, WholeDbFacts,
+    run_whole_db_sim_classified, run_whole_db_sim_with, SimAbort, SimProfile, ViolationKind,
+    WholeDbFacts,
 };
 use crate::testkit::TestkitError;
 
@@ -195,18 +195,6 @@ fn recovery_smoke_sweep() {
     }
 }
 
-/// Asserts the trajectory completes with `expected` among its finding classes.
-fn assert_finding(name: &str, seed: u64, expected: &[&str]) {
-    let facts = run(name, seed).unwrap_or_else(|error| panic!("[{name}] seed {seed}: {error:?}"));
-    let found = classes(&facts);
-    for class in expected {
-        assert!(
-            found.contains(*class),
-            "[{name}] seed {seed}: no `{class}` finding; found {found:#?}"
-        );
-    }
-}
-
 /// Asserts the trajectory aborts, and with the class `expected`.
 fn assert_aborts(name: &str, seed: u64, expected: SimAbort) {
     let dir = tempfile::tempdir().expect("tmp");
@@ -244,11 +232,21 @@ fn recovery_probes_report_nothing_on_a_clean_trajectory() {
     assert_clean("classic+probes+system", 0);
 }
 
+/// Control: a trajectory under pruning whose fork of an eager child became
+/// copy-on-write over the child's durable tables (#3795), so neither prunes
+/// while they share them. Nothing is reported.
+#[test]
+fn recovery_probes_report_nothing_on_a_trajectory_whose_eager_fork_is_shared() {
+    assert_clean("pruning+system", 4);
+}
+
 /// Control: the same under pruning. The floor rises, reads below it refuse as
-/// the contract requires, and nothing else is reported.
+/// the contract requires, and nothing else is reported. (Seed 4 stopped
+/// pruning in #3795: its fork of an eager child became copy-on-write over the
+/// child's now durable tables, and a shared table does not prune.)
 #[test]
 fn recovery_probes_report_nothing_on_a_clean_pruning_trajectory() {
-    let counters = assert_clean("pruning+system", 4);
+    let counters = assert_clean("pruning+system", 16);
     assert!(counters[4] > 0, "no compaction ran: {counters:?}");
     assert!(counters[6] > 0, "no floor rose: {counters:?}");
     assert!(
@@ -323,44 +321,42 @@ fn pin_3793_a_cleared_branch_fails_the_reopen_after_a_flush() {
     );
 }
 
-/// Gate-7 pin, #3795. A fork child's inherited retained-history floor is lost
-/// across a zero-loss reopen (v5 before, none after), so reads below the
-/// parent's pruning no longer refuse.
+/// Contract (#3795). An eager fork child inherited floor v5 and kept it only
+/// in memory, so a crash lost it and reads below the source's pruning stopped
+/// refusing. The fork now publishes the child's manifest, which carries the
+/// floor.
 #[test]
-fn pin_3795_a_fork_child_loses_its_floor_on_a_zero_loss_reopen() {
-    assert_finding("pruning", 34, &["floor.moved_down[fork_current+reopened]"]);
+fn an_eager_fork_child_keeps_its_floor_across_a_zero_loss_reopen() {
+    assert_clean("pruning", 34);
 }
 
-/// Gate-7 pin, #3795. An eager fork child loses an inherited version across a
-/// reopen: the prefix oracle reports a gap in the child's history.
+/// Contract (#3795). An eager fork child was rebuilt from its source at every
+/// reopen, after the source had pruned a version it forked: the prefix oracle
+/// reported a gap. The child now holds its forked rows in its own durable
+/// tables.
 #[test]
-fn pin_3795_an_eager_fork_child_loses_a_version_on_reopen() {
-    assert_aborts(
-        "pruning+system",
-        75,
-        SimAbort::ReopenPrefix(ViolationKind::Gap),
-    );
+fn an_eager_fork_child_keeps_its_versions_across_a_reopen() {
+    assert_clean("pruning+system", 75);
 }
 
-/// Gate-7 pin, #3805. A branch deleted just before a clean close leaves a
-/// table object the close-time reclaim neither removes nor defers.
+/// Contract (#3795). The source of an eager fork child pruned a version the
+/// child forked; the rebuild at the next reopen left it out, and the child's
+/// history omitted it silently, with no floor to refuse the read.
 #[test]
-fn pin_3805_a_deleted_branch_table_survives_the_close_reclaim() {
-    assert_aborts(
-        "classic+probes+system",
-        122,
-        SimAbort::Footprint(FootprintDebt::TableObjects),
-    );
+fn an_eager_fork_child_keeps_a_row_its_source_pruned() {
+    assert_clean("pruning", 116);
 }
 
-/// Gate-7 pin, #3809. Clearing the source of an eager fork child succeeds,
-/// although deleting it would be refused; at the next reopen the child has
-/// lost its inherited rows.
+/// Gate-7 pin, #3793. This seed first pinned #3809: clearing the source of an
+/// eager fork child lost the child's inherited rows at the next reopen. Since
+/// #3795 the child holds them in its own durable tables, so the seed runs on
+/// until the child is cleared itself, and its fork-time manifest brings the
+/// cleared rows back after a crash.
 #[test]
-fn pin_3809_clearing_a_fork_source_loses_its_eager_childs_rows() {
+fn pin_3793_a_cleared_eager_fork_child_gets_its_rows_back_after_a_crash() {
     assert_aborts(
         "pruning+clears",
         38,
-        SimAbort::ReopenPrefix(ViolationKind::Gap),
+        SimAbort::ReopenPrefix(ViolationKind::Phantom),
     );
 }

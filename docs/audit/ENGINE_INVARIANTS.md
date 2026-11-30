@@ -324,7 +324,12 @@ version and commit timestamp on both the put and tombstone arms.
 All branch descriptors and all per-branch table manifests MUST be recovered before any
 layer-less fork child re-materializes from its source (`rebuild_fork_snapshot_rows`); a
 multi-pass loop handles fork chains. Layered children recover their inherited layers from
-their OWN manifest, never from a directory scan of the source. A Deleted source is skipped
+their OWN manifest, never from a directory scan of the source. A layer-less child is
+re-materialized on every reopen, appending only rows it does not already hold, so an eager child
+that published its rows as durable tables at the fork (#3795) gains nothing it lacks. A present
+manifest is NOT proof a layer-less child's rows are covered: the rebuild's rows wait in the
+memtable, unlogged and fenced out of checkpoints, and a manifest published before they flush
+omits them, so the rebuild must not be skipped for a child that has one. A Deleted source is skipped
 by the rebuild — sound ONLY because DUR-008 refuses deleting a source while a layer-less
 child depends on it (this is a hard invariant pair, not a warning-with-data-loss).
 
@@ -577,8 +582,10 @@ The floor is durable only inside the manifest's retained-history extension, whic
 only with `CompleteSince` coverage (`build_manifest_with_sequence`,
 `lifecycle/table_manifest.rs`); a child that took the floor alone lost it at the next reopen
 and answered reads of pruned versions (#3794). A copy-on-write child publishes its manifest at
-the fork; an eagerly copied child publishes none, and recovery rebuilds it from its source, so
-its inherited floor has no durable carrier yet (#3795).
+the fork, and so does an eagerly copied child (#3795): its copied rows are written as durable
+tables at the fork (`durable_eager_fork_child`), so the manifest can name them and carries the
+floor. An eager fork whose tables could not be written keeps its rows in memory, publishes no
+manifest, and is rebuilt from its source as before; so are children forked before #3795 (#3822).
 
 **Audit**: Verify every caller of `before_timeline_error` (`api/runtime/data.rs`: the
 at-timestamp read, wall-clock resolution, and the `ForkAtTimestamp` arm in
@@ -1865,6 +1872,16 @@ layer never references a volatile table (whose manifest publish is guaranteed to
 best-effort, leaving a child that LOOKS layered without durable coverage). Volatile
 sources take the eager path, whose layer-less child this refusal protects.
 
+#3795 (D1): an eager child is durable from the fork. Its copied rows are written as cataloged
+tables and its manifest is published after the catalog names it. Every fork first removes any
+stale manifest a deleted predecessor of its branch id left (#2833), so a crash between the
+catalog publish and the child's manifest publish recovers no manifest and rebuilds the child
+from its source. Fork table identities name their whole content (every row's key, stamps, kind
+and value), so a retried fork adopts an existing object only when it holds exactly these rows.
+Such a child no longer depends on its source, but this refusal still applies to it: the branch
+catalog cannot tell it from one that kept its rows in memory. Narrowing the refusal, and
+skipping the recovery rebuild for such a child, need a durable marker (#3824).
+
 The rebuild itself is IDEMPOTENT against every earlier re-materializer (#2859): it
 runs on EVERY reopen of a layer-less child as the last row-installing recovery step,
 and a previous reopen's rebuild may already sit durably in the child's owned tables
@@ -1950,7 +1967,8 @@ Before any install, checkpoint rows are generation-fenced exactly like WAL recor
 indistinguishable from legitimate inheritance by (branch, key, version) alone; the
 checkpoint is never the authority for a fork child's inherited content
 (`rebuild_fork_snapshot_rows` re-materializes it from the live parent, and covered
-children ride their manifest layers), so the whole `<= created_at` band drops.
+children ride their manifest: its layers, or, for an eager child since #3795, its own
+tables), so the whole `<= created_at` band drops.
 
 The checkpoint's delta premise — "owned-table rows may be skipped because a durable
 manifest covers them" — is enforced at CAPTURE time (#2863): a VOLATILE owned table

@@ -387,7 +387,10 @@ mod tests {
         assert_eq!(outcome.epochs_executed(), 12, "{outcome:?}");
         assert_eq!(outcome.crashed_epochs(), 9, "{outcome:?}");
         assert_eq!(outcome.forks(), 12, "{outcome:?}");
-        assert_eq!(outcome.deletes(), 3, "{outcome:?}");
+        // Re-pinned for #3795: an eager fork child is durable at the fork, so
+        // a fork of it is copy-on-write and leaves its source deletable (one
+        // more delete), and the reclaim frees different bytes.
+        assert_eq!(outcome.deletes(), 4, "{outcome:?}");
         assert_eq!(outcome.temporal_probes_ok(), 22, "{outcome:?}");
         // The footprint oracle's own counters (slice 13).
         // Re-pinned for slice 12: checkpoints that used to defer on a flushed
@@ -400,7 +403,7 @@ mod tests {
         // superseded tail segment frees the rest (every other fact unchanged).
         // Re-pinned for #3643 slice 3: fork dedup shares identical tails, so
         // fewer duplicate segments are written and reclaimed.
-        assert_eq!(outcome.bytes_reclaimed(), 23676, "{outcome:?}");
+        assert_eq!(outcome.bytes_reclaimed(), 16658, "{outcome:?}");
         assert_eq!(outcome.clean_closes(), 1, "{outcome:?}");
         assert_eq!(outcome.orphaned_snapshots_planted(), 1, "{outcome:?}");
     }
