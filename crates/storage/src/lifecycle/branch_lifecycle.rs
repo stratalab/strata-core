@@ -11,7 +11,8 @@ use crate::branch::read::{BranchReadView, BranchTimestampCoverage};
 /// #2527: builds the hybrid COW fork's unsealed-rows table — one child L0
 /// table over the source's unsealed `<= V` rows (already rewritten to the
 /// child branch). `Ok(None)` declines the hybrid and falls back to the
-/// eager materialization.
+/// eager materialization. #3795: it also builds an eager child's durable
+/// tables, one call per chunk of its rows.
 pub(crate) type ForkUnsealedTableBuilder<'a> =
     &'a mut dyn FnMut(
         strata_core::BranchId,
@@ -935,10 +936,84 @@ impl LifecycleBranchCatalog {
         }
     }
 
+    /// #3795: the eager fork child: durable when the caller supplies a table
+    /// builder and every chunk of its rows can be written, else the volatile
+    /// materialized copy.
+    fn eager_fork_child(
+        source: &BranchLocalState,
+        branch_config: BranchRuntimeConfig,
+        destination_branch_id: BranchId,
+        destination_generation: CommitBranchGeneration,
+        fork_version: CommitVersion,
+        builder: Option<ForkUnsealedTableBuilder<'_>>,
+    ) -> LifecycleResult<BranchLocalState> {
+        let durable = match builder {
+            Some(builder) => Self::durable_eager_fork_child(
+                source,
+                branch_config,
+                destination_branch_id,
+                fork_version,
+                builder,
+            )?,
+            None => None,
+        };
+        match durable {
+            Some(child) => Ok(child),
+            None => Self::materialized_fork_child(
+                source,
+                branch_config,
+                destination_branch_id,
+                destination_generation,
+                fork_version,
+            ),
+        }
+    }
+
+    /// #3795 (D1): the eager fork child, durable from the fork. The source's
+    /// `<= V` rows are written through `builder` as published table objects, in
+    /// chunks the size snapshot install uses, and installed as the child's own
+    /// L0 tables, so the child's fork-time manifest can name them and its rows
+    /// and floor come from its own artifacts (R3), not its source. `None` when
+    /// there is nothing to write, or a chunk could not be written (over the
+    /// generated-artifact budget, say): the caller then falls back to the
+    /// volatile materialized child, which recovery rebuilds from its source as
+    /// before.
+    fn durable_eager_fork_child(
+        source: &BranchLocalState,
+        branch_config: BranchRuntimeConfig,
+        destination_branch_id: BranchId,
+        fork_version: CommitVersion,
+        builder: ForkUnsealedTableBuilder<'_>,
+    ) -> LifecycleResult<Option<BranchLocalState>> {
+        let rows = source
+            .fork_snapshot_rows(fork_version, destination_branch_id)
+            .map_err(branch_error)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut child =
+            BranchLocalState::new(destination_branch_id, branch_config).map_err(branch_error)?;
+        for chunk in
+            rows.chunks(crate::branch::state::snapshot::SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE)
+        {
+            // A chunk that cannot be written leaves the fork to the volatile
+            // copy: the fork must not fail where it succeeded before.
+            let Ok(Some(table)) = builder(destination_branch_id, fork_version, chunk.to_vec())
+            else {
+                return Ok(None);
+            };
+            child.install_l0_table(table).map_err(branch_error)?;
+        }
+        // #3515: as `materialized_fork_child`, the child inherits the floor.
+        child.inherit_retained_history(source);
+        Ok(Some(child))
+    }
+
     /// The eager fork fallback: materialize the source's whole `<= V` state
     /// into fresh child tables. O(dataset) — kept for fork-of-fork sources
     /// and sources with no sealed `<= V` table to reference (#2527 moved
-    /// every other shape to the hybrid COW path).
+    /// every other shape to the hybrid COW path). #3795: in the durable
+    /// runtime only when `durable_eager_fork_child` could not write them.
     fn materialized_fork_child(
         source: &BranchLocalState,
         branch_config: BranchRuntimeConfig,
@@ -1091,14 +1166,16 @@ impl LifecycleBranchCatalog {
         // entirely unsealed (no table to reference), and callers without a builder.
         let has_unsealed = source.has_in_fork_unsealed_rows(fork_version);
         let cow_structural = cow_fork_structural(source, fork_version, sealed_table_is_durable);
-        let unsealed_table = match (cow_structural && has_unsealed, unsealed_table_builder) {
-            (true, Some(builder)) => {
+        // #3795: the builder writes the hybrid's unsealed table, or else the
+        // eager child's tables; never both.
+        let (unsealed_table, eager_builder) = match unsealed_table_builder {
+            Some(builder) if cow_structural && has_unsealed => {
                 let rows = source
                     .fork_unsealed_snapshot_rows(fork_version, destination_branch_id)
                     .map_err(branch_error)?;
-                builder(destination_branch_id, fork_version, rows)?
+                (builder(destination_branch_id, fork_version, rows)?, None)
             }
-            _ => None,
+            builder => (None, builder),
         };
         let cow_eligible = cow_structural && (!has_unsealed || unsealed_table.is_some());
         let (child, inherited_layer_count, inherited_table_count) = if cow_eligible {
@@ -1116,12 +1193,13 @@ impl LifecycleBranchCatalog {
                 outcome.inherited_table_count(),
             )
         } else {
-            let child = Self::materialized_fork_child(
+            let child = Self::eager_fork_child(
                 source,
                 self.branch_config,
                 destination_branch_id,
                 destination_generation,
                 fork_version,
+                eager_builder,
             )?;
             (child, 0, 0)
         };

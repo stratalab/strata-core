@@ -1801,3 +1801,198 @@ fn test_recovery_keeps_an_empty_fork_of_a_deleted_parent_proven() {
         Some(vec![retained_entry(5)])
     );
 }
+
+/// A row of `key` at `version`, stamped as `put_row` stamps them.
+fn keyed_put_row(branch: BranchId, version: u64, key: Vec<u8>) -> StorageRow {
+    StorageRow::put(
+        PhysicalKey::new(
+            branch,
+            "branch-lifecycle",
+            StorageSpaceId::engine(0x79).expect("storage space"),
+            key,
+        )
+        .expect("physical key"),
+        CommitVersion::new(version),
+        Timestamp::from_micros(version * 100),
+        Timestamp::EPOCH,
+        b"v".to_vec(),
+    )
+}
+
+/// The table a test fork builder hands back: the rows as one in-memory L0
+/// table, standing in for the durable runtime's published object.
+fn fork_table_for_test(
+    child: BranchId,
+    identity: &str,
+    rows: &[StorageRow],
+) -> crate::branch::read::BranchOwnedTable {
+    let identity = crate::table::TableIdentity::new(identity.to_owned()).expect("identity");
+    let artifact =
+        crate::table::ImmutableTableBuilder::new(crate::table::TableBuilderConfig::default())
+            .expect("builder")
+            .build_from_storage_rows(identity.clone(), rows)
+            .expect("built table");
+    let reader = crate::table::ImmutableTableReader::open_bytes(
+        identity.clone(),
+        artifact.into_bytes(),
+        crate::table::TableReaderConfig::default(),
+    )
+    .expect("reader");
+    let descriptor = crate::branch::facts::BranchTableDescriptor::new(
+        identity,
+        reader.facts().clone(),
+        crate::branch::facts::BranchLevel::ZERO,
+    )
+    .expect("descriptor");
+    let extras =
+        crate::table::TableSummaryExtras::from_rows(reader.rows()).expect("table summary extras");
+    crate::branch::read::BranchOwnedTable::new(child, descriptor, reader, extras)
+        .expect("owned table")
+}
+
+/// A source holding `count` unsealed rows, one key each, at versions 1..=count:
+/// with nothing sealed, a fork of it is eager.
+fn catalog_with_unsealed_source(source: BranchId, count: u64) -> LifecycleBranchCatalog {
+    let mut catalog = catalog_with_branch(source, generation(1));
+    let state = catalog
+        .branch_state_mut(source, CommitBranchGenerationGuard::exact(generation(1)))
+        .expect("source state");
+    for version in 1..=count {
+        state
+            .append_committed_row(keyed_put_row(
+                source,
+                version,
+                format!("key-{version:05}").into_bytes(),
+            ))
+            .expect("append");
+    }
+    state.set_retained_history_floor(Some(CommitVersion::new(1)));
+    catalog
+}
+
+/// #3795: an eager fork with a durable-table builder writes the source's
+/// `<= V` rows through it, in chunks the size snapshot install uses, and the
+/// child holds exactly those tables, so its copy is durable from the fork. It
+/// reads the forked state and inherits the source's floor.
+#[test]
+fn test_an_eager_fork_writes_its_rows_through_the_table_builder() {
+    let source = branch_id(120);
+    let child = branch_id(121);
+    let chunk = crate::branch::state::snapshot::SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE as u64;
+    let fork_version = CommitVersion::new(chunk + 1);
+    let mut catalog = catalog_with_unsealed_source(source, chunk + 2);
+    let mut written = Vec::new();
+    let mut builder = |branch: BranchId, _: CommitVersion, rows: Vec<StorageRow>| {
+        let identity = format!("test-fork-{}", written.len());
+        written.push((identity.clone(), rows.len()));
+        Ok(Some(fork_table_for_test(branch, &identity, &rows)))
+    };
+    let outcome = catalog
+        .fork_at_retained_version_with_unsealed_builder(
+            source,
+            child,
+            generation(1),
+            fork_version,
+            CommitVersion::new(1),
+            None,
+            Some(&mut builder),
+            None,
+        )
+        .expect("eager fork");
+    assert_eq!(outcome.inherited_layer_count(), 0);
+    assert_eq!(
+        written.iter().map(|(_, rows)| *rows).collect::<Vec<_>>(),
+        vec![usize::try_from(chunk).expect("chunk"), 1],
+        "the fork-visible rows, in chunks"
+    );
+    let state = catalog.branch_state(child).expect("child state");
+    let mut held = state
+        .owned_levels()
+        .iter()
+        .flatten()
+        .map(|table| table.descriptor().identity().as_str().to_owned())
+        .collect::<Vec<_>>();
+    held.sort();
+    assert_eq!(
+        held,
+        written
+            .iter()
+            .map(|(identity, _)| identity.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(state.retained_history_floor(), Some(CommitVersion::new(1)));
+    let view = catalog.capture_read_view(child).expect("child view");
+    for (version, present) in [(1, true), (chunk + 1, true), (chunk + 2, false)] {
+        let key = PhysicalKey::new(
+            child,
+            "branch-lifecycle",
+            StorageSpaceId::engine(0x79).expect("storage space"),
+            format!("key-{version:05}").into_bytes(),
+        )
+        .expect("physical key");
+        assert_eq!(
+            view.latest(&key).expect("child read").is_some(),
+            present,
+            "v{version}"
+        );
+    }
+}
+
+/// #3795: when the builder cannot write a chunk, the fork keeps its volatile
+/// copy instead of failing: the child still holds and reads the forked rows,
+/// and none of the tables the builder handed back.
+#[test]
+fn test_an_eager_fork_keeps_its_volatile_copy_when_a_table_cannot_be_written() {
+    let source = branch_id(122);
+    let child = branch_id(123);
+    for refuse in [false, true] {
+        let mut catalog = catalog_with_unsealed_source(source, 3);
+        let mut builder = |branch: BranchId, _: CommitVersion, _rows: Vec<StorageRow>| {
+            if refuse {
+                return Err(LifecycleError::BranchHistoryUnavailable {
+                    branch_id: branch,
+                    reason: "test builder refuses",
+                });
+            }
+            Ok(None)
+        };
+        catalog
+            .fork_at_retained_version_with_unsealed_builder(
+                source,
+                child,
+                generation(1),
+                CommitVersion::new(3),
+                CommitVersion::new(1),
+                None,
+                Some(&mut builder),
+                None,
+            )
+            .expect("the fork still succeeds");
+        let state = catalog.branch_state(child).expect("child state");
+        assert!(state.owned_table_count() > 0, "refuse={refuse}");
+        assert!(
+            state.owned_levels().iter().flatten().all(|table| !table
+                .descriptor()
+                .identity()
+                .as_str()
+                .starts_with("test-fork")),
+            "refuse={refuse}"
+        );
+        let key = PhysicalKey::new(
+            child,
+            "branch-lifecycle",
+            StorageSpaceId::engine(0x79).expect("storage space"),
+            b"key-00003".to_vec(),
+        )
+        .expect("physical key");
+        assert!(
+            catalog
+                .capture_read_view(child)
+                .expect("child view")
+                .latest(&key)
+                .expect("child read")
+                .is_some(),
+            "refuse={refuse}"
+        );
+    }
+}

@@ -1058,7 +1058,8 @@ fn assert_floor_holds(
 /// the floor PERSISTS across reopen — after a clean close and after a crash — so
 /// a read below it on the child still raises (MVCC-009) and a read at it answers.
 /// It holds for a copy-on-write child and for a historical fork at the floor,
-/// both of which publish a manifest at the fork. The floor comes from a real
+/// both of which publish a manifest at the fork, and (#3795) for an eager fork
+/// of that child, which now publishes one too. The floor comes from a real
 /// prune: it
 /// rides the manifest's retained-history extension with the timestamp coverage
 /// that attests it, so a floor set without coverage (the test seam) is never
@@ -1080,11 +1081,14 @@ fn test_fork_child_inherited_floor_persists_across_reopen() {
             .expect("the compaction pruned");
         let child = branch_with(0xD3);
         let historical = branch_with(0xD5);
+        let eager = branch_with(0xD6);
         fork(
             &runtime,
             child,
             BranchAction::ForkCurrent { source: branch() },
         );
+        // A fork of a fork copies its rows: an eager child.
+        fork(&runtime, eager, BranchAction::ForkCurrent { source: child });
         fork(
             &runtime,
             historical,
@@ -1101,7 +1105,11 @@ fn test_fork_child_inherited_floor_persists_across_reopen() {
             reopen_after_drop(|| StorageRuntime::open_with_backend(pruning_options(), backend))
                 .expect("reopen")
                 .into_runtime();
-        for (label, forked) in [("child", child), ("historical", historical)] {
+        for (label, forked) in [
+            ("child", child),
+            ("historical", historical),
+            ("eager", eager),
+        ] {
             assert_floor_holds(
                 &runtime,
                 forked,

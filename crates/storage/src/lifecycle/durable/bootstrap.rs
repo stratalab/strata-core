@@ -1358,40 +1358,20 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// child's references pin shared parent objects against GC across reopen — the COW invariant:
     /// an object is deletable only when unreachable from *every* branch's durable manifest).
     ///
-    /// Skipped for eager (layer-less) children: their fork rows live only in the child memtable,
-    /// so an empty manifest would make recovery treat the child as durably covered and skip the
-    /// rebuild fallback — data loss on crash. Publish failure does not fail the fork (the catalog
+    /// Skipped for a layer-less child that holds no durable tables (an empty fork, or an eager
+    /// fork whose tables could not be written): the manifest builder refuses its volatile table,
+    /// and recovery rebuilds it from its source. #3795: an eager child whose rows were written as
+    /// durable tables (`durable_eager_fork_child`) publishes its manifest like a COW child. The
+    /// fork removed any stale manifest of the branch id before the catalog publish
+    /// (`remove_stale_fork_child_manifest`). Publish failure does not fail the fork (the catalog
     /// is already durable); it records health debt, and the child recovers through the gated
     /// rebuild fallback instead.
     fn publish_fork_child_table_manifest(
         &mut self,
         outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
     ) {
-        // #2833: the layer-less fork paths (eager/materialized fork-of-a-fork
-        // and empty forks) own no durable tables — publishing their manifest
-        // is impossible (the child holds a volatile materialized table with
-        // no durable catalog entry, which the manifest builder rightly
-        // refuses). But silently returning left a DELETED predecessor
-        // generation's manifest on disk as the re-created name's recovery
-        // provenance: fork children are #2830-fence-exempt by design and the
-        // #2820 rebuild skips children that hold a layer, so recovery served
-        // the DEAD generation's lineage. REMOVE the stale artifact instead:
-        // an absent manifest restores the layer-less shape the fork rebuild
-        // expects. Best-effort like the publish arm — on failure recovery
-        // health carries the debt.
-        if outcome.inherited_layer_count() == 0 {
-            let remove_result = self
-                .services
-                .table_manifest()
-                .remove_manifest(outcome.descriptor().branch_id());
-            if remove_result.is_err() {
-                if let Ok(health) = crate::lifecycle::telemetry_health_debt(
-                    "fork child stale table manifest removal failed; recovery may serve a \
-                     dead generation's provenance",
-                ) {
-                    self.record_recovery_health(Some(&health));
-                }
-            }
+        let child = outcome.descriptor().branch_id();
+        if outcome.inherited_layer_count() == 0 && !self.eager_fork_child_is_durable(child) {
             return;
         }
         let publish_result = self
@@ -1431,6 +1411,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             destination_generation,
             created_at,
         )?;
+        self.remove_stale_fork_child_manifest(&outcome);
         self.publish_branch_catalog()?;
         self.publish_fork_child_table_manifest(&outcome);
         self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
@@ -1452,17 +1433,17 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let mut published_slice = None;
+        let mut published_tables = Vec::new();
         let outcome = {
             let services = &self.services;
             let budget = &self.budget;
             let data_block_bytes = self.open_plan.lifecycle_config().data_block_bytes();
             let compression = self.open_plan.lifecycle_config().table_compression();
-            let published_slice = &mut published_slice;
+            let published_tables = &mut published_tables;
             let mut builder = |child: BranchId,
                                fork_version: CommitVersion,
                                rows: Vec<crate::row::StorageRow>| {
-                build_and_publish_fork_unsealed_table(
+                build_and_publish_fork_table(
                     services,
                     budget,
                     data_block_bytes,
@@ -1470,7 +1451,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     child,
                     fork_version,
                     &rows,
-                    published_slice,
+                    published_tables,
                 )
             };
             // #2855: COW only over durably cataloged tables — a volatile
@@ -1491,7 +1472,8 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     Some(&is_durable),
                 )?
         };
-        self.record_fork_unsealed_slice(published_slice);
+        self.record_fork_tables(&outcome, published_tables);
+        self.remove_stale_fork_child_manifest(&outcome);
         self.publish_branch_catalog()?;
         self.publish_fork_child_table_manifest(&outcome);
         self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
@@ -1509,17 +1491,17 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let mut published_slice = None;
+        let mut published_tables = Vec::new();
         let outcome = {
             let services = &self.services;
             let budget = &self.budget;
             let data_block_bytes = self.open_plan.lifecycle_config().data_block_bytes();
             let compression = self.open_plan.lifecycle_config().table_compression();
-            let published_slice = &mut published_slice;
+            let published_tables = &mut published_tables;
             let mut builder = |child: BranchId,
                                fork_version: CommitVersion,
                                rows: Vec<crate::row::StorageRow>| {
-                build_and_publish_fork_unsealed_table(
+                build_and_publish_fork_table(
                     services,
                     budget,
                     data_block_bytes,
@@ -1527,7 +1509,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     child,
                     fork_version,
                     &rows,
-                    published_slice,
+                    published_tables,
                 )
             };
             // #2855: COW only over durably cataloged tables — a volatile
@@ -1548,34 +1530,98 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     Some(&is_durable),
                 )?
         };
-        self.record_fork_unsealed_slice(published_slice);
+        self.record_fork_tables(&outcome, published_tables);
+        self.remove_stale_fork_child_manifest(&outcome);
         self.publish_branch_catalog()?;
         self.publish_fork_child_table_manifest(&outcome);
         self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
         Ok(outcome)
     }
 
-    /// #2527: record the fork's published unsealed-slice table in the
-    /// durable table catalog BEFORE the child manifest publish references
-    /// it. Best-effort like the manifest itself: on failure the recovered
-    /// child is layer-less and the recovery rebuild re-materializes it.
-    fn record_fork_unsealed_slice(
+    /// #2527: record the fork's published tables in the durable table
+    /// catalog BEFORE the child manifest publish references them: the hybrid
+    /// fork's unsealed slice, or (#3795) an eager child's chunks. Only tables
+    /// the child holds are recorded: an eager fork that fell back to its
+    /// volatile copy leaves the chunks it wrote unreferenced, and the sweep
+    /// reclaims them. Best-effort like the manifest itself: on failure the
+    /// recovered child is layer-less and the recovery rebuild re-materializes
+    /// it.
+    fn record_fork_tables(
         &mut self,
-        published: Option<(
+        outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
+        published: Vec<(
             crate::table::TableIdentity,
             crate::service::TableObjectFacts,
         )>,
     ) {
-        let Some((identity, object_facts)) = published else {
-            return;
-        };
+        let held = self
+            .branch_catalog
+            .branch_state(outcome.descriptor().branch_id())
+            .map(|child| {
+                child
+                    .owned_levels()
+                    .iter()
+                    .flatten()
+                    .map(|table| table.descriptor().identity().clone())
+                    .collect::<Vec<_>>()
+            })
+            // A child the catalog cannot read holds no table: record none.
+            .unwrap_or_default();
+        for (identity, object_facts) in published {
+            if !held.contains(&identity) {
+                continue;
+            }
+            if self
+                .table_catalog
+                .record_table(identity, object_facts)
+                .is_err()
+            {
+                if let Ok(health) = crate::lifecycle::telemetry_health_debt(
+                    "fork table catalog record failed; recovery falls back to fork rebuild",
+                ) {
+                    self.record_recovery_health(Some(&health));
+                }
+            }
+        }
+    }
+
+    /// #3795: whether a layer-less fork child holds its rows in durable,
+    /// cataloged tables (`durable_eager_fork_child`), so its manifest can name
+    /// them. An empty fork, or an eager fork that kept its rows in memory, does
+    /// not.
+    fn eager_fork_child_is_durable(&self, child: BranchId) -> bool {
+        self.branch_catalog.branch_state(child).is_ok_and(|state| {
+            let mut tables = state.owned_levels().iter().flatten().peekable();
+            tables.peek().is_some()
+                && tables.all(|table| {
+                    self.table_catalog
+                        .object_for_identity(table.descriptor().identity())
+                        .is_some()
+                })
+        })
+    }
+
+    /// #3795: before the catalog names a fork child, remove any manifest a
+    /// deleted predecessor of its branch id left on disk (#2833). Fork children
+    /// keep the manifest recovery finds (they are exempt from the #2830 fence),
+    /// so a crash between the catalog publish and the child's own manifest
+    /// publish must find no manifest rather than a stale one: the child is then
+    /// rebuilt from its source. A missing manifest is not an error. Best-effort:
+    /// on failure recovery health carries the debt.
+    fn remove_stale_fork_child_manifest(
+        &mut self,
+        outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
+    ) {
+        let child = outcome.descriptor().branch_id();
         if self
-            .table_catalog
-            .record_table(identity, object_facts)
+            .services
+            .table_manifest()
+            .remove_manifest(child)
             .is_err()
         {
             if let Ok(health) = crate::lifecycle::telemetry_health_debt(
-                "fork unsealed-slice catalog record failed; recovery falls back to fork rebuild",
+                "fork child stale table manifest removal failed; recovery may serve a \
+                 dead generation's provenance",
             ) {
                 self.record_recovery_health(Some(&health));
             }
@@ -3896,12 +3942,13 @@ pub(crate) fn combine_non_seeded_checkpoint_rows(
 /// table — ONE child L0 table over the source's unsealed `<= V` rows
 /// (bounded by the rotation threshold, so this is a small build + one
 /// publish fsync instead of the eager path's O(dataset) materialization).
+/// #3795: also one chunk of an eager child's rows per call.
 /// Runs under the runtime lock, so the table-object mark cannot observe the
 /// published-but-unreferenced object mid-fork; if the fork fails after the
 /// publish, the object is unreachable and the sweep reclaims it. The
 /// identity is content-derived: a replayed fork with identical rows
 /// idempotently loads the existing object.
-fn build_and_publish_fork_unsealed_table(
+fn build_and_publish_fork_table(
     services: &crate::lifecycle::LifecycleDurableLocalServices<'_>,
     budget: &crate::lifecycle::StorageBudgetLedger,
     data_block_bytes: Option<u32>,
@@ -3909,7 +3956,7 @@ fn build_and_publish_fork_unsealed_table(
     child: BranchId,
     fork_version: CommitVersion,
     rows: &[crate::row::StorageRow],
-    published_slice: &mut Option<(
+    published: &mut Vec<(
         crate::table::TableIdentity,
         crate::service::TableObjectFacts,
     )>,
@@ -3966,13 +4013,15 @@ fn build_and_publish_fork_unsealed_table(
         .map_err(crate::lifecycle::flush::table_error)?;
     let extras = artifact.extras().clone();
     let table = branch_owned_table(child, identity.clone(), reader, extras)?;
-    *published_slice = Some((identity, object_facts));
+    published.push((identity, object_facts));
     Ok(Some(table))
 }
 
-/// FNV-1a over the unsealed slice's first and last internal keys — the same
-/// span-digest idea the flush identity uses, keeping fork replays idempotent
-/// without hashing every row.
+/// FNV-1a over every fork row: its internal key, commit timestamp, expiry,
+/// kind and value. A fork table's identity names its content, so a retried
+/// fork that finds an object of the same name (`publish_or_load_existing`)
+/// adopts only one holding exactly these rows (#3795: a first-and-last-key
+/// digest let a crash that re-issued versions adopt different rows).
 fn fork_rows_span_digest(rows: &[crate::row::StorageRow]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -3984,18 +4033,16 @@ fn fork_rows_span_digest(rows: &[crate::row::StorageRow]) -> u64 {
         hash
     }
     let mut hash = FNV_OFFSET;
-    if let Some(first) = rows.first() {
+    for row in rows {
         hash = mix(
             hash,
-            crate::table::TableInternalKeyBytes::from_row(first).as_slice(),
+            crate::table::TableInternalKeyBytes::from_row(row).as_slice(),
         );
-    }
-    hash = mix(hash, b"\x1f");
-    if let Some(last) = rows.last() {
-        hash = mix(
-            hash,
-            crate::table::TableInternalKeyBytes::from_row(last).as_slice(),
-        );
+        hash = mix(hash, &row.commit_timestamp().as_micros().to_le_bytes());
+        hash = mix(hash, &row.expires_at().as_micros().to_le_bytes());
+        hash = mix(hash, &[u8::from(row.is_tombstone())]);
+        hash = mix(hash, &(row.value().len() as u64).to_le_bytes());
+        hash = mix(hash, row.value());
     }
     hash
 }
@@ -4688,5 +4735,90 @@ mod parent_chain_coverage_tests {
         ] {
             assert_eq!(parent_chain_covers_inherited(&coverage), covers, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fork_table_identity_tests {
+    use super::fork_rows_span_digest;
+    use crate::row::{PhysicalKey, StorageRow, StorageSpaceId};
+    use strata_core::{BranchId, CommitVersion, Timestamp};
+
+    fn row(key: &[u8], version: u64, value: &[u8]) -> StorageRow {
+        StorageRow::put(
+            PhysicalKey::new(
+                BranchId::from_bytes([0x3D; 16]),
+                "fork-identity",
+                StorageSpaceId::engine(0x7A).expect("storage space"),
+                key.to_vec(),
+            )
+            .expect("physical key"),
+            CommitVersion::new(version),
+            Timestamp::from_micros(version * 100),
+            Timestamp::EPOCH,
+            value.to_vec(),
+        )
+    }
+
+    fn rows() -> Vec<StorageRow> {
+        vec![row(b"a", 1, b"x"), row(b"b", 2, b"y"), row(b"c", 3, b"z")]
+    }
+
+    // #3795: a fork table is named by its whole content. The same rows name
+    // the same table (a retried fork adopts it); a change to any field of any
+    // row, the middle one included, names a different table.
+    #[test]
+    fn fork_rows_span_digest_truth_table() {
+        let base = fork_rows_span_digest(&rows());
+        assert_eq!(fork_rows_span_digest(&rows()), base, "same rows");
+        let middle = |changed: StorageRow| {
+            let mut rows = rows();
+            rows[1] = changed;
+            fork_rows_span_digest(&rows)
+        };
+        let key = PhysicalKey::new(
+            BranchId::from_bytes([0x3D; 16]),
+            "fork-identity",
+            StorageSpaceId::engine(0x7A).expect("storage space"),
+            b"b".to_vec(),
+        )
+        .expect("physical key");
+        for (name, changed) in [
+            ("value", row(b"b", 2, b"w")),
+            ("longer value", row(b"b", 2, b"yy")),
+            ("key", row(b"bb", 2, b"y")),
+            ("version", row(b"b", 4, b"y")),
+            (
+                "commit timestamp",
+                StorageRow::put(
+                    key.clone(),
+                    CommitVersion::new(2),
+                    Timestamp::from_micros(201),
+                    Timestamp::EPOCH,
+                    b"y".to_vec(),
+                ),
+            ),
+            (
+                "expiry",
+                StorageRow::put(
+                    key.clone(),
+                    CommitVersion::new(2),
+                    Timestamp::from_micros(200),
+                    Timestamp::from_micros(9_000),
+                    b"y".to_vec(),
+                ),
+            ),
+            (
+                "tombstone",
+                StorageRow::tombstone(
+                    key.clone(),
+                    CommitVersion::new(2),
+                    Timestamp::from_micros(200),
+                ),
+            ),
+        ] {
+            assert_ne!(middle(changed), base, "middle row's {name}");
+        }
+        assert_ne!(fork_rows_span_digest(&rows()[..2]), base, "one row fewer");
     }
 }

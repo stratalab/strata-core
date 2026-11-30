@@ -132,6 +132,20 @@ every open re-derives it from the source's recovered state
   loses its inherited rows (#3809, `pin_3809_*`). Delete refuses this case
   (`require_no_recovery_dependent_children`); clear does not check it.
 
+Fixed by #3795 (D1, DUR-008): an eager fork writes its copied rows as durable
+tables at the fork and publishes the child's manifest, which carries its
+inherited floor. The child's rows and floor then come from its own artifacts,
+not from its source. Recovery still runs the source rebuild for every
+layer-less child, but it appends only rows the child does not hold, so a
+durable child gains nothing it lacks; it cannot skip a child that has a
+manifest, because a manifest does not prove the rows are covered (a rebuild's
+rows wait in memory, and a manifest published before they flush omits them).
+An eager fork whose tables cannot be written (over the generated-artifact
+budget, say) keeps its rows in memory and is rebuilt as before. Children forked
+before the fix keep the old behaviour (#3822). Clearing a source no longer
+takes a durable eager child's rows (#3809's symptom), though clear itself still
+is not durable (M3).
+
 ### M3. Clear is not durable (R4)
 
 Clear swaps in an empty in-memory state and bumps the catalog's
