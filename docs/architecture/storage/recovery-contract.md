@@ -219,8 +219,10 @@ comes back with a durable design that every recovery path respects (R4).
 ## Rules that need no decision
 
 - **Floors (R6).** Compaction install takes the max of the current and the
-  proof floor (#3801). A pruning publish may not record a floor above history
-  the WAL has not synced (DUR-004; #3806 checks whether this already holds).
+  proof floor (#3801, done: install keeps the live floor and coverage when the
+  proof's floor is lower, by the rule the background publish already used). A
+  pruning publish may not record a floor above history the WAL has not synced
+  (DUR-004; #3806 checks whether this already holds).
   The contiguity debug check at open accounts for versions below the floor
   (#3804).
 - **Replay versus pruning (R4).** A replayed commit whose rows are all absent

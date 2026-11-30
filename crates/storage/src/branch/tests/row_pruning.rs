@@ -202,6 +202,79 @@ fn pruning_without_dropped_rows_does_not_narrow_timestamp_coverage() {
     );
 }
 
+/// R6: a pruning compaction never lowers the published floor or the start of
+/// its timestamp coverage. The branch was pruned at floor 7, and an older table
+/// still holds versions below that floor that the earlier prune never
+/// compacted. A later proof at a lower floor (a wider retention window after a
+/// reopen) drops one of them; it passes the coverage check only when its
+/// timestamp floor is at or after the coverage start, which a timestamp tie at
+/// the boundary allows. The floor stays 7, so reads below it keep refusing, and
+/// the coverage starts at the later of the two timestamp floors.
+#[test]
+fn test_a_pruning_compaction_below_the_live_floor_keeps_the_floor() {
+    for live_start in [50, 30] {
+        let branch = branch_id(0xa7);
+        let mut state = version_chain_state(branch, "floor-stays", &[9, 6, 4, 2]);
+        state.set_retained_history_floor(Some(CommitVersion::new(7)));
+        state.set_timestamp_coverage(BranchTimestampCoverage::complete_since(
+            Timestamp::from_micros(live_start),
+        ));
+        let request = drop_older_request(branch, "floor-stays-out", proof_for(&state, 5, 50));
+
+        let outcome = state
+            .compact_branch_owned_tables(&request)
+            .expect("pruned compaction");
+
+        assert_eq!(outcome.table_report().expect("report").dropped_rows(), 1);
+        assert_eq!(
+            state.retained_history_floor(),
+            Some(CommitVersion::new(7)),
+            "live_start={live_start}: a lower proof floor must not lower the published floor"
+        );
+        assert_eq!(
+            state.timestamp_coverage(),
+            BranchTimestampCoverage::complete_since(Timestamp::from_micros(50)),
+            "live_start={live_start}"
+        );
+    }
+}
+
+/// Direction control: a proof at or above the live floor raises it, and its
+/// timestamp floor becomes the coverage's start. The live coverage starts
+/// earlier (40), so an equal floor's update is visible too.
+#[test]
+fn test_a_pruning_compaction_at_or_above_the_live_floor_raises_the_floor() {
+    for (live, proof_floor) in [(5, 5), (5, 7)] {
+        let branch = branch_id(0xa8);
+        let mut state = version_chain_state(branch, "floor-rises", &[9, 6, 4, 2]);
+        state.set_retained_history_floor(Some(CommitVersion::new(live)));
+        state.set_timestamp_coverage(BranchTimestampCoverage::complete_since(
+            Timestamp::from_micros(40),
+        ));
+        let request = drop_older_request(
+            branch,
+            "floor-rises-out",
+            proof_for(&state, proof_floor, proof_floor * 10),
+        );
+
+        let outcome = state
+            .compact_branch_owned_tables(&request)
+            .expect("pruned compaction");
+
+        assert!(outcome.table_report().expect("report").dropped_rows() > 0);
+        assert_eq!(
+            state.retained_history_floor(),
+            Some(CommitVersion::new(proof_floor)),
+            "live={live} proof={proof_floor}"
+        );
+        assert_eq!(
+            state.timestamp_coverage(),
+            BranchTimestampCoverage::complete_since(Timestamp::from_micros(proof_floor * 10)),
+            "live={live} proof={proof_floor}"
+        );
+    }
+}
+
 #[test]
 fn row_pruning_proof_recovery_health_unknown_rejects() {
     // A proof that omits the live-recovery-health attestation (or sets

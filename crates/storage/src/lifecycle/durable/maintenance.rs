@@ -3,6 +3,7 @@
 use super::bootstrap::LifecycleDurableLocalRuntime;
 use super::publish_slots::BranchPublishGuard;
 use super::{branch_error, commit_error, require_admitted};
+use crate::branch::pruning::retained_floor_not_regressed;
 use crate::branch::read::{BranchInheritedLayer, BranchLayout};
 use crate::branch::state::{BranchLocalState, BranchRotationOutcome};
 use crate::commit::{
@@ -6245,18 +6246,6 @@ const fn pruning_publish_gates_hold(
         && timestamp_coverage_ok
 }
 
-/// #3526: the live retained-history floor must not have advanced past the floor
-/// the off-lock output was pruned against — a concurrent prune that raised the
-/// floor kept LESS history, so installing this (lower-floor) output would
-/// resurrect versions it already dropped. `None` live floor = nothing pruned
-/// yet, so no regression. Equal floors are allowed.
-fn retained_floor_not_regressed(
-    live: Option<strata_core::CommitVersion>,
-    proof_floor: strata_core::CommitVersion,
-) -> bool {
-    live.is_none_or(|live| live <= proof_floor)
-}
-
 fn global_retention_maintenance_outcome(
     snapshot_outcome: &LifecycleSnapshotPruningOutcome,
     retention_outcome: &LifecycleRetentionOutcome,
@@ -6752,8 +6741,8 @@ fn table_object_service_error(error: crate::service::TableObjectServiceError) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{checkpoint_created_at, pruning_publish_gates_hold, retained_floor_not_regressed};
-    use strata_core::{CommitVersion, Timestamp};
+    use super::{checkpoint_created_at, pruning_publish_gates_hold};
+    use strata_core::Timestamp;
 
     // #3526: the off-lock pruning publish gate — every safety input must hold, or
     // the caller defers. Each argument is independently load-bearing.
@@ -6765,17 +6754,6 @@ mod tests {
         assert!(!pruning_publish_gates_hold(true, true, false, true, true));
         assert!(!pruning_publish_gates_hold(true, true, true, false, true));
         assert!(!pruning_publish_gates_hold(true, true, true, true, false));
-    }
-
-    // #3526: the floor-movement gate — a live floor advanced past the proof's
-    // floor (a concurrent prune kept less) must defer; equal or lower is fine.
-    #[test]
-    fn retained_floor_not_regressed_rejects_an_advanced_live_floor() {
-        let v = CommitVersion::new;
-        assert!(retained_floor_not_regressed(None, v(5)));
-        assert!(retained_floor_not_regressed(Some(v(4)), v(5)));
-        assert!(retained_floor_not_regressed(Some(v(5)), v(5)));
-        assert!(!retained_floor_not_regressed(Some(v(6)), v(5)));
     }
 
     #[test]

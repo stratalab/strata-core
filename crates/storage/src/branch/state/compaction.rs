@@ -6,10 +6,13 @@ use super::{branch_reachable_table_identity_exists, insert_sorted_by_range, Bran
 use crate::branch::error::{BranchCompactionInvalidity, BranchRuntimeError, BranchRuntimeResult};
 use crate::branch::facts::BranchTableReferenceKind;
 use crate::branch::facts::{BranchLevel, BranchTableDescriptor, BranchTableRef};
-use crate::branch::pruning::{BranchCompactionPruningPolicy, BranchCompactionPruningProof};
+use crate::branch::pruning::{
+    raised_timestamp_coverage, retained_floor_not_regressed, BranchCompactionPruningPolicy,
+    BranchCompactionPruningProof,
+};
 use crate::branch::read::{
     table_physical_first_key, table_physical_ranges_overlap, BranchInheritedLayer, BranchLayout,
-    BranchMaterializationSource, BranchOwnedTable, BranchTimestampCoverage,
+    BranchMaterializationSource, BranchOwnedTable,
 };
 use crate::observability::perf_trace;
 #[cfg(any(test, debug_assertions))]
@@ -781,10 +784,19 @@ impl BranchLocalState {
                 // #3502 Slice B: the version pruning floor rises in lockstep
                 // with the actual deletion, so a later api-layer `as_of` below
                 // it raises (Slice A) rather than serving the single below-floor
-                // survivor CMP-002 keeps.
-                self.set_retained_history_floor(Some(proof.retained_version_floor()));
+                // survivor CMP-002 keeps. R6 (#3801): the floor and the
+                // coverage start each take the later of the live value and the
+                // proof's. A proof below the live floor drops only rows under
+                // it, which reads already refuse, so neither moves down.
+                if retained_floor_not_regressed(
+                    self.retained_history_floor(),
+                    proof.retained_version_floor(),
+                ) {
+                    self.set_retained_history_floor(Some(proof.retained_version_floor()));
+                }
                 if let Some(floor) = proof.retained_timestamp_floor() {
-                    self.timestamp_coverage = BranchTimestampCoverage::complete_since(floor);
+                    self.timestamp_coverage =
+                        raised_timestamp_coverage(self.timestamp_coverage, floor);
                 }
             }
         }

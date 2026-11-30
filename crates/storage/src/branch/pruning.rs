@@ -512,6 +512,33 @@ fn hash_optional_word(hasher: &mut OutputContentHasher, value: Option<u64>) {
     }
 }
 
+/// R6: whether a pruning proof's floor keeps the live retained-history floor
+/// from moving down. `None` live floor = nothing pruned yet; equal floors are
+/// allowed. Two sites apply it: compaction install updates the floor and
+/// timestamp coverage only when it holds (#3801), and the off-lock background
+/// publish defers when it fails (#3526), because a concurrent prune that
+/// raised the floor kept less history than the output it would install.
+pub(crate) fn retained_floor_not_regressed(
+    live: Option<CommitVersion>,
+    proof_floor: CommitVersion,
+) -> bool {
+    live.is_none_or(|live| live <= proof_floor)
+}
+
+/// R6: the timestamp coverage after a pruning compaction whose timestamp floor
+/// is `proof_floor`. Coverage is complete from the later of the live start and
+/// the proof's floor: rows below the proof's floor may be gone, and a live
+/// start past it marks rows an earlier, stricter prune already dropped (#3801).
+pub(crate) fn raised_timestamp_coverage(
+    live: BranchTimestampCoverage,
+    proof_floor: Timestamp,
+) -> BranchTimestampCoverage {
+    BranchTimestampCoverage::complete_since(
+        live.retained_timestamp_floor()
+            .map_or(proof_floor, |live| live.max(proof_floor)),
+    )
+}
+
 pub(crate) fn branch_pruning_fingerprint(branch: &BranchLocalState) -> u64 {
     let mut hash = FINGERPRINT_OFFSET;
     hash_bytes(&mut hash, branch.branch_id().as_bytes());
@@ -839,10 +866,44 @@ fn hash_u64_raw(hash: &mut u64, value: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_timestamp_floor, BranchTimestampCoverage};
+    use super::{
+        raised_timestamp_coverage, retained_floor_not_regressed, validate_timestamp_floor,
+        BranchTimestampCoverage,
+    };
     use crate::branch::error::BranchCompactionInvalidity;
     use crate::branch::error::BranchRuntimeError;
-    use strata_core::Timestamp;
+    use strata_core::{CommitVersion, Timestamp};
+
+    // R6: the floor-movement rule both sites share. A live floor past the
+    // proof's floor (an earlier or concurrent prune kept less) must not move
+    // down: install keeps it (#3801), the background publish defers (#3526).
+    // Equal or lower is fine; no live floor is nothing pruned yet.
+    #[test]
+    fn retained_floor_not_regressed_rejects_an_advanced_live_floor() {
+        let v = CommitVersion::new;
+        assert!(retained_floor_not_regressed(None, v(5)));
+        assert!(retained_floor_not_regressed(Some(v(4)), v(5)));
+        assert!(retained_floor_not_regressed(Some(v(5)), v(5)));
+        assert!(!retained_floor_not_regressed(Some(v(6)), v(5)));
+    }
+
+    // R6: the coverage start never moves down either. It is the later of the
+    // live start and the proof's timestamp floor; coverage that names no start
+    // (complete from birth, or unknown) takes the proof's.
+    #[test]
+    fn raised_timestamp_coverage_truth_table() {
+        let t = Timestamp::from_micros;
+        let since = BranchTimestampCoverage::complete_since;
+        for (live, expected) in [
+            (BranchTimestampCoverage::complete(), since(t(50))),
+            (BranchTimestampCoverage::unknown(), since(t(50))),
+            (since(t(30)), since(t(50))),
+            (since(t(50)), since(t(50))),
+            (since(t(70)), since(t(70))),
+        ] {
+            assert_eq!(raised_timestamp_coverage(live, t(50)), expected, "{live:?}");
+        }
+    }
 
     // #3520: coverage-vs-floor truth table (the single rule the pruning builder
     // skips on and the apply-time validation rejects on).
