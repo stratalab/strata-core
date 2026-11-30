@@ -914,15 +914,23 @@ impl LifecycleBranchCatalog {
     /// incomplete children from the parent chain once the parents complete,
     /// and an incomplete child still resolves legacy pre-elision rows
     /// through the scan fallback.
+    ///
+    /// #3766: the child proves the history it inherits only if the source's
+    /// index proves the source's own; otherwise it takes the same entries,
+    /// labelled `UnverifiedFork`.
     fn seed_child_timeline_from_parent(
         source: &BranchLocalState,
         child: &BranchLocalState,
         fork_version: CommitVersion,
     ) {
-        if let Some(entries) = source.retained_timeline().snapshot_entries(fork_version) {
+        let source_index = source.retained_timeline();
+        if let Some(entries) = source_index.snapshot_entries(fork_version) {
             child.retained_timeline().seed_from_scan(
                 &entries,
-                crate::timeline_index::TimelineProvenance::ParentChain,
+                crate::timeline_index::parent_chain_provenance(
+                    source_index.provenance(),
+                    fork_version,
+                ),
             );
         }
     }

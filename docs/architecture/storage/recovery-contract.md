@@ -94,8 +94,20 @@ Fixed by #3798 (DUR-020):
 Groups written before the fix can still be missing commits (#3814).
 
 A fork child completed from its own rows, while its history is inherited, is
-the same defect on a child (#3766). Refusing its pre-fork reads honestly is
-#3790's availability gap.
+the same defect on a child (#3766).
+
+Fixed by #3766 (DUR-020):
+- The provenance also says whether a fork child's index holds the history it
+  inherited. Only a parent chain whose index proves its own history grants it.
+  A rebuild from the child's own rows, or a completion recovery could not
+  check, is `UnverifiedFork`.
+- Recovery checks every fork child against its parent once the parent is
+  final, including one its checkpoint group completed, and takes in the
+  inherited history the group lacked.
+- A miss before such a child's timeline keeps the retryable retention refusal
+  instead of naming its first commit.
+
+Making those pre-fork reads answer is #3790's availability gap.
 
 ### M2. Eager fork children have no durable state of their own (R3)
 

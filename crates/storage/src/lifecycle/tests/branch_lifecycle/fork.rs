@@ -1272,3 +1272,429 @@ fn pinned_view_survives_source_branch_delete_after_fork() {
         b"parent"
     );
 }
+
+fn retained_index(
+    catalog: &LifecycleBranchCatalog,
+    branch: BranchId,
+) -> std::sync::Arc<crate::timeline_index::RetainedCommitTimeline> {
+    std::sync::Arc::clone(
+        catalog
+            .branch_state(branch)
+            .expect("branch state")
+            .retained_timeline(),
+    )
+}
+
+/// The timeline entry of a commit `put_row` wrote at `version`.
+fn retained_entry(version: u64) -> crate::timeline_index::RetainedTimelineEntry {
+    crate::timeline_index::RetainedTimelineEntry::new(
+        CommitVersion::new(version),
+        Timestamp::from_micros(version * 100),
+    )
+}
+
+fn create_with_row(catalog: &mut LifecycleBranchCatalog, branch: BranchId, version: u64) {
+    catalog
+        .create_branch(branch, generation(1), None)
+        .expect("create branch");
+    catalog
+        .replace_active_branch_state(
+            branch,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            owned_state(branch, &[put_row(branch, version, b"k", b"v")]),
+        )
+        .expect("replace branch state");
+}
+
+/// #3766: recovery's post-replay pass checks every fork child's timeline
+/// against its parent's, including one a checkpoint group already completed.
+/// A group saved while the child lacked its inherited history takes that
+/// history in, and the child then proves it. A grandchild listed before its
+/// parent settles after it, from the repaired chain.
+#[test]
+fn test_recovery_checks_each_fork_child_against_its_parent() {
+    use crate::timeline_index::TimelineProvenance;
+    let source = branch_id(91);
+    let grandchild = branch_id(93);
+    let child = branch_id(95);
+    let mut catalog = catalog_with_branch(source, generation(1));
+    catalog
+        .replace_active_branch_state(
+            source,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            owned_state(source, &[put_row(source, 4, b"fork-key", b"parent")]),
+        )
+        .expect("replace source");
+    catalog
+        .fork_current(source, child, generation(1), None)
+        .expect("fork child");
+    catalog
+        .fork_current(child, grandchild, generation(1), None)
+        .expect("fork grandchild");
+
+    // Checkpoint groups completed the source and the child before the pass.
+    // The child's was saved while it lacked its inherited history.
+    let inherited = retained_entry(4);
+    let own = retained_entry(6);
+    retained_index(&catalog, source).seed_from_scan(
+        &[inherited],
+        TimelineProvenance::CheckpointGroup {
+            through: CommitVersion::new(4),
+        },
+    );
+    retained_index(&catalog, child).seed_from_scan(
+        &[own],
+        TimelineProvenance::CheckpointGroup {
+            through: CommitVersion::new(6),
+        },
+    );
+
+    crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
+        .expect("post-replay pass");
+    for (branch, expected) in [(child, vec![inherited, own]), (grandchild, vec![inherited])] {
+        let index = retained_index(&catalog, branch);
+        assert_eq!(
+            index.provenance(),
+            Some(TimelineProvenance::ParentChain),
+            "{branch:?}"
+        );
+        assert_eq!(
+            index.materialized_entries(None),
+            Some(expected),
+            "{branch:?}"
+        );
+    }
+}
+
+/// #3766: a fork child whose parent was deleted, and that child's own child
+/// reopened before its parent chain seeded it, prove nothing about the history
+/// they inherited, though their entries still serve reads. A child whose
+/// parentless parent recovery completed from its rows in the same pass proves
+/// it.
+#[test]
+fn test_recovery_leaves_the_children_of_a_deleted_parent_unverified() {
+    use crate::timeline_index::TimelineProvenance;
+    let lost = branch_id(97);
+    let orphan = branch_id(98);
+    let orphan_child = branch_id(99);
+    let rows_root = branch_id(103);
+    let rows_child = branch_id(104);
+    let mut catalog = catalog_with_branch(branch_id(96), generation(1));
+    create_with_row(&mut catalog, lost, 5);
+    retained_index(&catalog, lost)
+        .seed_from_scan(&[retained_entry(5)], TimelineProvenance::OwnRows);
+    catalog
+        .fork_current(lost, orphan, generation(1), None)
+        .expect("fork orphan");
+    catalog
+        .fork_current(orphan, orphan_child, generation(1), None)
+        .expect("fork orphan child");
+    assert_eq!(
+        retained_index(&catalog, orphan_child).provenance(),
+        Some(TimelineProvenance::ParentChain),
+        "forked in process from a proven chain"
+    );
+    catalog
+        .delete_branch(
+            lost,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            None,
+        )
+        .expect("delete lost parent");
+    // Reopened before its parent chain could seed it.
+    retained_index(&catalog, orphan_child).reset_for_test();
+    create_with_row(&mut catalog, rows_root, 7);
+    catalog
+        .fork_current(rows_root, rows_child, generation(1), None)
+        .expect("fork rows child");
+
+    crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
+        .expect("post-replay pass");
+    for (branch, entries) in [
+        (orphan, vec![retained_entry(5)]),
+        (orphan_child, Vec::new()),
+    ] {
+        let index = retained_index(&catalog, branch);
+        assert_eq!(
+            index.provenance(),
+            Some(TimelineProvenance::UnverifiedFork),
+            "{branch:?}"
+        );
+        assert_eq!(
+            index.materialized_entries(None),
+            Some(entries),
+            "{branch:?} still serves reads"
+        );
+    }
+    let index = retained_index(&catalog, rows_child);
+    assert_eq!(index.provenance(), Some(TimelineProvenance::ParentChain));
+    assert_eq!(
+        index.materialized_entries(None),
+        Some(vec![retained_entry(7)])
+    );
+}
+
+/// #3766: a parent whose rows contradict a replayed stamp is left unproven, so
+/// its children and their children have no proven chain: they prove nothing
+/// about the history they inherited, though their entries still serve reads.
+/// The remainder's fallback from a child's own rows proves the history only of
+/// a layer-less (eager) child, whose rows hold all of it.
+#[test]
+fn test_recovery_leaves_the_children_of_an_unproven_parent_unverified() {
+    use crate::timeline_index::TimelineProvenance;
+    let contradicted = branch_id(100);
+    let middle = branch_id(101);
+    let leaf = branch_id(102);
+    let unseeded = branch_id(105);
+    let eager = branch_id(106);
+    let mut catalog = catalog_with_branch(branch_id(96), generation(1));
+    create_with_row(&mut catalog, contradicted, 4);
+    catalog
+        .fork_current(contradicted, middle, generation(1), None)
+        .expect("fork middle");
+    catalog
+        .fork_current(middle, leaf, generation(1), None)
+        .expect("fork leaf");
+    catalog
+        .fork_current(contradicted, unseeded, generation(1), None)
+        .expect("fork unseeded");
+    // A fork of a fork copies its rows: no inherited layers.
+    catalog
+        .fork_at_retained_version(
+            unseeded,
+            eager,
+            generation(1),
+            CommitVersion::new(4),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("fork eager");
+    assert_eq!(
+        catalog
+            .branch_state(eager)
+            .expect("eager state")
+            .inherited_layer_count(),
+        0
+    );
+    // Replay observed a stamp its row contradicts.
+    let contradicted_index = retained_index(&catalog, contradicted);
+    contradicted_index.seed_from_scan(
+        &[],
+        TimelineProvenance::CheckpointGroup {
+            through: CommitVersion::new(3),
+        },
+    );
+    contradicted_index.observe(CommitVersion::new(4), Timestamp::from_micros(999));
+    retained_index(&catalog, middle).seed_from_scan(
+        &[retained_entry(4)],
+        TimelineProvenance::CheckpointGroup {
+            through: CommitVersion::new(4),
+        },
+    );
+
+    crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
+        .expect("post-replay pass");
+    assert!(!retained_index(&catalog, contradicted).is_complete());
+    for (branch, entries) in [
+        (middle, vec![retained_entry(4)]),
+        (leaf, vec![retained_entry(4)]),
+        (unseeded, Vec::new()),
+    ] {
+        let index = retained_index(&catalog, branch);
+        assert_eq!(
+            index.provenance(),
+            Some(TimelineProvenance::UnverifiedFork),
+            "{branch:?}"
+        );
+        assert_eq!(
+            index.materialized_entries(None),
+            Some(entries),
+            "{branch:?} still serves reads"
+        );
+    }
+    let index = retained_index(&catalog, eager);
+    assert_eq!(index.provenance(), Some(TimelineProvenance::LegacyRows));
+    assert_eq!(
+        index.materialized_entries(None),
+        Some(vec![retained_entry(4)])
+    );
+}
+
+/// #3766: settling relabels a forked parent, but its checkpoint group still
+/// proves it dense through the group's watermark. A grandchild forked before
+/// the parent pruned (its floor below the parent's) seeds from that chain as
+/// it did before the parent was relabelled.
+#[test]
+fn test_recovery_seeds_a_child_from_a_pruned_parent_its_group_still_proves() {
+    use crate::timeline_index::TimelineProvenance;
+    let root = branch_id(110);
+    let middle = branch_id(111);
+    let grandchild = branch_id(112);
+    let mut catalog = catalog_with_branch(root, generation(1));
+    catalog
+        .replace_active_branch_state(
+            root,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            owned_state(
+                root,
+                &[
+                    put_row(root, 2, b"a", b"old"),
+                    put_row(root, 4, b"b", b"new"),
+                ],
+            ),
+        )
+        .expect("replace root");
+    catalog
+        .fork_current(root, middle, generation(1), None)
+        .expect("fork middle");
+    catalog
+        .fork_current(middle, grandchild, generation(1), None)
+        .expect("fork grandchild");
+    // The middle pruned after the grandchild forked.
+    catalog
+        .branch_state_mut(middle, CommitBranchGenerationGuard::exact(generation(1)))
+        .expect("middle state")
+        .set_retained_history_floor(Some(CommitVersion::new(3)));
+    let through = CommitVersion::new(4);
+    for branch in [root, middle] {
+        retained_index(&catalog, branch).seed_from_scan(
+            &[retained_entry(2), retained_entry(4)],
+            TimelineProvenance::CheckpointGroup { through },
+        );
+    }
+
+    crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
+        .expect("post-replay pass");
+    for branch in [middle, grandchild] {
+        let index = retained_index(&catalog, branch);
+        assert_eq!(
+            index.provenance(),
+            Some(TimelineProvenance::ParentChain),
+            "{branch:?}"
+        );
+        assert_eq!(
+            index.materialized_entries(None),
+            Some(vec![retained_entry(2), retained_entry(4)]),
+            "{branch:?}"
+        );
+    }
+}
+
+/// #3766: a fork's parent link names a branch id, not a generation. A parent
+/// deleted and re-created after the fork is not the child's source, so its
+/// history never enters the child's timeline, while a child forked from the
+/// new generation seeds from it.
+#[test]
+fn test_recovery_checks_a_fork_child_only_against_its_source_generation() {
+    use crate::timeline_index::TimelineProvenance;
+    let parent = branch_id(113);
+    let child = branch_id(114);
+    let sibling = branch_id(115);
+    let mut catalog = catalog_with_branch(branch_id(96), generation(1));
+    catalog
+        .create_branch(parent, generation(1), Some(CommitVersion::new(1)))
+        .expect("create parent");
+    catalog
+        .replace_active_branch_state(
+            parent,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            owned_state(parent, &[put_row(parent, 3, b"k", b"v")]),
+        )
+        .expect("replace parent");
+    catalog
+        .fork_current(parent, child, generation(1), Some(CommitVersion::new(4)))
+        .expect("fork child");
+    catalog
+        .delete_branch(
+            parent,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            Some(CommitVersion::new(6)),
+        )
+        .expect("delete parent");
+    catalog
+        .create_branch(parent, generation(2), Some(CommitVersion::new(7)))
+        .expect("re-create parent");
+    catalog
+        .replace_active_branch_state(
+            parent,
+            CommitBranchGenerationGuard::exact(generation(2)),
+            owned_state(
+                parent,
+                &[
+                    put_row(parent, 2, b"j", b"w"),
+                    put_row(parent, 3, b"k", b"w"),
+                ],
+            ),
+        )
+        .expect("replace re-created parent");
+    catalog
+        .fork_current(parent, sibling, generation(1), Some(CommitVersion::new(8)))
+        .expect("fork sibling");
+    retained_index(&catalog, child).seed_from_scan(
+        &[retained_entry(3), retained_entry(6)],
+        TimelineProvenance::CheckpointGroup {
+            through: CommitVersion::new(6),
+        },
+    );
+
+    crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
+        .expect("post-replay pass");
+    let index = retained_index(&catalog, child);
+    assert_eq!(index.provenance(), Some(TimelineProvenance::UnverifiedFork));
+    assert_eq!(
+        index.materialized_entries(None),
+        Some(vec![retained_entry(3), retained_entry(6)]),
+        "the re-created parent's history stays out"
+    );
+    let index = retained_index(&catalog, sibling);
+    assert_eq!(index.provenance(), Some(TimelineProvenance::ParentChain));
+    assert_eq!(
+        index.materialized_entries(None),
+        Some(vec![retained_entry(2), retained_entry(3)])
+    );
+}
+
+/// #3766: a fork at version zero inherits no history, so with its parent
+/// deleted its timeline still proves where it began.
+#[test]
+fn test_recovery_keeps_an_empty_fork_of_a_deleted_parent_proven() {
+    use crate::timeline_index::TimelineProvenance;
+    let empty = branch_id(116);
+    let fork = branch_id(117);
+    let mut catalog = catalog_with_branch(branch_id(96), generation(1));
+    catalog
+        .create_branch(empty, generation(1), None)
+        .expect("create empty parent");
+    catalog
+        .fork_at_retained_version(
+            empty,
+            fork,
+            generation(1),
+            CommitVersion::ZERO,
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("empty fork");
+    catalog
+        .delete_branch(
+            empty,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            None,
+        )
+        .expect("delete empty parent");
+    retained_index(&catalog, fork).seed_from_scan(
+        &[retained_entry(5)],
+        TimelineProvenance::CheckpointGroup {
+            through: CommitVersion::new(5),
+        },
+    );
+
+    crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
+        .expect("post-replay pass");
+    let index = retained_index(&catalog, fork);
+    assert!(index.proves_history(false));
+    assert_eq!(
+        index.materialized_entries(None),
+        Some(vec![retained_entry(5)])
+    );
+}

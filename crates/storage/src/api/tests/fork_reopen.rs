@@ -77,6 +77,26 @@ fn read_at(
         .map(|row| row.value().expect("put row").as_bytes().to_vec())
 }
 
+/// #3766: the edge a timestamp before every commit on `branch_id` falls off.
+fn edge_before_timeline(
+    runtime: &StorageRuntime<'static>,
+    branch_id: BranchId,
+    micros: u64,
+) -> CommitTimelineEdge {
+    let error = runtime
+        .read_point(&PointReadRequest::new(
+            branch_id,
+            engine_space(),
+            api_key(b"city"),
+            ReadBound::AtTimestamp(Timestamp::from_micros(micros)),
+        ))
+        .expect_err("before the timeline");
+    let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+        panic!("expected OutsideCommitTimeline, got {error:?}");
+    };
+    edge
+}
+
 /// #2521: the CLI repro shape, one reopen per step. The grandchild must read
 /// the middle branch's post-fork write; the middle branch stays intact.
 #[test]
@@ -126,6 +146,8 @@ fn fork_of_a_fork_inherits_the_middle_branch_across_reopens() {
 
 /// #2522: a fork (and a grandfork) reopened from disk must resolve an as-of
 /// read at a PRE-fork timestamp through the inherited timeline coverage.
+/// #3766: recovery checks each restored timeline against its parent's, so
+/// both still name their first commit.
 #[test]
 fn fork_resolves_pre_fork_as_of_across_reopens() {
     let root = temp_dir_for_api_test("fork-as-of-reopen");
@@ -194,6 +216,13 @@ fn fork_resolves_pre_fork_as_of_across_reopens() {
         ),
         Some(b"london".to_vec()),
     );
+    for branch_id in [default_branch(), fork, grand] {
+        assert_eq!(
+            edge_before_timeline(&runtime, branch_id, 5),
+            CommitTimelineEdge::BeforeFirstCommit,
+            "{branch_id:?}"
+        );
+    }
 }
 
 /// #3798: recovery lists branches by id, so a grandfork whose id sorts before
@@ -259,6 +288,11 @@ fn a_grandfork_listed_before_its_parent_resolves_pre_fork_as_of_after_a_crash() 
             "grandfork as of {micros}"
         );
     }
+    // #3766: seeded from a parent chain that proves its history.
+    assert_eq!(
+        edge_before_timeline(&runtime, grand, 5),
+        CommitTimelineEdge::BeforeFirstCommit
+    );
 }
 
 /// #2521 (engine fallback removal): forking a branch with NO commit history

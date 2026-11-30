@@ -41,6 +41,8 @@ mod maintenance;
 mod publish_slots;
 
 #[cfg(test)]
+pub(crate) use bootstrap::complete_branch_timelines_after_replay;
+#[cfg(test)]
 pub(crate) use close::close_starts_reclaim;
 pub(crate) use close::{
     close_checkpoint_decision, close_reclaim_should_continue, LifecycleCloseReclaimBudget,

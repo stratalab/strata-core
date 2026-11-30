@@ -3311,8 +3311,9 @@ fn install_non_seeded_checkpoint_state(
 /// it replays, after `rebuild_fork_snapshot_rows`. Parentless branches
 /// complete first, from their own rows (D2-A, #3798). Forked branches then
 /// derive their pre-fork coverage from their parents' completed indexes
-/// (#2521/#2522) and fill the rest from their own rows.
-fn complete_branch_timelines_after_replay(
+/// (#2521/#2522, #3766) and fill the rest from their own rows. A parentless
+/// branch the rows left unproven stays so: its reads resolve from the rows.
+pub(crate) fn complete_branch_timelines_after_replay(
     branch_catalog: &LifecycleBranchCatalog,
 ) -> LifecycleResult<()> {
     for descriptor in branch_catalog.list_branches(false) {
@@ -3321,22 +3322,7 @@ fn complete_branch_timelines_after_replay(
             crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
         }
     }
-    seed_forked_branch_timelines_from_parents(branch_catalog)?;
-    // Corruption-guard remainder, fork children only (a parent whose snapshot
-    // was refused, or whose history no longer covers the child): fall back to
-    // the child's own scan, as pre-fork-aware recovery did, then its own rows.
-    // A parentless branch the rows left unproven stays so: its reads resolve
-    // from the rows.
-    for descriptor in branch_catalog.list_branches(false) {
-        if descriptor.parent().is_some() {
-            let branch = branch_catalog.branch_state(descriptor.branch_id())?;
-            if !branch.retained_timeline().is_complete() {
-                crate::lifecycle::recovery::ensure_branch_timeline_complete(branch)?;
-                crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
-            }
-        }
-    }
-    Ok(())
+    seed_forked_branch_timelines_from_parents(branch_catalog)
 }
 
 /// #3524: on a HEALTHY reopen, re-establish each active branch's timestamp
@@ -3413,23 +3399,42 @@ fn recovered_timestamp_coverage(
 /// #3798: each child also fills from its own rows, before any child of its
 /// own seeds from it. A fork can copy pre-fork rows into the child's own table
 /// (the eager and hybrid paths), and that table can survive a crash the
-/// parent's copy did not. Section-seeded children fill first.
+/// parent's copy did not.
+///
+/// #3766: a child settles once its parent has: a parentless parent completed
+/// before this pass, a forked parent once it settled
+/// (`settle_fork_child_timeline`). A parent that settled without completing
+/// offers no chain, so its children take the fallback too. Every child is
+/// checked, including one a checkpoint group or a replayed fork already
+/// completed, because provenance is not durable. The remainder takes the
+/// rest.
 fn seed_forked_branch_timelines_from_parents(
     branch_catalog: &LifecycleBranchCatalog,
 ) -> LifecycleResult<()> {
     let descriptors = branch_catalog.list_branches(false);
-    for descriptor in &descriptors {
-        if descriptor.parent().is_some() {
-            let branch = branch_catalog.branch_state(descriptor.branch_id())?;
-            if branch.retained_timeline().is_complete() {
-                crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
-            }
-        }
-    }
-    // A child whose parent is complete is settled once: the parent cannot
-    // change in a later pass, so neither can the outcome, and a child whose
-    // own rows refuse the fill must not be re-seeded forever. A chain of n
-    // forks completes within n passes.
+    let position = descriptors
+        .iter()
+        .enumerate()
+        .map(|(index, descriptor)| (descriptor.branch_id(), index))
+        .collect::<std::collections::HashMap<_, _>>();
+    // Settling relabels a forked parent, but its checkpoint group still proves
+    // it through the group's watermark, so the coverage guard reads the
+    // watermark recorded before any child settled.
+    let proven_through = descriptors
+        .iter()
+        .map(|descriptor| {
+            branch_catalog.branch_state(descriptor.branch_id()).map_or(
+                CommitVersion::ZERO,
+                |state| {
+                    crate::timeline_index::rows_fill_floor(state.retained_timeline().provenance())
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    // A child is settled once: its parent's timeline cannot change after the
+    // parent settled, so neither can the outcome, and a child whose own rows
+    // refuse the fill must not be re-settled forever. A chain of n forks
+    // settles within n passes.
     let mut settled = vec![false; descriptors.len()];
     for _ in 0..descriptors.len() {
         let mut progressed = false;
@@ -3440,46 +3445,121 @@ fn seed_forked_branch_timelines_from_parents(
             if settled[index] {
                 continue;
             }
-            let Ok(branch) = branch_catalog.branch_state(descriptor.branch_id()) else {
-                continue;
-            };
-            if branch.retained_timeline().is_complete() {
-                continue;
-            }
-            let Ok(parent_state) = branch_catalog.branch_state(parent.source_branch_id()) else {
-                continue;
-            };
-            let Some(entries) = parent_state
-                .retained_timeline()
-                .snapshot_entries(parent.fork_version())
+            let Some(&at) = position
+                .get(&parent.source_branch_id())
+                .filter(|&&at| descriptors[at].parent().is_none() || settled[at])
             else {
                 continue;
             };
-            settled[index] = true;
-            if !parent_chain_covers_inherited(&ParentChainCoverage {
-                parent_tip: entries.last().map(|entry| entry.commit_version()),
-                parent_floor: parent_state.retained_history_floor(),
-                parent_proven_through: crate::timeline_index::rows_fill_floor(
-                    parent_state.retained_timeline().provenance(),
-                ),
-                inherited_max: branch.inherited_max_commit_version(),
-                child_floor: branch.retained_history_floor(),
-            }) {
+            let (Ok(branch), Ok(parent_state)) = (
+                branch_catalog.branch_state(descriptor.branch_id()),
+                branch_catalog.branch_state(parent.source_branch_id()),
+            ) else {
                 continue;
-            }
-            branch.retained_timeline().seed_from_scan(
-                &entries,
-                crate::timeline_index::TimelineProvenance::ParentChain,
-            );
-            if branch.retained_timeline().is_complete() {
-                crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
-            }
-            if branch.retained_timeline().is_complete() {
-                progressed = true;
-            }
+            };
+            settled[index] = true;
+            progressed = true;
+            settle_fork_child_timeline(
+                branch,
+                parent_state,
+                &ForkLink {
+                    fork_version: parent.fork_version(),
+                    parent_proven_through: proven_through[at],
+                    parent_created_at: descriptors[at].created_at(),
+                    child_created_at: descriptor.created_at(),
+                },
+            )?;
         }
         if !progressed {
             break;
+        }
+    }
+    // Corruption-guard remainder: a child nothing completed (its parent gone
+    // or unproven, or a parent chain that does not cover it) falls back to its
+    // own scan, as pre-fork-aware recovery did, then its own rows. Those hold
+    // none of the history a child inherits through layers. A complete child
+    // whose parent never settled (a deleted parent) keeps its entries, but
+    // nothing checked them, so it proves nothing unless it inherited nothing.
+    for (index, descriptor) in descriptors.iter().enumerate() {
+        let Some(parent) = descriptor.parent() else {
+            continue;
+        };
+        let branch = branch_catalog.branch_state(descriptor.branch_id())?;
+        let timeline = branch.retained_timeline();
+        if !timeline.is_complete() {
+            crate::lifecycle::recovery::ensure_branch_timeline_complete(branch)?;
+            crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
+            if branch.inherited_layer_count() > 0 {
+                timeline.adopt_parent_chain(
+                    &[],
+                    crate::timeline_index::TimelineProvenance::UnverifiedFork,
+                );
+            }
+        } else if !settled[index] {
+            crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
+            timeline.adopt_parent_chain(
+                &[],
+                crate::timeline_index::parent_chain_provenance(None, parent.fork_version()),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// #3766: what the catalog records of a fork child's link to its parent.
+struct ForkLink {
+    fork_version: CommitVersion,
+    /// The parent's `rows_fill_floor` before any child settled.
+    parent_proven_through: CommitVersion,
+    parent_created_at: Option<CommitVersion>,
+    child_created_at: Option<CommitVersion>,
+}
+
+/// #3766: settle a fork child's timeline against its parent's, which has
+/// settled. The parent chain covers the child when the parent's index is
+/// proven and `parent_chain_covers_inherited` holds; the child then proves its
+/// inherited history only if the parent's index proves the parent's own
+/// (`parent_chain_provenance`).
+///
+/// A child a checkpoint group or a replayed fork completed may lack that
+/// history: the group was saved from whatever the index held, perhaps a
+/// rebuild from the child's own rows. It fills from its rows above the
+/// group's watermark while the index still names it, then takes in the parent
+/// chain (`adopt_parent_chain`). With no chain to check it against, it proves
+/// nothing (`UnverifiedFork`) unless it inherited nothing. A child nothing
+/// completed seeds from the chain, then fills from its own rows, or is left to
+/// the remainder.
+fn settle_fork_child_timeline(
+    branch: &crate::branch::state::BranchLocalState,
+    parent: &crate::branch::state::BranchLocalState,
+    link: &ForkLink,
+) -> LifecycleResult<()> {
+    let timeline = branch.retained_timeline();
+    let parent_timeline = parent.retained_timeline();
+    let chain = parent_timeline
+        .snapshot_entries(link.fork_version)
+        .filter(|entries| {
+            parent_chain_covers_inherited(&ParentChainCoverage {
+                parent_tip: entries.last().map(|entry| entry.commit_version()),
+                parent_floor: parent.retained_history_floor(),
+                parent_proven_through: link.parent_proven_through,
+                inherited_max: branch.inherited_max_commit_version(),
+                child_floor: branch.retained_history_floor(),
+                parent_created_at: link.parent_created_at,
+                child_created_at: link.child_created_at,
+            })
+        });
+    let parent_provenance = chain.as_ref().and(parent_timeline.provenance());
+    let provenance =
+        crate::timeline_index::parent_chain_provenance(parent_provenance, link.fork_version);
+    if timeline.is_complete() {
+        crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
+        // With no chain there is nothing to take in, only the label.
+        timeline.adopt_parent_chain(chain.as_deref().unwrap_or(&[]), provenance);
+    } else if let Some(entries) = chain {
+        timeline.seed_from_scan(&entries, provenance);
+        if timeline.is_complete() {
+            crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
         }
     }
     Ok(())
@@ -3488,6 +3568,10 @@ fn seed_forked_branch_timelines_from_parents(
 /// #3798: what a parent's recovered timeline proves, next to what a fork
 /// child's inherited layers can serve.
 struct ParentChainCoverage {
+    /// #3766: the creation points of the parent's current generation and of
+    /// the child (`created_at`).
+    parent_created_at: Option<CommitVersion>,
+    child_created_at: Option<CommitVersion>,
     /// The parent's newest timeline entry at or below the fork version.
     parent_tip: Option<CommitVersion>,
     /// The parent's retained-history floor.
@@ -3520,7 +3604,17 @@ struct ParentChainCoverage {
 /// instead (#3790 owns making that history readable). A child without
 /// inherited layers owns copies of its pre-fork rows, which its own-row fill
 /// adds.
+///
+/// #3766: the parent link names a branch id, not a generation. A generation
+/// created after the child was forked is not the child's source, and its
+/// history is not the child's; the true source was created at or before the
+/// fork. An unknown creation point proves nothing either way.
 fn parent_chain_covers_inherited(coverage: &ParentChainCoverage) -> bool {
+    if let (Some(parent), Some(child)) = (coverage.parent_created_at, coverage.child_created_at) {
+        if parent > child {
+            return false;
+        }
+    }
     let Some(inherited_max) = coverage.inherited_max else {
         return true;
     };
@@ -4409,6 +4503,8 @@ mod parent_chain_coverage_tests {
     /// A parent that reaches the child's inherited max, unpruned.
     fn reaching() -> ParentChainCoverage {
         ParentChainCoverage {
+            parent_created_at: Some(CommitVersion::new(2)),
+            child_created_at: Some(CommitVersion::new(5)),
             parent_tip: Some(CommitVersion::new(5)),
             parent_floor: None,
             parent_proven_through: CommitVersion::ZERO,
@@ -4502,6 +4598,60 @@ mod parent_chain_coverage_tests {
                     ..reaching()
                 },
                 false,
+            ),
+        ] {
+            assert_eq!(parent_chain_covers_inherited(&coverage), covers, "{name}");
+        }
+    }
+
+    // #3766: a parent generation created after the child is not its source,
+    // whatever its timeline reaches; an unknown creation point proves nothing.
+    #[test]
+    fn parent_chain_covers_inherited_only_from_the_source_generation() {
+        let v = |version| Some(CommitVersion::new(version));
+        for (name, coverage, covers) in [
+            (
+                "the parent created when the child was",
+                ParentChainCoverage {
+                    parent_created_at: v(5),
+                    ..reaching()
+                },
+                true,
+            ),
+            (
+                "a parent generation created after the child",
+                ParentChainCoverage {
+                    parent_created_at: v(6),
+                    ..reaching()
+                },
+                false,
+            ),
+            (
+                "a later parent generation, even with no inherited layers",
+                ParentChainCoverage {
+                    parent_created_at: v(6),
+                    parent_tip: None,
+                    inherited_max: None,
+                    ..reaching()
+                },
+                false,
+            ),
+            (
+                "the parent's creation point unknown",
+                ParentChainCoverage {
+                    parent_created_at: None,
+                    ..reaching()
+                },
+                true,
+            ),
+            (
+                "the child's creation point unknown",
+                ParentChainCoverage {
+                    parent_created_at: v(6),
+                    child_created_at: None,
+                    ..reaching()
+                },
+                true,
             ),
         ] {
             assert_eq!(parent_chain_covers_inherited(&coverage), covers, "{name}");
