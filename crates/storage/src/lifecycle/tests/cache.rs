@@ -1168,50 +1168,6 @@ fn cache_foreground_commit_completes_while_background_materialization_build_is_p
 
 #[cfg(feature = "perf-trace")]
 #[test]
-fn cache_background_compaction_clear_branch_finishes_stale_without_publishing_output() {
-    let _capture = crate::observability::perf_trace::begin_test_capture();
-    let branch = branch_id(0xa2);
-    let backend = MemoryBackend::new();
-    let mut runtime = open_runtime(branch, &backend);
-
-    build_l0_tables_with_scheduled_flushes(&mut runtime, branch, 4);
-    runtime
-        .enqueue_maintenance(MaintenanceTaskRequest::compaction(branch, 0))
-        .expect("enqueue compaction");
-    let step = runtime
-        .start_next_background_table_rewrite_maintenance()
-        .expect("start split background compaction")
-        .expect("background compaction step");
-    let candidate = expect_cache_background_build(step);
-    let prepared = candidate
-        .build()
-        .expect("build compaction outside runtime lock");
-
-    runtime
-        .clear_branch(
-            branch,
-            CommitBranchGenerationGuard::exact(CommitBranchGeneration::new(1).expect("generation")),
-        )
-        .expect("clear branch before publish");
-    crate::observability::perf_trace::reset();
-
-    let outcome = runtime
-        .finish_background_maintenance(prepared)
-        .expect("finish stale background compaction");
-    assert_eq!(outcome.status(), MaintenanceOutcomeStatus::Deferred);
-    assert_eq!(runtime.maintenance_status().active_task(), None);
-    let layout = runtime
-        .branch_catalog()
-        .branch_state(branch)
-        .expect("branch state")
-        .source_layout();
-    assert_eq!(layout.owned_total_tables(), 0);
-    let perf = crate::observability::perf_trace::snapshot();
-    assert_eq!(perf.lifecycle_background_candidate_stale_deferred(), 1);
-}
-
-#[cfg(feature = "perf-trace")]
-#[test]
 fn cache_fork_during_background_compaction_keeps_child_reads_valid_after_publish() {
     let _capture = crate::observability::perf_trace::begin_test_capture();
     let parent = branch_id(0xa3);
@@ -3491,29 +3447,6 @@ fn assert_commit_runtime_error(error: &LifecycleError) {
             ..
         }
     ));
-}
-
-#[test]
-fn cache_clear_branch_requires_quiesce_and_rejects_when_branch_guard_active() {
-    let branch = branch_id(0x60);
-    let backend = MemoryBackend::new();
-    let mut runtime = open_runtime(branch, &backend);
-    let pre_branches = runtime.list_branches(false).len();
-
-    let guard = runtime
-        .guard_set()
-        .try_acquire_branch_guard(branch)
-        .expect("active commit guard");
-
-    let error = runtime
-        .clear_branch(
-            branch,
-            CommitBranchGenerationGuard::exact(CommitBranchGeneration::new(1).expect("generation")),
-        )
-        .expect_err("clear_branch must reject while branch guard is active");
-    assert_cache_quiesce_unavailable(&error);
-    assert_eq!(runtime.list_branches(false).len(), pre_branches);
-    drop(guard);
 }
 
 #[test]

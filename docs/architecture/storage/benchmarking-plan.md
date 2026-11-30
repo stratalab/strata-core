@@ -191,7 +191,6 @@ isolation.
 | `branch-fork-at-history-miss` | Fork past the retention boundary | Typed-error latency, not throughput |
 | `branch-delete-leaf` | Delete a branch with no descendants | Reachability release, shared-table protection |
 | `branch-delete-heavy` | Delete a branch with N inherited layers and M shared tables | Refcount work proportional to shared-table reachability |
-| `branch-clear` | Clear branch state, keep the ID | Mutable + immutable state teardown without ID release |
 
 Per-primitive metrics are documented below; fork latency in particular is
 broken out by source-branch dataset size, to validate that fork cost is

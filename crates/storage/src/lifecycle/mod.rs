@@ -72,9 +72,9 @@ pub(crate) use background::{
     reason = "branch lifecycle catalog exports define the local surface for branch completion"
 )]
 pub(crate) use branch_lifecycle::{
-    LifecycleBranchCatalog, LifecycleBranchClearOutcome, LifecycleBranchCreateOutcome,
-    LifecycleBranchDeleteOutcome, LifecycleBranchDescriptor, LifecycleBranchForkOutcome,
-    LifecycleBranchParent, LifecycleBranchStatus, RecoveryExclusivityToken,
+    LifecycleBranchCatalog, LifecycleBranchCreateOutcome, LifecycleBranchDeleteOutcome,
+    LifecycleBranchDescriptor, LifecycleBranchForkOutcome, LifecycleBranchParent,
+    LifecycleBranchStatus, RecoveryExclusivityToken,
 };
 #[allow(
     unused_imports,

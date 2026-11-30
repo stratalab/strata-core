@@ -536,58 +536,6 @@ fn durable_runtime_fork_at_retained_timestamp_resolves_via_coverage() {
 }
 
 #[test]
-fn cache_runtime_clear_branch_appears_in_list_branches() {
-    let branch = branch_id(160);
-    let (_backend, mut runtime) = open_cache_runtime(branch);
-    // Clear is non-destructive of the descriptor — branch stays Active in
-    // the catalog after clear.
-    let outcome = runtime
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear branch via runtime");
-
-    assert_eq!(outcome.descriptor().branch_id(), branch);
-    assert!(runtime
-        .list_branches(false)
-        .iter()
-        .any(|d| d.branch_id() == branch));
-}
-
-#[test]
-fn cache_runtime_clear_branch_admission_rejects_after_close() {
-    let branch = branch_id(161);
-    let (_backend, mut runtime) = open_cache_runtime(branch);
-    runtime.close().expect("close");
-
-    assert!(matches!(
-        runtime.clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1))),
-        Err(LifecycleError::InvalidLifecycleState { .. })
-    ));
-}
-
-#[test]
-fn cache_runtime_delete_branch_after_clear_succeeds() {
-    let branch = branch_id(162);
-    let (_backend, mut runtime) = open_cache_runtime(branch);
-    runtime
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear branch");
-
-    let outcome = runtime
-        .delete_branch(
-            branch,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            Some(CommitVersion::new(2)),
-        )
-        .expect("delete branch via runtime");
-
-    assert_eq!(outcome.descriptor().branch_id(), branch);
-    assert_eq!(
-        outcome.descriptor().status(),
-        LifecycleBranchStatus::Deleted
-    );
-}
-
-#[test]
 fn cache_runtime_delete_branch_admission_rejects_after_close() {
     let branch = branch_id(163);
     let (_backend, mut runtime) = open_cache_runtime(branch);
@@ -601,22 +549,6 @@ fn cache_runtime_delete_branch_admission_rejects_after_close() {
         ),
         Err(LifecycleError::InvalidLifecycleState { .. })
     ));
-}
-
-#[test]
-fn durable_runtime_clear_branch_buffers_release_plan() {
-    let branch = branch_id(164);
-    let backend: &'static CheckpointTestBackend =
-        crate::testkit::leak_static(CheckpointTestBackend::new());
-    let mut runtime = open_durable_runtime(branch, backend);
-    assert!(runtime.pending_releases().is_empty());
-
-    runtime
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
-
-    assert_eq!(runtime.pending_releases().len(), 1);
-    assert_eq!(runtime.pending_releases()[0].released_branch_id(), branch);
 }
 
 #[test]

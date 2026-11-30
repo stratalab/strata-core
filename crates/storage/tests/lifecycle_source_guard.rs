@@ -279,7 +279,7 @@ fn lifecycle_branch_lifecycle_source_stays_storage_internal() {
     for relative in [
         "src/lifecycle/branch_lifecycle.rs",
         "src/lifecycle/tests/branch_lifecycle/catalog.rs",
-        "src/lifecycle/tests/branch_lifecycle/clear_delete.rs",
+        "src/lifecycle/tests/branch_lifecycle/delete.rs",
         "src/lifecycle/tests/branch_lifecycle/fork.rs",
         "src/lifecycle/tests/branch_lifecycle/isolation.rs",
         "src/lifecycle/tests/branch_lifecycle/mod.rs",
@@ -2967,8 +2967,8 @@ fn contains_forbidden_bootstrap_maintenance_dependency(line: &str) -> bool {
 
 fn contains_forbidden_bootstrap_close_dependency(line: &str) -> bool {
     // `try_begin_quiesce(` is intentionally NOT in this list. Quiesce is
-    // a shared primitive used by checkpoint, durable close, and the five
-    // branch-lifecycle wrappers (clear, delete, three fork variants).
+    // a shared primitive used by checkpoint, durable close, and the four
+    // branch-lifecycle wrappers (delete, three fork variants).
     // Bootstrap is allowed to invoke it directly.
     let lower = line.to_ascii_lowercase();
     [

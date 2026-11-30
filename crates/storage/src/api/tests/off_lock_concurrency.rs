@@ -606,7 +606,7 @@ fn off_lock_fork_and_materialize_under_concurrent_reads() {
 }
 
 // ---- L6 families #23 / #24 — COW correctness under concurrent branch ops ----
-// The single-threaded branch suite proves fork/clear/pinned-view semantics in
+// The single-threaded branch suite proves fork/delete/pinned-view semantics in
 // isolation. These prove they hold while writers and background maintenance run
 // concurrently: a fork must capture a consistent COW snapshot mid-write, and a
 // reader must never tear across a background flush/compaction boundary.

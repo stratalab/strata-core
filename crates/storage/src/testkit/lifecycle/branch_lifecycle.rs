@@ -16,7 +16,7 @@ use strata_core::{BranchId, CommitVersion, Timestamp};
 pub struct LifecycleBranchLifecycleContractOutcome {
     catalog: usize,
     fork: usize,
-    clear_delete: usize,
+    delete: usize,
     pinned_view: usize,
     generation: usize,
     stale_work: usize,
@@ -31,8 +31,8 @@ impl LifecycleBranchLifecycleContractOutcome {
         self.fork
     }
 
-    pub const fn clear_delete_cases(&self) -> usize {
-        self.clear_delete
+    pub const fn delete_cases(&self) -> usize {
+        self.delete
     }
 
     pub const fn pinned_view_cases(&self) -> usize {
@@ -54,7 +54,7 @@ pub fn check_lifecycle_branch_lifecycle_contract(
     let mut outcome = LifecycleBranchLifecycleContractOutcome::default();
     check_catalog(script, &mut outcome)?;
     check_fork(script, &mut outcome)?;
-    check_clear_delete(script, &mut outcome)?;
+    check_delete(script, &mut outcome)?;
     check_generation_and_stale_work(script, &mut outcome)?;
     Ok(outcome)
 }
@@ -139,12 +139,12 @@ fn check_fork(
     Ok(())
 }
 
-fn check_clear_delete(
+fn check_delete(
     script: &[u8],
     outcome: &mut LifecycleBranchLifecycleContractOutcome,
 ) -> Result<(), TestkitError> {
     let branch = branch_id(script_byte(script, 5).wrapping_add(6));
-    let key = physical_key(branch, b"clear-delete")?;
+    let key = physical_key(branch, b"delete")?;
     let mut catalog = LifecycleBranchCatalog::with_initial_branch(
         BranchRuntimeConfig::default(),
         branch,
@@ -155,25 +155,10 @@ fn check_clear_delete(
     catalog
         .branch_state_mut(branch, CommitBranchGenerationGuard::exact(generation(1)?))
         .map_err(testkit_error)?
-        .append_committed_row(put_row(branch, 2, b"clear-delete", b"old"))
+        .append_committed_row(put_row(branch, 2, b"delete", b"old"))
         .map_err(testkit_error)?;
     let pinned = catalog.capture_read_view(branch).map_err(testkit_error)?;
-    let clear = catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)?))
-        .map_err(testkit_error)?;
-    ensure(
-        clear.descriptor().status() == LifecycleBranchStatus::Active,
-        "clear did not return active descriptor",
-    )?;
-    ensure(
-        pinned
-            .latest(&key)
-            .map_err(testkit_error)?
-            .is_some_and(|row| row.row().value() == b"old"),
-        "pinned clear view lost old row",
-    )?;
-    outcome.pinned_view += 1;
-    catalog
+    let deleted = catalog
         .delete_branch(
             branch,
             CommitBranchGenerationGuard::exact(generation(1)?),
@@ -181,10 +166,22 @@ fn check_clear_delete(
         )
         .map_err(testkit_error)?;
     ensure(
+        deleted.descriptor().status() == LifecycleBranchStatus::Deleted,
+        "delete did not return a deleted descriptor",
+    )?;
+    ensure(
+        pinned
+            .latest(&key)
+            .map_err(testkit_error)?
+            .is_some_and(|row| row.row().value() == b"old"),
+        "pinned view lost the deleted branch's row",
+    )?;
+    outcome.pinned_view += 1;
+    ensure(
         catalog.capture_read_view(branch).is_err(),
         "deleted branch accepted new read view",
     )?;
-    outcome.clear_delete += 1;
+    outcome.delete += 1;
     Ok(())
 }
 
@@ -210,13 +207,19 @@ fn check_generation_and_stale_work(
         .map_err(testkit_error)?;
     let descriptor = catalog.lookup(branch).map_err(testkit_error)?;
     catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)?))
+        .branch_state_mut(branch, CommitBranchGenerationGuard::exact(generation(1)?))
+        .map_err(testkit_error)?
+        .append_committed_row(put_row(branch, 3, b"stale-work", b"new"))
         .map_err(testkit_error)?;
     ensure(
-        catalog
-            .replace_active_branch_state_with_descriptor(descriptor, old_state)
-            .is_err(),
-        "stale branch rewrite resurrected cleared state",
+        matches!(
+            catalog.replace_active_branch_state_with_descriptor(descriptor, old_state),
+            Err(crate::lifecycle::LifecycleError::BranchNotWritable {
+                state: "stale branch descriptor",
+                ..
+            })
+        ),
+        "stale branch rewrite was not refused as a stale descriptor",
     )?;
     outcome.stale_work += 1;
     catalog
@@ -230,6 +233,10 @@ fn check_generation_and_stale_work(
         catalog.create_branch(branch, generation(1)?, None).is_err(),
         "same generation recreated deleted branch",
     )?;
+    // A second delete case: the deleted branch refuses a same-generation
+    // recreate. Two cases also keep the exact count from equalling the
+    // accessor's constant-1 mutant.
+    outcome.delete += 1;
     catalog
         .create_branch(branch, generation(2)?, Some(CommitVersion::new(5)))
         .map_err(testkit_error)?;
@@ -303,7 +310,7 @@ mod tests {
             .expect("contract");
         assert_eq!(outcome.catalog_cases(), 1);
         assert_eq!(outcome.fork_cases(), 1);
-        assert_eq!(outcome.clear_delete_cases(), 1);
+        assert_eq!(outcome.delete_cases(), 2);
         assert_eq!(outcome.pinned_view_cases(), 1);
         assert_eq!(outcome.generation_cases(), 1);
         assert_eq!(outcome.stale_work_cases(), 1);

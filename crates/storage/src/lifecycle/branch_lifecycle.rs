@@ -102,12 +102,6 @@ pub(crate) struct LifecycleBranchForkOutcome {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LifecycleBranchClearOutcome {
-    descriptor: LifecycleBranchDescriptor,
-    release_plan: BranchReleasePlan,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LifecycleBranchDeleteOutcome {
     descriptor: LifecycleBranchDescriptor,
     release_plan: BranchReleasePlan,
@@ -265,16 +259,6 @@ impl LifecycleBranchForkOutcome {
 
     pub(crate) const fn inherited_table_count(&self) -> usize {
         self.inherited_table_count
-    }
-}
-
-impl LifecycleBranchClearOutcome {
-    pub(crate) const fn descriptor(&self) -> LifecycleBranchDescriptor {
-        self.descriptor
-    }
-
-    pub(crate) const fn release_plan(&self) -> &BranchReleasePlan {
-        &self.release_plan
     }
 }
 
@@ -490,9 +474,9 @@ impl LifecycleBranchCatalog {
 
     /// Build a deterministic snapshot of catalog descriptors for durable
     /// publication. Entries are sorted by `branch_id` byte order (mirroring
-    /// the catalog's internal ordering). Storage-internal clear / delete
-    /// are atomic synchronous transitions — only `Active` and `Deleted`
-    /// are externally observable.
+    /// the catalog's internal ordering). Storage-internal delete is an
+    /// atomic synchronous transition — only `Active` and `Deleted` are
+    /// externally observable.
     pub(crate) fn durable_entries(
         &self,
     ) -> Result<Vec<crate::format::BranchCatalogEntry>, crate::format::FormatError> {
@@ -746,36 +730,6 @@ impl LifecycleBranchCatalog {
         self.pinned_snapshots
             .retain(|record| record.pin_id != pin.pin_id);
         before != self.pinned_snapshots.len()
-    }
-
-    pub(crate) fn clear_branch(
-        &mut self,
-        branch_id: BranchId,
-        generation_guard: CommitBranchGenerationGuard,
-    ) -> LifecycleResult<LifecycleBranchClearOutcome> {
-        let index = self.active_entry_index(branch_id)?;
-        let descriptor = self.entries[index].descriptor;
-        require_generation(descriptor, generation_guard)?;
-        let old_snapshot = self.entries[index]
-            .state
-            .as_ref()
-            .expect("active entry has state")
-            .reachability_snapshot()
-            .map_err(branch_error)?;
-        let mut empty_state =
-            BranchLocalState::new(branch_id, self.branch_config).map_err(branch_error)?;
-        // W3.1b / #3502 D0: a cleared branch restarts with empty, complete
-        // timeline AND timestamp coverage.
-        empty_state.mark_complete_from_birth();
-        let release_plan = self.release_plan_after_removing(branch_id, &old_snapshot)?;
-
-        let active = descriptor.with_next_revision();
-        self.entries[index].state = Some(empty_state);
-        self.entries[index].descriptor = active;
-        Ok(LifecycleBranchClearOutcome {
-            descriptor: active,
-            release_plan,
-        })
     }
 
     /// #2820: whether any active fork child's RECOVERY depends on `branch_id`
@@ -1627,7 +1581,7 @@ fn require_generation(
     match guard {
         // sync_active_branch_state is the only legitimate sync-without-guard path;
         // every other catalog mutation must thread a typed generation guard so
-        // stale queued work cannot race with create/clear/delete/fork.
+        // stale queued work cannot race with create/delete/fork.
         CommitBranchGenerationGuard::NotSupplied => Err(LifecycleError::BranchGenerationMismatch {
             branch_id: descriptor.branch_id(),
             expected: descriptor.generation().get(),

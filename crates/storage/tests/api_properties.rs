@@ -177,7 +177,6 @@ fn api_property_harness_matches_generated_branch_model() {
                 || outcome.fork_current() == 0
                 || outcome.fork_at_version() == 0
                 || outcome.fork_at_timestamp() == 0
-                || outcome.clears() == 0
                 || outcome.deletes() == 0
                 || outcome.recreate_transitions() == 0
                 || outcome.invalid_source_rejections() == 0

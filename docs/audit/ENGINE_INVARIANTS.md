@@ -1882,6 +1882,13 @@ Such a child no longer depends on its source, but this refusal still applies to 
 catalog cannot tell it from one that kept its rows in memory. Narrowing the refusal, and
 skipping the recovery rebuild for such a child, need a durable marker (#3824).
 
+Delete is the only destructive branch operation storage offers, and so the only one this
+refusal must guard. Branch clear swapped in an empty in-memory state with no durable record,
+skipped this refusal (#3809), and came back on every recovery path (#3793); recovery
+contract D3 removed it. `crates/storage/tests/branch_clear_absence.rs` keeps it out: a
+destructive branch operation may return only with a durable record every recovery path
+respects (recovery contract R4), and with this refusal or its own.
+
 The rebuild itself is IDEMPOTENT against every earlier re-materializer (#2859): it
 runs on EVERY reopen of a layer-less child as the last row-installing recovery step,
 and a previous reopen's rebuild may already sit durably in the child's owned tables
@@ -1938,7 +1945,7 @@ starter, `begin_flush_publish`, and `begin_compaction_publish`
 `drain_cancels_branch_scoped_compaction_enqueued_before_the_branch_was_deleted`
 (api/tests/branch.rs) pins the drain surface across the race,
 `branch_is_deleted_answers_only_for_surviving_deleted_descriptors`
-(lifecycle/tests/branch_lifecycle/clear_delete.rs) pins the predicate truth table. The
+(lifecycle/tests/branch_lifecycle/delete.rs) pins the predicate truth table. The
 whole-DB DST deep seeds 24 30 38 88 122 220 237 332 364 are the volume lane.
 
 One documented exception (1.2.6, slice 6): the checkpoint's size-based

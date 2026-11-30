@@ -377,7 +377,8 @@ branch-isolated LSM runtime:
 - expose inherited COW state through normal reads without eager row copy
 - materialize inherited storage layers when requested or scheduled
 - list branch IDs known to storage
-- clear/delete branch storage state with appropriate reachability safety
+- delete branch storage state with appropriate reachability safety (branch
+  clear was removed by recovery contract D3, #3793: it was not durable)
 - return raw branch-storage facts
 
 Storage must not expose product branch workflows:

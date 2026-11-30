@@ -14,7 +14,7 @@ use crate::row::{PhysicalKey, StorageRow, StorageSpaceId};
 use strata_core::{BranchId, Timestamp};
 
 mod catalog;
-mod clear_delete;
+mod delete;
 mod fork;
 mod isolation;
 

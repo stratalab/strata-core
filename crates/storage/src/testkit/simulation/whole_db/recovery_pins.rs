@@ -10,14 +10,11 @@
 
 use std::collections::BTreeSet;
 
-use super::{
-    run_whole_db_sim_classified, run_whole_db_sim_with, SimAbort, SimProfile, ViolationKind,
-    WholeDbFacts,
-};
+use super::{run_whole_db_sim_with, SimProfile, WholeDbFacts};
 use crate::testkit::TestkitError;
 
 /// The probe profiles, by name: the sweep runs every one, and pins name theirs.
-const PROFILES: [(&str, SimProfile); 6] = [
+const PROFILES: [(&str, SimProfile); 4] = [
     ("classic+probes", SimProfile::CLASSIC.with_probes()),
     (
         "classic+probes+system",
@@ -27,11 +24,6 @@ const PROFILES: [(&str, SimProfile); 6] = [
     (
         "pruning+system",
         SimProfile::pruning(2).with_system_branch(),
-    ),
-    ("pruning+clears", SimProfile::pruning(2).with_clears()),
-    (
-        "pruning+clears+system",
-        SimProfile::pruning(2).with_clears().with_system_branch(),
     ),
 ];
 
@@ -109,13 +101,19 @@ fn recovery_smoke_sweep() {
         }
         out.chars().take(220).collect()
     };
+    if let Some(only) = only.as_deref() {
+        assert!(
+            profiles.iter().any(|(name, _)| *name == only),
+            "STRATA_SMOKE_PROFILE names no profile: {only}"
+        );
+    }
     let mut table: BTreeMap<(String, String), (usize, Vec<String>)> = BTreeMap::new();
     let mut counters = BTreeMap::new();
     for (name, profile) in profiles {
         if only.as_deref().is_some_and(|only| only != name) {
             continue;
         }
-        let mut sums = [0usize; 9];
+        let mut sums = [0usize; 7];
         let mut aborts = 0;
         for seed in first_seed..first_seed + seeds {
             let dir = tempfile::tempdir().expect("tmp");
@@ -139,8 +137,8 @@ fn recovery_smoke_sweep() {
             match run {
                 Ok(facts) => {
                     for (index, value) in facts.probe_counters().into_iter().enumerate() {
-                        if index == 6 {
-                            sums[6] = sums[6].max(value);
+                        if index == 5 {
+                            sums[5] = sums[5].max(value);
                         } else {
                             sums[index] += value;
                         }
@@ -188,32 +186,15 @@ fn recovery_smoke_sweep() {
     for (name, (sums, aborts)) in &counters {
         eprintln!(
             "SMOKE-COUNTERS [{name}] aborts={aborts} ts_ok={} version_ok={} history_ok={} \
-             refused_below_floor={} compactions={} clears={} max_floor={} \
-             skipped_inexact={} clears_refused={}",
-            sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], sums[6], sums[7], sums[8]
+             refused_below_floor={} compactions={} max_floor={} skipped_inexact={}",
+            sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], sums[6]
         );
-    }
-}
-
-/// Asserts the trajectory aborts, and with the class `expected`.
-fn assert_aborts(name: &str, seed: u64, expected: SimAbort) {
-    let dir = tempfile::tempdir().expect("tmp");
-    match run_whole_db_sim_classified(dir.path(), seed, 3, 24, profile(name)) {
-        Err((class, error)) => assert_eq!(
-            class,
-            Some(expected),
-            "[{name}] seed {seed}: aborted with another class: {error:?}"
-        ),
-        Ok(facts) => panic!(
-            "[{name}] seed {seed}: completed; expected an abort with {expected:?} (findings {:#?})",
-            classes(&facts)
-        ),
     }
 }
 
 /// Asserts a clean trajectory: no finding at all, and probes of every kind
 /// passed, so a clean result is not a vacuous one.
-fn assert_clean(name: &str, seed: u64) -> [usize; 9] {
+fn assert_clean(name: &str, seed: u64) -> [usize; 7] {
     let facts = run(name, seed).unwrap_or_else(|error| panic!("[{name}] seed {seed}: {error:?}"));
     assert_eq!(classes(&facts), BTreeSet::new(), "[{name}] seed {seed}");
     let counters = facts.probe_counters();
@@ -248,7 +229,7 @@ fn recovery_probes_report_nothing_on_a_trajectory_whose_eager_fork_is_shared() {
 fn recovery_probes_report_nothing_on_a_clean_pruning_trajectory() {
     let counters = assert_clean("pruning+system", 16);
     assert!(counters[4] > 0, "no compaction ran: {counters:?}");
-    assert!(counters[6] > 0, "no floor rose: {counters:?}");
+    assert!(counters[5] > 0, "no floor rose: {counters:?}");
     assert!(
         counters[3] > 0,
         "no read below the floor was refused: {counters:?}"
@@ -307,20 +288,6 @@ fn a_fork_child_of_a_deleted_parent_reads_inherited_history_after_a_reopen() {
     assert_clean("pruning", 128);
 }
 
-/// Gate-7 pin, #3793. A cleared root branch after a queued flush: the reopen
-/// fails, because the manifest's flush watermark expects table state the
-/// clear removed.
-#[test]
-fn pin_3793_a_cleared_branch_fails_the_reopen_after_a_flush() {
-    assert_aborts(
-        "pruning+clears",
-        2,
-        SimAbort::ReopenFailed {
-            code: "failed_precondition.storage_api.recovery_degraded",
-        },
-    );
-}
-
 /// Contract (#3795). An eager fork child inherited floor v5 and kept it only
 /// in memory, so a crash lost it and reads below the source's pruning stopped
 /// refusing. The fork now publishes the child's manifest, which carries the
@@ -345,18 +312,4 @@ fn an_eager_fork_child_keeps_its_versions_across_a_reopen() {
 #[test]
 fn an_eager_fork_child_keeps_a_row_its_source_pruned() {
     assert_clean("pruning", 116);
-}
-
-/// Gate-7 pin, #3793. This seed first pinned #3809: clearing the source of an
-/// eager fork child lost the child's inherited rows at the next reopen. Since
-/// #3795 the child holds them in its own durable tables, so the seed runs on
-/// until the child is cleared itself, and its fork-time manifest brings the
-/// cleared rows back after a crash.
-#[test]
-fn pin_3793_a_cleared_eager_fork_child_gets_its_rows_back_after_a_crash() {
-    assert_aborts(
-        "pruning+clears",
-        38,
-        SimAbort::ReopenPrefix(ViolationKind::Phantom),
-    );
 }

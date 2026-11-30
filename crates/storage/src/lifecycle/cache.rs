@@ -31,22 +31,21 @@ use super::{
     require_rotate_budget, snapshot_with_runtime_usage, validate_backend_capabilities_for_open,
     BudgetedCommitBranch, CloseOutcome, CloseOutcomeEffects, CloseOutcomeStatus, ClosePhase,
     FlushFrozenOutcome, FlushFrozenRequest, FlushTableIdentitySeed, FlushTableObjectId,
-    LifecycleBranchCatalog, LifecycleBranchClearOutcome, LifecycleBranchCreateOutcome,
-    LifecycleBranchDeleteOutcome, LifecycleBranchDescriptor, LifecycleBranchForkOutcome,
-    LifecycleCapabilityOutcome, LifecycleCloseFact, LifecycleCompactionDrainOutcome,
-    LifecycleCompactionDrainRequest, LifecycleCompactionIoPolicy, LifecycleCompactionOutcome,
-    LifecycleCompactionRequest, LifecycleError, LifecycleMaintenanceExecutor,
-    LifecycleMaintenanceSchedulingPolicy, LifecycleMaterializationOutcome,
-    LifecycleMaterializationRequest, LifecycleOperationKind, LifecyclePostCommitMaintenanceOutcome,
-    LifecycleResult, LifecycleState, LifecycleStateMachine, LifecycleStats,
-    LifecycleStoragePressure, LifecycleStoragePressureReason, LifecycleStoragePressureSeverity,
-    LifecycleTransitionTrigger, LifecycleWalGrowthOutcome, LifecycleWriteAdmissionOutcome,
-    MaintenanceCancelOutcome, MaintenanceEnqueueOutcome, MaintenanceExecutorStatus,
-    MaintenanceOutcome, MaintenanceOutcomeStatus, MaintenanceTask, MaintenanceTaskId,
-    MaintenanceTaskKind, MaintenanceTaskRequest, MaintenanceTaskRunner, MaintenanceTaskScope,
-    RecoveryHealth, StorageBudgetLedger, StorageBudgetPool, StorageBudgetPressureSeverity,
-    StorageBudgetSnapshot, StorageMode, StorageOpenDisposition, StorageOpenOutcome,
-    StorageOpenPlan, StorageRuntimeBudget,
+    LifecycleBranchCatalog, LifecycleBranchCreateOutcome, LifecycleBranchDeleteOutcome,
+    LifecycleBranchDescriptor, LifecycleBranchForkOutcome, LifecycleCapabilityOutcome,
+    LifecycleCloseFact, LifecycleCompactionDrainOutcome, LifecycleCompactionDrainRequest,
+    LifecycleCompactionIoPolicy, LifecycleCompactionOutcome, LifecycleCompactionRequest,
+    LifecycleError, LifecycleMaintenanceExecutor, LifecycleMaintenanceSchedulingPolicy,
+    LifecycleMaterializationOutcome, LifecycleMaterializationRequest, LifecycleOperationKind,
+    LifecyclePostCommitMaintenanceOutcome, LifecycleResult, LifecycleState, LifecycleStateMachine,
+    LifecycleStats, LifecycleStoragePressure, LifecycleStoragePressureReason,
+    LifecycleStoragePressureSeverity, LifecycleTransitionTrigger, LifecycleWalGrowthOutcome,
+    LifecycleWriteAdmissionOutcome, MaintenanceCancelOutcome, MaintenanceEnqueueOutcome,
+    MaintenanceExecutorStatus, MaintenanceOutcome, MaintenanceOutcomeStatus, MaintenanceTask,
+    MaintenanceTaskId, MaintenanceTaskKind, MaintenanceTaskRequest, MaintenanceTaskRunner,
+    MaintenanceTaskScope, RecoveryHealth, StorageBudgetLedger, StorageBudgetPool,
+    StorageBudgetPressureSeverity, StorageBudgetSnapshot, StorageMode, StorageOpenDisposition,
+    StorageOpenOutcome, StorageOpenPlan, StorageRuntimeBudget,
 };
 use crate::backend::Backend;
 use crate::branch::config::BranchRuntimeConfig;
@@ -907,23 +906,6 @@ impl<S> LifecycleCacheRuntime<S> {
             created_at,
         )?;
         self.republish_all_branch_snapshots(); // BS2.3: publish the forked child's snapshot.
-        Ok(outcome)
-    }
-
-    pub(crate) fn clear_branch(
-        &mut self,
-        branch_id: BranchId,
-        generation_guard: CommitBranchGenerationGuard,
-    ) -> LifecycleResult<LifecycleBranchClearOutcome> {
-        require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
-        let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let outcome = self
-            .branch_catalog
-            .clear_branch(branch_id, generation_guard)?;
-        // BS2.3: clear reset the branch to an empty state; republish the (now empty) snapshot.
-        self.publish_branch_snapshot(branch_id);
-        // Cache has no retention pass; release plan is discarded after
-        // the outcome leaves this method.
         Ok(outcome)
     }
 

@@ -12,8 +12,8 @@ const ENTRY_FLAG_DELETED_AT_PRESENT: u8 = 0b0000_0100;
 const ENTRY_FLAGS_RESERVED: u8 =
     !(ENTRY_FLAG_PARENT_PRESENT | ENTRY_FLAG_CREATED_AT_PRESENT | ENTRY_FLAG_DELETED_AT_PRESENT);
 
-// Status discriminants. Clearing/Deleting are not yet representable
-// (the in-memory catalog collapses them synchronously); reject anything
+// Status discriminants. An in-flight Deleting status is not representable
+// (the in-memory catalog collapses it synchronously); reject anything
 // outside Active/Deleted at decode so stale or forward-compat catalogs
 // never observe an in-flight status that this version cannot honor.
 const STATUS_ACTIVE: u8 = 0;

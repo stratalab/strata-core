@@ -1152,7 +1152,6 @@ impl<'a> StorageRuntime<'a> {
                 self.require_fork_version_within_retained_floor(source, version)?;
                 self.fork_branch_at_version(request, source, version, Some(timestamp))
             }
-            BranchAction::Clear => self.clear_branch_request(request),
             BranchAction::Delete => self.delete_branch_request(request),
         }
     }
@@ -2497,32 +2496,6 @@ impl<'a> StorageRuntime<'a> {
                 outcome.fork_version(),
                 timestamp,
             ))
-    }
-
-    fn clear_branch_request(&self, request: &BranchRequest) -> StorageApiResult<BranchOutcome> {
-        require_valid_branch_identifier(request.branch_id(), "branch_id")?;
-        let before = self.describe_branch(request.branch_id())?;
-        let guard = map_generation_guard(request.expected_generation())?;
-        let outcome = match &self.inner {
-            StorageRuntimeInner::Cache(slot) => {
-                let mut runtime = slot.lock();
-                runtime.clear_branch(request.branch_id(), guard)
-            }
-            StorageRuntimeInner::DurableOwned(slot) => {
-                let mut runtime = slot.lock();
-                runtime.clear_branch(request.branch_id(), guard)
-            }
-            StorageRuntimeInner::Closed => {
-                return Err(StorageApiError::InvalidRuntimeState {
-                    reason: "branch operation requires an open runtime",
-                });
-            }
-        }
-        .map_err(map_lifecycle_error)?;
-        let branch = map_branch_descriptor(outcome.descriptor());
-        Ok(BranchOutcome::new(BranchOperation::Cleared, vec![branch])
-            .with_generations(Some(before.generation()), Some(branch.generation()))
-            .with_cleanup(map_branch_cleanup(outcome.release_plan())))
     }
 
     fn delete_branch_request(&self, request: &BranchRequest) -> StorageApiResult<BranchOutcome> {

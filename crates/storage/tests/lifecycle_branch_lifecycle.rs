@@ -11,7 +11,7 @@ fn lifecycle_branch_lifecycle_cache_smoke() {
     .expect("branch lifecycle contract");
 
     assert!(outcome.catalog_cases() > 0);
-    assert!(outcome.clear_delete_cases() > 0);
+    assert!(outcome.delete_cases() > 0);
 }
 
 #[cfg(all(feature = "testkit", not(target_arch = "wasm32")))]
@@ -27,7 +27,7 @@ fn lifecycle_branch_lifecycle_fork_at_history() {
 
 #[cfg(all(feature = "testkit", not(target_arch = "wasm32")))]
 #[test]
-fn lifecycle_branch_lifecycle_clear_delete_no_resurrection() {
+fn lifecycle_branch_lifecycle_delete_no_resurrection() {
     let outcome = strata_storage::testkit::check_lifecycle_branch_lifecycle_contract(
         b"branch-clear-delete\x55\x55\x66\x77",
     )

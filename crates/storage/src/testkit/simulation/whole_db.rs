@@ -76,16 +76,10 @@ const PROBE_SALT: u64 = 0x5052_4f42_455f_3031;
 
 /// Which actions a trajectory draws and which oracles watch it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent test switches: each grammar or oracle is on or off on its own"
-)]
 pub(crate) struct SimProfile {
-    /// The recovery grammar adds pruning compactions and branch clears to the
-    /// classic one; the classic grammar is the per-PR lane's, unchanged.
+    /// The recovery grammar adds pruning compactions to the classic one; the
+    /// classic grammar is the per-PR lane's, unchanged.
     recovery_grammar: bool,
-    /// Branch clears join the recovery grammar.
-    clears: bool,
     /// The version retention window every open runs with (pruning needs one).
     retention_window: Option<u64>,
     /// The recovery-contract probes (`recovery_probes`) run every step.
@@ -100,7 +94,6 @@ impl SimProfile {
     /// The per-PR lane's trajectories, exactly.
     pub(crate) const CLASSIC: Self = Self {
         recovery_grammar: false,
-        clears: false,
         retention_window: None,
         probes: false,
         system_branch: false,
@@ -124,23 +117,16 @@ impl SimProfile {
     pub(crate) const fn pruning(retention_window: u64) -> Self {
         Self {
             recovery_grammar: true,
-            clears: false,
             retention_window: Some(retention_window),
             probes: true,
             system_branch: false,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) const fn with_clears(mut self) -> Self {
-        self.recovery_grammar = true;
-        self.clears = true;
-        self
-    }
 }
 
 /// What stopped an aborted trajectory, as a class rather than a message: the
-/// oracle or phase that failed. The recovery pins match on it.
+/// oracle or phase that failed. A pin on an aborting trajectory matches on it
+/// (`run_whole_db_sim_classified`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SimAbort {
     /// A reopen failed with this storage error code.
@@ -219,8 +205,6 @@ enum DbAction {
     /// Recovery grammar: compact a seeded live branch, pruning under the
     /// retention window.
     Compact,
-    /// Recovery grammar: clear a seeded live branch.
-    Clear,
 }
 
 impl DbAction {
@@ -237,7 +221,6 @@ impl DbAction {
             DbAction::AdvanceClock(_) => "advance_clock",
             DbAction::ReclaimCadence => "reclaim_cadence",
             DbAction::Compact => "compact",
-            DbAction::Clear => "clear",
         }
     }
 }
@@ -259,7 +242,10 @@ pub(super) fn reopen_version_domain_bound(
 
 fn draw_action(rng: &mut SplitMix64, profile: SimProfile) -> DbAction {
     // The classic grammar draws below 17, exactly as before the recovery
-    // grammar existed, so the per-PR lane's seeds replay unchanged.
+    // grammar existed, so the per-PR lane's seeds replay unchanged. The
+    // recovery grammar's arms 17 to 19 all compact: arm 19 was the branch
+    // clear, removed by recovery contract D3 (#3793), and the arm count
+    // stays so the recovery profiles' seeds replay unchanged too.
     let arms = if profile.recovery_grammar { 20 } else { 17 };
     match rng.gen_u8_below(arms) {
         // Commits dominate so every other action races real write load.
@@ -273,7 +259,6 @@ fn draw_action(rng: &mut SplitMix64, profile: SimProfile) -> DbAction {
         13 => DbAction::EnqueueCheckpoint,
         14 | 15 => DbAction::AdvanceClock(u64::from(rng.gen_u8_below(50))),
         16 => DbAction::ReclaimCadence,
-        19 if profile.clears => DbAction::Clear,
         _ => DbAction::Compact,
     }
 }
@@ -327,7 +312,6 @@ enum BranchOrigin {
     ForkCurrent,
     ForkAtVersion,
     Recreated,
-    Cleared,
     Resurrected,
 }
 
@@ -338,7 +322,6 @@ impl BranchOrigin {
             BranchOrigin::ForkCurrent => "fork_current",
             BranchOrigin::ForkAtVersion => "fork_at_version",
             BranchOrigin::Recreated => "recreated",
-            BranchOrigin::Cleared => "cleared",
             BranchOrigin::Resurrected => "resurrected",
         }
     }
@@ -414,8 +397,6 @@ pub(super) struct WholeDbFacts {
     probes_refused_below_floor: usize,
     probes_skipped_inexact: usize,
     compactions: usize,
-    clears: usize,
-    clears_refused: usize,
     max_floor_seen: u64,
 }
 
@@ -499,22 +480,19 @@ impl WholeDbFacts {
     }
     /// The probe counters, for a sweep's non-vacuity check: timestamp,
     /// version and history probes that passed, refusals below the floor,
-    /// compactions, clears, the highest floor any branch reached, probe
-    /// rounds skipped on branches the model no longer knows exactly, and
-    /// clears refused.
+    /// compactions, the highest floor any branch reached, and probe rounds
+    /// skipped on branches the model no longer knows exactly.
     #[cfg(test)]
-    pub(crate) fn probe_counters(&self) -> [usize; 9] {
+    pub(crate) fn probe_counters(&self) -> [usize; 7] {
         [
             self.timestamp_probes_ok,
             self.version_probes_ok,
             self.history_probes_ok,
             self.probes_refused_below_floor,
             self.compactions,
-            self.clears,
             // Saturates: a floor past `usize::MAX` reads as the maximum.
             usize::try_from(self.max_floor_seen).unwrap_or(usize::MAX),
             self.probes_skipped_inexact,
-            self.clears_refused,
         ]
     }
     pub(super) fn crashed_epochs(&self) -> usize {
@@ -858,29 +836,6 @@ impl WholeDbSim {
                     .force_branch_compaction_for_test(branch)
                     .map_err(|err| self.error(step, format!("compact: {err:?}")))?;
                 self.facts.compactions += 1;
-            }
-            DbAction::Clear => {
-                let branch = self.pick_live(rng);
-                let generation = self.book(branch).map_or(1, |book| book.generation);
-                match runtime.branch(&BranchRequest::new(
-                    branch,
-                    BranchAction::Clear,
-                    Some(BranchGeneration::new(generation)),
-                )) {
-                    Ok(_) => {
-                        // A cleared branch is empty with no history; it keeps
-                        // its identity and generation.
-                        self.model.forget_branch(branch);
-                        let epoch = self.epoch;
-                        let book = self.book_mut(branch).expect("book exists");
-                        *book = BranchBook::born(generation, BranchOrigin::Cleared, epoch, true);
-                        self.facts.clears += 1;
-                    }
-                    Err(crate::api::StorageApiError::BranchHasDependentChildren { .. }) => {
-                        self.facts.clears_refused += 1;
-                    }
-                    Err(err) => return Err(self.error(step, format!("clear: {err:?}"))),
-                }
             }
         }
 
