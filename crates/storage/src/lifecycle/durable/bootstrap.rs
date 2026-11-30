@@ -3515,9 +3515,8 @@ fn complete_fork_child_without_chain(
 ) -> LifecycleResult<()> {
     let timeline = branch.retained_timeline();
     let was_complete = timeline.is_complete();
-    if !was_complete {
-        crate::lifecycle::recovery::ensure_branch_timeline_complete(branch)?;
-    }
+    // A no-op for an index already complete.
+    crate::lifecycle::recovery::ensure_branch_timeline_complete(branch)?;
     if branch.inherited_layer_count() > 0 {
         return crate::lifecycle::recovery::complete_branch_timeline_from_all_rows(branch);
     }
@@ -3552,7 +3551,8 @@ struct ForkLink {
 /// above the group's watermark while the index still names it, then takes in
 /// the parent chain (`adopt_parent_chain`). A child nothing completed seeds
 /// from the chain, then fills from its own rows. With no chain to check it
-/// against, a child completes without one (`complete_fork_child_without_chain`).
+/// against, or one that proves nothing, a child completes without one
+/// (`complete_fork_child_without_chain`).
 fn settle_fork_child_timeline(
     branch: &crate::branch::state::BranchLocalState,
     parent: &crate::branch::state::BranchLocalState,
@@ -3580,11 +3580,9 @@ fn settle_fork_child_timeline(
         parent_timeline.provenance(),
         link.fork_version,
     );
-    // A chain that does not prove its own history proves nothing for a child
-    // whose rows, own and inherited, hold the child's (#3790).
-    if provenance == crate::timeline_index::TimelineProvenance::UnverifiedFork
-        && branch.inherited_layer_count() > 0
-    {
+    // A chain that does not prove its own history proves nothing for the
+    // child, which completes as if it had none (#3790).
+    if provenance == crate::timeline_index::TimelineProvenance::UnverifiedFork {
         return complete_fork_child_without_chain(branch, link.fork_version);
     }
     if timeline.is_complete() {

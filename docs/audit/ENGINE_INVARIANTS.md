@@ -2533,8 +2533,8 @@ After WAL replay:
   passes. Settling relabels a forked parent, so the guard reads the watermark its checkpoint
   group proved before any child settled.
 - **A child no parent chain covers** (`complete_fork_child_without_chain`) settles that way
-  when its parent offers no chain, or a chain that does not prove its own history while the
-  child has inherited layers. A child whose parent is gone (deleted) settles that way in the
+  when its parent offers no chain, or a chain that does not prove its own history. A child
+  whose parent is gone (deleted) settles that way in the
   same passes, so its own children settle on it. The remainder takes a child whose parent
   never settles. A child nothing completed first takes a legacy scan.
   - **With inherited layers** it completes from all its rows: its own from version zero, and
