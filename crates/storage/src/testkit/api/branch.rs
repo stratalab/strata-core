@@ -413,3 +413,34 @@ fn script_byte(script: &[u8], index: usize) -> u8 {
 fn testkit_error(error: impl std::fmt::Display) -> TestkitError {
     TestkitError::new(error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{check_storage_api_branch_model_contract, StorageApiBranchModelOutcome};
+
+    /// In-crate exerciser: the feature-gated `api_properties` harness is the
+    /// production caller, invisible to the default-features mutation lane, so
+    /// a stub of a whole check survived there (#3826). Exact counters, not
+    /// floors, kill body-stub mutants of every check and of each counter.
+    #[test]
+    fn branch_model_contract_walks_every_route_exactly() {
+        let outcome = check_storage_api_branch_model_contract(b"in-crate-mutation-exerciser")
+            .expect("contract");
+        assert_eq!(
+            outcome,
+            StorageApiBranchModelOutcome {
+                scripts: 1,
+                creates: 2,
+                describes: 1,
+                lists: 1,
+                fork_current: 1,
+                fork_at_version: 1,
+                fork_at_timestamp: 1,
+                deletes: 1,
+                recreate_transitions: 1,
+                invalid_source_rejections: 1,
+                read_checks: 3,
+            }
+        );
+    }
+}
