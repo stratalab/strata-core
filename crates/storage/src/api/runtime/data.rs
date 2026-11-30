@@ -628,22 +628,15 @@ fn version_below_retained_floor(view: &BranchReadView, version: CommitVersion) -
 /// published retained-history floor, because pruning can shed the earliest
 /// commits' stamps; and, on a fork child, a timeline that leaves out the
 /// history it inherited. #3766: the index's provenance says which it is
-/// (`provenance_proves_history`). A fork child's index proves that history
-/// only when it was seeded from a parent chain that proves its own; one
-/// rebuilt from the child's own rows, or one nothing checked, does not, even
-/// once its inherited rows are materialized. An unproven index leaves the
-/// lookup to a scan of the branch's own rows, which hold its whole history
-/// only when it inherits no layers.
-///
-/// Evaluate it BEFORE the lookup: the scan fallback seeds the index on its way
-/// through, so an index proven afterwards says nothing about the scan that
-/// answered.
+/// (`provenance_proves_history`): an index labelled `UnverifiedFork` does not
+/// prove it, even once its inherited rows are materialized. An unproven index
+/// leaves the lookup to a scan of the branch's rows, own and inherited, which
+/// hold its whole history (#3790).
 pub(super) fn timeline_proves_branch_birth(view: &BranchReadView) -> bool {
     view.retained_history_floor().is_none()
         && crate::timeline_index::provenance_proves_history(
             view.retained_timeline()
                 .and_then(|(index, _)| index.provenance()),
-            view.inherited_layer_count() > 0,
         )
 }
 
@@ -791,7 +784,7 @@ pub(super) fn timeline_version_at_or_before(
         return Ok(retained_lookup_to_commit_lookup(timestamp, lookup));
     }
     let scanned = timeline_view_from_read_view(view)?;
-    seed_retained_timeline(view, index, &scanned);
+    seed_retained_timeline(index, &scanned);
     Ok(scanned.version_at_or_before(timestamp))
 }
 
@@ -901,7 +894,7 @@ pub(super) fn timeline_timestamp_for_version(
         crate::timeline_index::RetainedVersionLookup::Unproven => {}
     }
     let scanned = timeline_view_from_read_view(view)?;
-    seed_retained_timeline(view, index, &scanned);
+    seed_retained_timeline(index, &scanned);
     Ok(scanned.timestamp_for_version(version))
 }
 
@@ -929,7 +922,7 @@ pub(super) fn timeline_view_or_index(
             return Ok(CommitTimelineView::from_entries(view.branch_id(), entries));
         }
         let scanned = timeline_view_from_read_view(view)?;
-        seed_retained_timeline(view, index, &scanned);
+        seed_retained_timeline(index, &scanned);
         return Ok(scanned);
     }
     timeline_view_from_read_view(view)
@@ -978,10 +971,9 @@ fn retained_lookup_to_commit_lookup(
     }
 }
 
-/// The scan covers only the branch's own rows, so the index proves its whole
-/// history only when it inherits no layers (#3766).
+/// The scan covers the branch's own rows and those its inherited layers serve,
+/// so the index proves its whole history (#3790).
 fn seed_retained_timeline(
-    view: &BranchReadView,
     index: &std::sync::Arc<crate::timeline_index::RetainedCommitTimeline>,
     scanned: &CommitTimelineView,
 ) {
@@ -995,10 +987,7 @@ fn seed_retained_timeline(
             )
         })
         .collect::<Vec<_>>();
-    index.seed_from_scan(
-        &entries,
-        crate::timeline_index::own_rows_provenance(view.inherited_layer_count() > 0),
-    );
+    index.seed_from_scan(&entries, crate::timeline_index::TimelineProvenance::OwnRows);
 }
 
 pub(super) fn timeline_view_from_read_view(
@@ -1011,7 +1000,9 @@ pub(super) fn timeline_view_from_read_view(
     // now-empty timeline space, which fabricated an empty view and made every
     // as_of read of a flushed-but-uncheckpointed commit raise
     // `RetainedHistoryUnavailable` even under KeepAll, where nothing was pruned.
-    let stamps = view.own_commit_timestamps().map_err(branch_error)?;
+    // #3790: and from the rows its inherited layers serve, so a fork child's
+    // rebuild holds the history it inherited too.
+    let stamps = view.commit_timestamps().map_err(branch_error)?;
     let mut entries = Vec::with_capacity(stamps.len());
     for (version, timestamp) in stamps {
         entries.push(

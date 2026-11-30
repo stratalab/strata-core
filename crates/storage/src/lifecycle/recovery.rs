@@ -1179,10 +1179,10 @@ pub(super) fn decode_durable_base_branches(
 /// parent chain could not seed. If the checkpoint section already seeded it,
 /// this is a no-op. Otherwise seed from a one-time scan of the branch's
 /// legacy timeline-space rows, which hold only pre-W3.1c history, merged with
-/// what WAL replay observed. That misses inherited history the child's layers
-/// still hold, so recovery labels such a child `UnverifiedFork` (#3766) and
-/// its pre-fork reads refuse (#3790). Parentless branches complete from their
-/// rows instead (`complete_branch_timeline_from_rows`, #3798).
+/// what WAL replay observed. The child then fills from its rows
+/// (`complete_fork_child_without_chain`, #3790). Parentless branches
+/// complete from their rows instead (`complete_branch_timeline_from_rows`,
+/// #3798).
 pub(crate) fn ensure_branch_timeline_complete(branch: &BranchLocalState) -> LifecycleResult<()> {
     if branch.retained_timeline().is_complete() {
         return Ok(());
@@ -1222,6 +1222,49 @@ pub(crate) fn ensure_branch_timeline_complete(branch: &BranchLocalState) -> Life
         &entries,
         crate::timeline_index::TimelineProvenance::LegacyRows,
     );
+    Ok(())
+}
+
+/// #3790: complete a fork child's index from all its rows: its own from
+/// version zero and those its inherited layers serve, each capped at its
+/// fork (`BranchReadView::commit_timestamps`). They hold its whole history, so
+/// recovery uses them for a child no parent chain covers. It reads every
+/// table the child can see. A row that contradicts a held entry leaves the
+/// index unproven, and reads resolve from the rows. If a table cannot be read,
+/// the child completes from its own rows instead and proves nothing about its
+/// inherited history (`UnverifiedFork`), so reads of its own commits still
+/// resolve without that table (R7).
+pub(crate) fn complete_branch_timeline_from_all_rows(
+    branch: &BranchLocalState,
+) -> LifecycleResult<()> {
+    let index = branch.retained_timeline();
+    let stamps = match branch
+        .capture_read_view()
+        .map_err(branch_error)?
+        .commit_timestamps()
+    {
+        Ok(stamps) => stamps,
+        Err(error) => {
+            tracing::warn!(
+                branch_id = ?branch.branch_id(),
+                %error,
+                "recovery could not read a table to complete the fork child's timeline; it completes from its own rows",
+            );
+            complete_branch_timeline_from_rows(branch)?;
+            index.adopt_parent_chain(
+                &[],
+                crate::timeline_index::TimelineProvenance::UnverifiedFork,
+            );
+            return Ok(());
+        }
+    };
+    let rows = stamps
+        .into_iter()
+        .map(|(version, timestamp)| {
+            crate::timeline_index::RetainedTimelineEntry::new(version, timestamp)
+        })
+        .collect::<Vec<_>>();
+    index.complete_from_all_rows(&rows);
     Ok(())
 }
 

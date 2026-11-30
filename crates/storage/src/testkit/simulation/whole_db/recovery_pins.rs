@@ -299,6 +299,16 @@ fn a_fork_child_reads_its_own_copy_of_history_its_parent_lost() {
     assert_clean("classic+probes+system", 141);
 }
 
+/// Contract (#3790). A copy-on-write fork of a fork outlives its parent, which
+/// is deleted before a reopen. No parent chain checks the child, so it
+/// completes its timeline from its own rows and the rows its inherited layers
+/// serve, each capped at its fork. Its pre-fork reads by time and by version
+/// answer instead of being refused.
+#[test]
+fn a_fork_child_of_a_deleted_parent_reads_inherited_history_after_a_reopen() {
+    assert_clean("pruning", 128);
+}
+
 /// Gate-7 pin, #3793. A cleared root branch after a queued flush: the reopen
 /// fails, because the manifest's flush watermark expects table state the
 /// clear removed.

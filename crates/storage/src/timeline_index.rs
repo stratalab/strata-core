@@ -131,8 +131,7 @@ pub(crate) enum RetainedVersionLookup {
 ///
 /// #3766: it also says whether the index holds the history a fork child
 /// inherited (`provenance_proves_history`). Every source but `UnverifiedFork`
-/// does: a source that would leave that history out is labelled
-/// `UnverifiedFork` instead.
+/// does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TimelineProvenance {
     /// Created in process: every commit since flowed through `observe`.
@@ -145,8 +144,9 @@ pub(crate) enum TimelineProvenance {
     /// Seeded from the parent's index, at or below the fork version, where
     /// the parent's index proves its own history.
     ParentChain,
-    /// Rebuilt from the own rows of a branch with no inherited layers, which
-    /// hold its whole history.
+    /// Rebuilt from the branch's rows: its own, and those its inherited layers
+    /// serve up to each layer's fork version (#3790). They hold its whole
+    /// history.
     OwnRows,
     /// Seeded from a scan of the legacy timeline-row space, which W3.1c
     /// stopped writing, so it proves no history since. Recovery uses it only
@@ -155,9 +155,9 @@ pub(crate) enum TimelineProvenance {
     LegacyRows,
     /// #3766: a fork child's index that nothing shows to hold the history the
     /// child inherited. It was seeded from a parent chain that does not prove
-    /// its own history, rebuilt from the rows of a branch that inherits
-    /// layers, or restored from a checkpoint group that recovery could not
-    /// check against the parent chain. Its entries still serve reads.
+    /// its own history, or restored from a checkpoint group of a child with no
+    /// inherited layers that recovery could not check against the parent
+    /// chain. Its entries still serve reads.
     UnverifiedFork,
 }
 
@@ -165,17 +165,9 @@ pub(crate) enum TimelineProvenance {
 /// branch's history, so a miss before its first entry is before the branch's
 /// first commit. A complete index does unless nothing verified the history its
 /// fork child inherited. An unproven index (`None`) leaves lookups to a scan of
-/// the branch's own rows, which hold its whole history only when it inherits
-/// no layers.
-pub(crate) const fn provenance_proves_history(
-    provenance: Option<TimelineProvenance>,
-    inherits_layers: bool,
-) -> bool {
-    match provenance {
-        Some(TimelineProvenance::UnverifiedFork) => false,
-        Some(_) => true,
-        None => !inherits_layers,
-    }
+/// the branch's rows, own and inherited, which hold its whole history (#3790).
+pub(crate) const fn provenance_proves_history(provenance: Option<TimelineProvenance>) -> bool {
+    !matches!(provenance, Some(TimelineProvenance::UnverifiedFork))
 }
 
 /// #3766: the label for a fork child's index checked against its parent
@@ -191,17 +183,6 @@ pub(crate) fn parent_chain_provenance(
         _ if fork_version == CommitVersion::ZERO => TimelineProvenance::ParentChain,
         None | Some(TimelineProvenance::UnverifiedFork) => TimelineProvenance::UnverifiedFork,
         Some(_) => TimelineProvenance::ParentChain,
-    }
-}
-
-/// #3766: the label for an index rebuilt from a branch's own rows. They hold
-/// the whole history of a branch with no inherited layers, and none of the
-/// history one inherits.
-pub(crate) const fn own_rows_provenance(inherits_layers: bool) -> TimelineProvenance {
-    if inherits_layers {
-        TimelineProvenance::UnverifiedFork
-    } else {
-        TimelineProvenance::OwnRows
     }
 }
 
@@ -616,6 +597,21 @@ impl RetainedCommitTimeline {
             state.provenance = Some(TimelineProvenance::OwnRows);
         }
         state.complete = true;
+    }
+
+    /// #3790: complete the index from every row of its branch, its own and
+    /// those its inherited layers serve, which hold its whole history. As in
+    /// `complete_from_rows`, a row that contradicts a held entry leaves the
+    /// index unproven (R1). Otherwise it is complete, and names the rows as its
+    /// source whatever proved it before.
+    pub(crate) fn complete_from_all_rows(&self, rows: &[RetainedTimelineEntry]) {
+        let mut state = self.inner.write();
+        if !state.merge_facts(rows) {
+            state.complete = false;
+            return;
+        }
+        state.complete = true;
+        state.provenance = Some(TimelineProvenance::OwnRows);
     }
 
     /// #3766: check a complete fork child's index against its parent chain,
@@ -1261,43 +1257,32 @@ mod tests {
 
     /// #3766: a complete index proves its branch's history unless nothing
     /// verified the history its fork child inherited. An unproven index leaves
-    /// lookups to the branch's own rows, which prove it only for a branch with
-    /// no inherited layers.
+    /// lookups to the branch's rows, own and inherited, which prove it (#3790).
     #[test]
     fn provenance_proves_history_truth_table() {
         let through = CommitVersion::new(9);
-        for (provenance, without_layers, with_layers) in [
-            (None, true, false),
-            (Some(TimelineProvenance::Birth), true, true),
-            (
-                Some(TimelineProvenance::CheckpointGroup { through }),
-                true,
-                true,
-            ),
-            (Some(TimelineProvenance::ParentChain), true, true),
-            (Some(TimelineProvenance::OwnRows), true, true),
-            (Some(TimelineProvenance::LegacyRows), true, true),
-            (Some(TimelineProvenance::UnverifiedFork), false, false),
+        for (provenance, proves) in [
+            (None, true),
+            (Some(TimelineProvenance::Birth), true),
+            (Some(TimelineProvenance::CheckpointGroup { through }), true),
+            (Some(TimelineProvenance::ParentChain), true),
+            (Some(TimelineProvenance::OwnRows), true),
+            (Some(TimelineProvenance::LegacyRows), true),
+            (Some(TimelineProvenance::UnverifiedFork), false),
         ] {
             assert_eq!(
-                provenance_proves_history(provenance, false),
-                without_layers,
-                "{provenance:?} without inherited layers"
-            );
-            assert_eq!(
-                provenance_proves_history(provenance, true),
-                with_layers,
-                "{provenance:?} with inherited layers"
+                provenance_proves_history(provenance),
+                proves,
+                "{provenance:?}"
             );
         }
     }
 
     /// #3766: a parent chain proves a child's inherited history only from a
     /// parent index that proves its own, except at fork version zero, where
-    /// there is none to prove. A branch's own rows prove its history only when
-    /// it inherits no layers.
+    /// there is none to prove.
     #[test]
-    fn parent_chain_and_own_rows_provenance_truth_table() {
+    fn parent_chain_provenance_truth_table() {
         use TimelineProvenance::{
             Birth, CheckpointGroup, LegacyRows, OwnRows, ParentChain, UnverifiedFork,
         };
@@ -1322,8 +1307,43 @@ mod tests {
                 "{parent:?} at fork version zero"
             );
         }
-        assert_eq!(own_rows_provenance(false), OwnRows);
-        assert_eq!(own_rows_provenance(true), UnverifiedFork);
+    }
+
+    /// #3790: rows that hold a branch's whole history complete its index and
+    /// name the rows as its source, whatever proved it before; a row that
+    /// contradicts a held entry leaves it unproven.
+    #[test]
+    fn complete_from_all_rows_names_the_rows_or_leaves_a_contradiction_unproven() {
+        let through = CommitVersion::new(9);
+        for provenance in [
+            None,
+            Some(TimelineProvenance::UnverifiedFork),
+            Some(TimelineProvenance::ParentChain),
+            Some(TimelineProvenance::CheckpointGroup { through }),
+        ] {
+            let index = RetainedCommitTimeline::new();
+            index.observe(CommitVersion::new(3), Timestamp::from_micros(30));
+            if let Some(provenance) = provenance {
+                index.seed_from_scan(&[entry(3, 30)], provenance);
+            }
+            index.complete_from_all_rows(&[entry(1, 10), entry(3, 30)]);
+            assert_eq!(
+                index.provenance(),
+                Some(TimelineProvenance::OwnRows),
+                "{provenance:?}"
+            );
+            assert_eq!(
+                index.materialized_entries(None),
+                Some(vec![entry(1, 10), entry(3, 30)]),
+                "{provenance:?}"
+            );
+        }
+
+        let contradicted = RetainedCommitTimeline::new();
+        contradicted.seed_from_scan(&[entry(3, 31)], TimelineProvenance::UnverifiedFork);
+        contradicted.complete_from_all_rows(&[entry(3, 30)]);
+        assert!(!contradicted.is_complete());
+        assert_eq!(contradicted.provenance(), None);
     }
 
     /// #3766: a complete fork child's index takes in the parent-chain entries

@@ -567,9 +567,9 @@ A timestamp or wall-clock instant before everything the branch's timeline holds 
 as before-the-first-commit (`OutsideCommitTimeline`) ONLY when that timeline proves where the
 branch began: no floor is published, and the index's provenance proves the branch's history
 (DUR-020, `provenance_proves_history`): a complete index not labelled `UnverifiedFork`, or an
-unproven one on a branch with no inherited layers, whose own rows then answer. Otherwise the
+unproven one, which leaves the lookup to the branch's rows, own and inherited (#3790). Otherwise the
 refusal MUST stay the retention variant: pruning can shed the earliest commits' stamps, and a
-fork child's own-row rebuild leaves its inherited history out, so "nothing earlier exists" is
+fork child's index labelled `UnverifiedFork` leaves its inherited history out, so "nothing earlier exists" is
 unprovable (#3588, #3766). An instant after the latest commit names that edge regardless.
 A fork child inherits its source's floor AND the timestamp coverage that attests it
 (`BranchLocalState::inherit_retained_history`, `branch/state/fork.rs`, at every fork path).
@@ -1993,8 +1993,8 @@ it: rows recover from durable tables while their WAL records shed, and a checkpo
 timeline groups cover only their own watermark. The rows still carry each commit's
 (version→timestamp) stamp, so recovery completes the timeline from them (DUR-020, #3798);
 what sheds with the WAL is only the wall-clock instant. A fork child's inherited part comes
-from its parent chain instead, and a child whose parent no longer reaches its inherited layers
-refuses those reads (#3790). Operations anchored
+from its parent chain instead; a child no parent chain covers reads it from the rows its
+inherited layers serve, each capped at its layer's fork version (#3790). Operations anchored
 on CONTENT (fork-current above all) MUST resolve from row-source facts
 (`max_commit_version` across active/frozen/owned/inherited), never from timeline bounds
 (#2852: the timeline-based resolution silently forked an EMPTY child over a populated
@@ -2027,9 +2027,9 @@ direction control. Availability leg: `bounded_prefix` clamp + the tip guard in
 `bound_above_tip_serves_the_clamped_prefix` is the truth table), the post-seed
 re-consults in `timeline_view_or_index` / `timeline_version_at_or_before` /
 `timeline_timestamp_for_version` (`api/runtime/data.rs`) over
-`timeline_view_from_read_view`, which rebuilds from `BranchReadView::own_commit_timestamps`
-(`branch/read.rs`, the branch's own active/frozen/owned rows — inherited layers excluded,
-they are the parent chain's to seed), and the COMBINE-arm
+`timeline_view_from_read_view`, which rebuilds from `BranchReadView::commit_timestamps`
+(`branch/read.rs`: the branch's own active/frozen/owned rows, and each inherited layer's rows
+at or below its fork version, #3790), and the COMBINE-arm
 `seed_branch_timeline_from_groups` re-seed (`lifecycle/recovery.rs`);
 `fork_at_version_inside_surviving_timeline_coverage_succeeds_after_lossy_crash`
 (api/tests/branch.rs) pins the end-to-end choreography: a version whose WAL record shed
@@ -2491,13 +2491,14 @@ records the source that proved it (`TimelineProvenance`):
   its watermark.
 - `ParentChain`: seeded from the parent at the fork version, where the parent's index proves
   its own history.
-- `OwnRows`: the own rows of a branch with no inherited layers.
+- `OwnRows`: the branch's rows, its own and those its inherited layers serve up to each
+  layer's fork version (#3790), which hold its whole history.
 - `LegacyRows`: a scan of the legacy timeline-row space, which W3.1c stopped writing, so it
   proves no history since.
 - `UnverifiedFork` (#3766): a fork child's index that nothing shows to hold the history it
-  inherited. It was seeded from a parent chain that does not prove its own, rebuilt from the
-  rows of a branch with inherited layers, or completed in a way recovery could not check
-  against the parent chain. Its entries still serve reads.
+  inherited. It was seeded from a parent chain that does not prove its own, or it is a
+  layer-less child's checkpoint group that recovery could not check against the parent
+  chain. Its entries still serve reads.
 
 After WAL replay:
 - **Every parentless branch** completes from its own rows above `rows_fill_floor` (the group's
@@ -2505,7 +2506,7 @@ After WAL replay:
   group, and a lossy crash can shed a commit from the WAL while its table survives (#3798).
 - **Then each fork child settles once its parent has** (#3766): a parentless parent after the
   step above, a forked parent once it settled. A parent that settled without completing offers
-  no chain, so its children take the remainder too. Provenance is not durable, so every child
+  no chain. Provenance is not durable, so every child
   is checked, including one a checkpoint group or a replayed fork already completed; that
   group may have been saved while the child lacked its inherited history.
   - A child nothing completed seeds from the parent chain, then fills from its own rows.
@@ -2527,25 +2528,38 @@ After WAL replay:
   - pruning after the fork can leave the parent's timeline sparse between its group's
     watermark and its floor, while the child's floor is lower.
 
-  Such a child takes the legacy-scan remainder, which refuses its pre-fork reads (#3790). Each
-  child is settled once, so a child whose own rows refuse the fill is not re-seeded, and a
-  chain of n forks completes within n passes. Settling relabels a forked parent, so the
-  guard reads the watermark its checkpoint group proved before any child settled.
-- **The remainder** completes a child nothing completed from a legacy scan and its own rows,
-  which hold none of the history a child inherits through layers: such a child ends
-  `UnverifiedFork`, while a layer-less (eager) child, whose rows hold all of it, keeps the
-  rows' label. A completed child whose parent never settled (a deleted parent) fills from its
-  rows and ends `UnverifiedFork`, unless it forked at version zero.
+  Such a child completes without a chain (below). Each child is settled once, so a child
+  whose own rows refuse the fill is not re-seeded, and a chain of n forks completes within n
+  passes. Settling relabels a forked parent, so the guard reads the watermark its checkpoint
+  group proved before any child settled.
+- **A child no parent chain covers** (`complete_fork_child_without_chain`) settles that way
+  when its parent offers no chain, or a chain that does not prove its own history. A child
+  whose parent is gone (deleted) settles that way in the
+  same passes, so its own children settle on it. The remainder takes a child whose parent
+  never settles. A child nothing completed first takes a legacy scan.
+  - **With inherited layers** it completes from all its rows: its own from version zero, and
+    each inherited layer's up to its fork version (`commit_timestamps`, #3790). Every commit
+    writes a row, so they hold its whole history, and it ends `OwnRows`. It reads every table
+    it can see, which costs open time for such children until they materialize (#3816). The
+    rows are authoritative: one that contradicts a held entry, such as a stamp copied from a
+    parent whose rows refute it, leaves the index unproven. If a table cannot be read, the
+    child completes from its own rows alone and ends `UnverifiedFork`, so reads of its own
+    commits still resolve (R7).
+  - **Layer-less**, one nothing completed fills from all its own rows, which hold its whole
+    history. One a checkpoint group completed fills above the group's watermark and ends
+    `UnverifiedFork` unless it forked at version zero: its group may have been saved before
+    its copied rows reached its index, and proving it would mean reading all its tables at
+    every open.
+  - A settled child a contradiction left unproven stays so.
 
 A miss before everything a timeline holds names the branch's first commit
 (`timeline_proves_branch_birth`, `api/runtime/data.rs`) only when no retained-history floor is
 published and the index proves the branch's history (`provenance_proves_history`): a complete
-index does unless it is `UnverifiedFork`, and an unproven one leaves lookups to the branch's own
-rows, which prove it only without inherited layers. Otherwise the miss keeps the retryable
-retention refusal (#3766). The label is fixed when the index is built: a rebuild from own rows
-on a branch with inherited layers (`own_rows_provenance`) stays `UnverifiedFork` after those
-layers materialize, because the index still lacks their history, until a recovery checks it
-against the parent chain.
+index does unless it is `UnverifiedFork`, and an unproven one leaves lookups to a rebuild from
+the branch's rows, own and inherited, which holds it (#3790). Otherwise the miss keeps the
+retryable retention refusal (#3766). The label is fixed when the index is built: an
+`UnverifiedFork` index stays so after its layers materialize, because it still lacks their
+history, until a recovery checks it against the parent chain.
 
 A legacy-row scan is never a completion source for a parentless branch. A row that contradicts
 a held entry leaves the index unproven, and reads then resolve from the rows (R1); the
@@ -2557,7 +2571,11 @@ open goes ahead: a release open reads no table rows otherwise (degrade on loss, 
 
 The fill is bounded: owned tables whose commits all sit at or below the floor are not read.
 After a clean close whose checkpoint ran, a reopen reads no table rows. When checkpoints are
-deferred, or after a crash, every own table holding a commit above the floor is read.
+deferred, or after a crash, every own table holding a commit above the floor is read. A fork
+child with inherited layers that no parent chain covers also reads every table it can see, own
+and inherited, at every open until it materializes (#3790, #3816). That covers a child whose
+parent was deleted (its descendants then settle on its chain), a parent whose index is
+unproven, and a parent the coverage guard refuses, as after pruning past the child's floor.
 
 The premise is that a checkpoint group covers every commit of its branch at or below its
 watermark. Groups written by binaries without this fix can violate it, and those commits stay
@@ -2578,23 +2596,26 @@ fork child settles only once its parent is parentless or settled
 (`settle_fork_child_timeline`), that it fills from its own rows right after it is seeded, or
 first when it was already complete, and that a complete child gains `ParentChain` only through
 `adopt_parent_chain` with a parent chain that passed `parent_chain_covers_inherited`, fed the
-parent's pre-settle watermark and both creation points. Verify
-that the remainder (`ensure_branch_timeline_complete`) runs only for incomplete fork children,
-and labels `UnverifiedFork` every child with inherited layers it completes and every complete
-child that never settled. Verify that nothing before WAL replay completes a parentless branch
-from a legacy timeline-row scan, that every `seed_from_scan` caller names its true source (a
-seed from a parent chain through `parent_chain_provenance`, a rebuild from own rows through
-`own_rows_provenance`), and that `seed_branch_timeline_from_groups` passes the checkpoint
-watermark. Verify that `own_commit_timestamps_above` (`branch/read.rs`) skips only tables
+parent's pre-settle watermark and both creation points. Verify that a child no chain covers
+completes through `complete_fork_child_without_chain`, which reads its inherited layers'
+rows only when it has some, capped at each layer's fork version
+(`BranchReadView::inherited_commit_timestamps`), and that the read-time rebuild
+(`timeline_view_from_read_view`) reads the same rows. Verify that the remainder runs only
+for children that never settled, and that the legacy scan (`ensure_branch_timeline_complete`)
+runs only for a child nothing completed. Verify that nothing before WAL replay completes a
+parentless branch from a legacy timeline-row scan, that every `seed_from_scan` caller names
+its true source (a seed from a parent chain through `parent_chain_provenance`), and that
+`seed_branch_timeline_from_groups` passes the checkpoint watermark. Verify that `own_commit_timestamps_above` (`branch/read.rs`) skips only tables
 whose commit range lies at or below the floor.
 
 Truth tables: `rows_fill_floor_truth_table`, `merge_row_facts_truth_table`, the
-`complete_from_rows_*` tests, `provenance_proves_history_truth_table`,
-`parent_chain_and_own_rows_provenance_truth_table`,
+`complete_from_rows_*` tests, `complete_from_all_rows_names_the_rows_or_leaves_a_contradiction_unproven`,
+`provenance_proves_history_truth_table`, `parent_chain_provenance_truth_table`,
 `adopt_parent_chain_takes_in_missing_history_or_marks_the_index_unverified` and
 `wall_clock_refuses_every_target_whose_search_reaches_an_undated_entry` (`timeline_index.rs`);
 `parent_chain_covers_inherited_truth_table` (`lifecycle/durable/bootstrap.rs`);
-`branch_read_view_own_commit_timestamps_above_keep_only_commits_above_the_floor` and
+`branch_read_view_own_commit_timestamps_above_keep_only_commits_above_the_floor`,
+`branch_read_view_commit_timestamps_take_each_inherited_layer_up_to_its_fork` and
 `inherited_max_commit_version_caps_straddle_layers_at_their_fork` (`branch/tests/read_view.rs`).
 
 End to end (`api/tests/read.rs`):
@@ -2602,15 +2623,17 @@ End to end (`api/tests/read.rs`):
 - `test_a_crash_after_a_queued_flush_keeps_uncheckpointed_history_on_the_timeline`
 - `test_a_wall_clock_read_among_commits_recovered_from_rows_refuses`
 
-Fork children (#3766):
+Fork children (#3766, #3790):
 - recovery's settling and remainder, at the catalog (`lifecycle/tests/branch_lifecycle/fork.rs`):
   - `test_recovery_checks_each_fork_child_against_its_parent`;
-  - `test_recovery_leaves_the_children_of_a_deleted_parent_unverified`;
-  - `test_recovery_leaves_the_children_of_an_unproven_parent_unverified`;
+  - `test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows`;
+  - `test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows`;
+  - `test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_its_rows`;
   - `test_recovery_seeds_a_child_from_a_pruned_parent_its_group_still_proves`;
   - `test_recovery_checks_a_fork_child_only_against_its_source_generation`;
   - `test_recovery_keeps_an_empty_fork_of_a_deleted_parent_proven`;
 - end to end (`api/tests/branch.rs`):
+  `test_a_fork_child_rebuilt_from_its_rows_reads_its_inherited_history`,
   `test_a_fork_child_missing_its_inherited_history_never_names_its_first_commit`,
   `test_recovery_restores_inherited_history_a_checkpoint_saved_without_it`, and
   `a_fork_child_of_a_deleted_parent_reopens_with_a_complete_timeline`;
@@ -2622,8 +2645,9 @@ Fork children (#3766):
 The whole-DB simulation contracts in `testkit/simulation/whole_db/recovery_pins.rs` are the
 volume lane: `flushed_commits_stay_on_a_single_branch_timeline_across_a_crash`,
 `a_lossy_crash_keeps_a_flushed_branch_on_its_timeline`,
-`a_fork_child_reads_inherited_history_by_time_after_a_crash` and
-`a_fork_child_reads_its_own_copy_of_history_its_parent_lost`.
+`a_fork_child_reads_inherited_history_by_time_after_a_crash`,
+`a_fork_child_reads_its_own_copy_of_history_its_parent_lost` and
+`a_fork_child_of_a_deleted_parent_reads_inherited_history_after_a_reopen`.
 
 ## How to Use This Catalog
 

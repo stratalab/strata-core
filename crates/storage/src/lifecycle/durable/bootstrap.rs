@@ -3307,7 +3307,8 @@ fn install_non_seeded_checkpoint_state(
 }
 
 /// W3.1c invariant: every branch leaves recovery with a complete
-/// retained-timeline index. Runs once WAL replay has re-observed the commits
+/// retained-timeline index, unless its rows contradict it or cannot be read
+/// (R1, R7), and then its reads resolve from its rows. Runs once WAL replay has re-observed the commits
 /// it replays, after `rebuild_fork_snapshot_rows`. Parentless branches
 /// complete first, from their own rows (D2-A, #3798). Forked branches then
 /// derive their pre-fork coverage from their parents' completed indexes
@@ -3404,10 +3405,11 @@ fn recovered_timestamp_coverage(
 /// #3766: a child settles once its parent has: a parentless parent completed
 /// before this pass, a forked parent once it settled
 /// (`settle_fork_child_timeline`). A parent that settled without completing
-/// offers no chain, so its children take the fallback too. Every child is
-/// checked, including one a checkpoint group or a replayed fork already
-/// completed, because provenance is not durable. The remainder takes the
-/// rest.
+/// offers no chain. Every child is checked, including one a checkpoint group
+/// or a replayed fork already completed, because provenance is not durable.
+/// #3790: a child whose parent is gone (deleted) settles without a chain in
+/// the same passes, so its own children can settle on it. The remainder
+/// takes a child whose parent never settles.
 fn seed_forked_branch_timelines_from_parents(
     branch_catalog: &LifecycleBranchCatalog,
 ) -> LifecycleResult<()> {
@@ -3445,12 +3447,19 @@ fn seed_forked_branch_timelines_from_parents(
             if settled[index] {
                 continue;
             }
-            let Some(&at) = position
-                .get(&parent.source_branch_id())
-                .filter(|&&at| descriptors[at].parent().is_none() || settled[at])
-            else {
+            let Some(&at) = position.get(&parent.source_branch_id()) else {
+                // The parent is gone: nothing will offer a chain.
+                let Ok(branch) = branch_catalog.branch_state(descriptor.branch_id()) else {
+                    continue;
+                };
+                settled[index] = true;
+                progressed = true;
+                complete_fork_child_without_chain(branch, parent.fork_version())?;
                 continue;
             };
+            if descriptors[at].parent().is_some() && !settled[at] {
+                continue;
+            }
             let (Ok(branch), Ok(parent_state)) = (
                 branch_catalog.branch_state(descriptor.branch_id()),
                 branch_catalog.branch_state(parent.source_branch_id()),
@@ -3474,34 +3483,49 @@ fn seed_forked_branch_timelines_from_parents(
             break;
         }
     }
-    // Corruption-guard remainder: a child nothing completed (its parent gone
-    // or unproven, or a parent chain that does not cover it) falls back to its
-    // own scan, as pre-fork-aware recovery did, then its own rows. Those hold
-    // none of the history a child inherits through layers. A complete child
-    // whose parent never settled (a deleted parent) keeps its entries, but
-    // nothing checked them, so it proves nothing unless it inherited nothing.
+    // Remainder: a child whose parent never settled (a parent whose state
+    // could not be read, or a cycle of re-created parents) completes without
+    // a parent chain. A settled child a contradiction left unproven stays so,
+    // and its reads resolve from its rows.
     for (index, descriptor) in descriptors.iter().enumerate() {
         let Some(parent) = descriptor.parent() else {
             continue;
         };
-        let branch = branch_catalog.branch_state(descriptor.branch_id())?;
-        let timeline = branch.retained_timeline();
-        if !timeline.is_complete() {
-            crate::lifecycle::recovery::ensure_branch_timeline_complete(branch)?;
-            crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
-            if branch.inherited_layer_count() > 0 {
-                timeline.adopt_parent_chain(
-                    &[],
-                    crate::timeline_index::TimelineProvenance::UnverifiedFork,
-                );
-            }
-        } else if !settled[index] {
-            crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
-            timeline.adopt_parent_chain(
-                &[],
-                crate::timeline_index::parent_chain_provenance(None, parent.fork_version()),
-            );
+        if !settled[index] {
+            let branch = branch_catalog.branch_state(descriptor.branch_id())?;
+            complete_fork_child_without_chain(branch, parent.fork_version())?;
         }
+    }
+    Ok(())
+}
+
+/// #3790: complete a fork child that no parent chain covers. One with
+/// inherited layers completes from all its rows, own and inherited, which hold
+/// its whole history (`complete_branch_timeline_from_all_rows`), so it proves
+/// it. A layer-less child's own rows hold its history too:
+/// - one nothing completed takes a legacy scan, then all its own rows;
+/// - one already complete (from a checkpoint group or an in-process seed)
+///   fills above the group's watermark, and proves nothing (`UnverifiedFork`)
+///   unless it forked at version zero. Its group may have been saved before
+///   its copied rows reached its index, and proving it would mean reading all
+///   its tables at every open (#3766).
+fn complete_fork_child_without_chain(
+    branch: &crate::branch::state::BranchLocalState,
+    fork_version: CommitVersion,
+) -> LifecycleResult<()> {
+    let timeline = branch.retained_timeline();
+    let was_complete = timeline.is_complete();
+    // A no-op for an index already complete.
+    crate::lifecycle::recovery::ensure_branch_timeline_complete(branch)?;
+    if branch.inherited_layer_count() > 0 {
+        return crate::lifecycle::recovery::complete_branch_timeline_from_all_rows(branch);
+    }
+    crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
+    if was_complete {
+        timeline.adopt_parent_chain(
+            &[],
+            crate::timeline_index::parent_chain_provenance(None, fork_version),
+        );
     }
     Ok(())
 }
@@ -3522,13 +3546,13 @@ struct ForkLink {
 /// (`parent_chain_provenance`).
 ///
 /// A child a checkpoint group or a replayed fork completed may lack that
-/// history: the group was saved from whatever the index held, perhaps a
-/// rebuild from the child's own rows. It fills from its rows above the
-/// group's watermark while the index still names it, then takes in the parent
-/// chain (`adopt_parent_chain`). With no chain to check it against, it proves
-/// nothing (`UnverifiedFork`) unless it inherited nothing. A child nothing
-/// completed seeds from the chain, then fills from its own rows, or is left to
-/// the remainder.
+/// history: the group was saved from whatever the index held, perhaps an index
+/// an older binary built from the child's own rows. It fills from its rows
+/// above the group's watermark while the index still names it, then takes in
+/// the parent chain (`adopt_parent_chain`). A child nothing completed seeds
+/// from the chain, then fills from its own rows. With no chain to check it
+/// against, or one that proves nothing, a child completes without one
+/// (`complete_fork_child_without_chain`).
 fn settle_fork_child_timeline(
     branch: &crate::branch::state::BranchLocalState,
     parent: &crate::branch::state::BranchLocalState,
@@ -3549,14 +3573,22 @@ fn settle_fork_child_timeline(
                 child_created_at: link.child_created_at,
             })
         });
-    let parent_provenance = chain.as_ref().and(parent_timeline.provenance());
-    let provenance =
-        crate::timeline_index::parent_chain_provenance(parent_provenance, link.fork_version);
+    let Some(entries) = chain else {
+        return complete_fork_child_without_chain(branch, link.fork_version);
+    };
+    let provenance = crate::timeline_index::parent_chain_provenance(
+        parent_timeline.provenance(),
+        link.fork_version,
+    );
+    // A chain that does not prove its own history proves nothing for the
+    // child, which completes as if it had none (#3790).
+    if provenance == crate::timeline_index::TimelineProvenance::UnverifiedFork {
+        return complete_fork_child_without_chain(branch, link.fork_version);
+    }
     if timeline.is_complete() {
         crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
-        // With no chain there is nothing to take in, only the label.
-        timeline.adopt_parent_chain(chain.as_deref().unwrap_or(&[]), provenance);
-    } else if let Some(entries) = chain {
+        timeline.adopt_parent_chain(&entries, provenance);
+    } else {
         timeline.seed_from_scan(&entries, provenance);
         if timeline.is_complete() {
             crate::lifecycle::recovery::complete_branch_timeline_from_rows(branch)?;
@@ -3600,8 +3632,8 @@ struct ParentChainCoverage {
 /// Rows keep every version above the floor, and a group holds every commit at
 /// or below its watermark, so nothing else leaves a gap. Seeding a child the
 /// parent does not cover would claim coverage the child's rows contradict, and
-/// a read by time would answer stale. The child takes the remainder's refusal
-/// instead (#3790 owns making that history readable). A child without
+/// a read by time would answer stale. The child completes without a chain
+/// instead, from its own and inherited rows (#3790). A child without
 /// inherited layers owns copies of its pre-fork rows, which its own-row fill
 /// adds.
 ///
