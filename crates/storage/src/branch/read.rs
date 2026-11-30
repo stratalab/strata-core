@@ -857,10 +857,10 @@ fn compute_straddle_read_view_summary(
 /// keeping the first timestamp seen for a version (all rows of one commit carry
 /// the same stamp; `CommitVersion::ZERO` is reserved and never a real commit).
 /// Only versions above `floor` are kept (#3798).
-/// Rows carrying a foreign `branch_id` are skipped — the reconstruction is the
-/// branch's OWN timeline, and a materialized owned table holds only this
-/// branch's rows, but the guard mirrors the elided `from_rows` scan it replaces
-/// and keeps a stray COW row from forging a spurious version.
+/// Rows carrying a `branch_id` other than the table owner's are skipped (the
+/// branch's own, or an inherited layer's source, #3790). A table holds only
+/// its owner's rows, but the guard mirrors the elided `from_rows` scan it
+/// replaces and keeps a stray COW row from forging a spurious version.
 fn record_own_commit_stamp(
     stamps: &mut BTreeMap<CommitVersion, Timestamp>,
     branch_id: BranchId,
@@ -1281,6 +1281,51 @@ impl BranchReadView {
         &self,
     ) -> BranchRuntimeResult<BTreeMap<CommitVersion, Timestamp>> {
         self.own_commit_timestamps_above(CommitVersion::ZERO)
+    }
+
+    /// #3790: the branch's whole history: its own commit stamps and those its
+    /// inherited layers serve (`inherited_commit_timestamps`).
+    pub(crate) fn commit_timestamps(
+        &self,
+    ) -> BranchRuntimeResult<BTreeMap<CommitVersion, Timestamp>> {
+        let mut stamps = self.own_commit_timestamps()?;
+        for (version, timestamp) in self.inherited_commit_timestamps()? {
+            stamps.entry(version).or_insert(timestamp);
+        }
+        Ok(stamps)
+    }
+
+    /// #3790: the commit stamps the branch's inherited layers serve: each
+    /// layer's rows at or below its fork version, since a straddle table's
+    /// later rows are not the branch's. A materialized layer's rows are the
+    /// branch's own now, and `own_commit_timestamps` reads them. Every commit
+    /// writes at least one row, so the two together hold every commit of the
+    /// branch's history above its floor, as #3519 argues for own rows.
+    pub(crate) fn inherited_commit_timestamps(
+        &self,
+    ) -> BranchRuntimeResult<BTreeMap<CommitVersion, Timestamp>> {
+        let mut stamps: BTreeMap<CommitVersion, Timestamp> = BTreeMap::new();
+        for layer in self
+            .inherited_layers
+            .iter()
+            .filter(|layer| layer.status() != InheritedLayerStatus::Materialized)
+        {
+            let fork_version = layer.fork_version();
+            for table in layer.owned_levels().iter().flatten() {
+                try_for_each_reader_row(table.reader(), |row| {
+                    if row.commit_version() <= fork_version {
+                        record_own_commit_stamp(
+                            &mut stamps,
+                            layer.source_branch_id(),
+                            CommitVersion::ZERO,
+                            row,
+                        );
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(stamps)
     }
 
     /// D2-A (#3798): `own_commit_timestamps` restricted to versions above

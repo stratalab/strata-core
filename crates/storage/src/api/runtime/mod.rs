@@ -3479,7 +3479,8 @@ impl<'a> StorageRuntime<'a> {
 
     /// #3766: empties the branch's index and withdraws its claim, the state
     /// recovery leaves a reopened fork child in before its parent chain seeds
-    /// it. The next timestamp read rebuilds it from the branch's own rows.
+    /// it. The next timestamp read rebuilds it from the branch's rows, own and
+    /// inherited (#3790).
     #[cfg(all(test, feature = "localfs"))]
     pub(crate) fn reset_retained_timeline_for_test(
         &self,
@@ -3487,6 +3488,34 @@ impl<'a> StorageRuntime<'a> {
     ) -> StorageApiResult<()> {
         self.with_branch_state_for_test(branch_id, |state| {
             state.retained_timeline().reset_for_test();
+        })
+    }
+
+    /// #3766: replaces the branch's index with one built from its own rows
+    /// alone and labelled `UnverifiedFork`, as an older binary built a fork
+    /// child's index: none of the history the child inherited.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn rebuild_retained_timeline_from_own_rows_for_test(
+        &self,
+        branch_id: BranchId,
+    ) -> StorageApiResult<()> {
+        self.with_branch_state_for_test(branch_id, |state| {
+            let entries = state
+                .capture_read_view()
+                .expect("read view")
+                .own_commit_timestamps()
+                .expect("own stamps")
+                .into_iter()
+                .map(|(version, timestamp)| {
+                    crate::timeline_index::RetainedTimelineEntry::new(version, timestamp)
+                })
+                .collect::<Vec<_>>();
+            let index = state.retained_timeline();
+            index.reset_for_test();
+            index.seed_from_scan(
+                &entries,
+                crate::timeline_index::TimelineProvenance::UnverifiedFork,
+            );
         })
     }
 

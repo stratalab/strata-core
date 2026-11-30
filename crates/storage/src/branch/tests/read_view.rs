@@ -1710,6 +1710,93 @@ fn inherited_max_commit_version_caps_straddle_layers_at_their_fork() {
     );
 }
 
+/// #3790: the inherited layers serve every commit stamp at or below each
+/// layer's fork, and none past it; with the branch's own stamps that is its
+/// whole history.
+#[test]
+fn branch_read_view_commit_timestamps_take_each_inherited_layer_up_to_its_fork() {
+    let row = |source, key: &[u8], version| {
+        storage_row_with(
+            source,
+            key.to_vec(),
+            version,
+            version * 10,
+            Timestamp::EPOCH,
+            b"inherited".to_vec(),
+        )
+    };
+    let straddle_source = branch_id(0x78);
+    let straddle = branch_inherited_layer(
+        straddle_source,
+        CommitVersion::new(5),
+        InheritedLayerStatus::Active,
+        vec![vec![branch_owned_table(
+            straddle_source,
+            BranchLevel::ZERO,
+            "inherited-stamps-straddle",
+            vec![row(straddle_source, b"a", 3), row(straddle_source, b"b", 7)],
+        )]],
+    );
+    let plain_source = branch_id(0x79);
+    let plain = branch_inherited_layer(
+        plain_source,
+        CommitVersion::new(4),
+        InheritedLayerStatus::Active,
+        vec![vec![branch_owned_table(
+            plain_source,
+            BranchLevel::ZERO,
+            "inherited-stamps-plain",
+            vec![row(plain_source, b"c", 2), row(plain_source, b"d", 4)],
+        )]],
+    );
+    let materialized_source = branch_id(0x7B);
+    let materialized = branch_inherited_layer(
+        materialized_source,
+        CommitVersion::new(6),
+        InheritedLayerStatus::Materialized,
+        vec![vec![branch_owned_table(
+            materialized_source,
+            BranchLevel::ZERO,
+            "inherited-stamps-materialized",
+            vec![row(materialized_source, b"e", 6)],
+        )]],
+    );
+    let child = branch_id(0x7A);
+    let mut state = BranchLocalState::empty(child);
+    state
+        .attach_inherited_layers(vec![materialized, straddle, plain])
+        .expect("attach layers");
+    state
+        .append_committed_row(row(child, b"own", 8))
+        .expect("own commit");
+    let view = state.capture_read_view().expect("read view");
+    let stamps = |versions: &[u64]| {
+        versions
+            .iter()
+            .map(|version| {
+                (
+                    CommitVersion::new(*version),
+                    Timestamp::from_micros(version * 10),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        view.inherited_commit_timestamps()
+            .expect("inherited stamps"),
+        stamps(&[2, 3, 4]),
+        "the straddle row past the fork is not inherited, nor the materialized layer"
+    );
+    assert_eq!(
+        view.commit_timestamps().expect("all stamps"),
+        stamps(&[2, 3, 4, 8])
+    );
+    assert_eq!(
+        view.own_commit_timestamps().expect("own stamps"),
+        stamps(&[8])
+    );
+}
+
 #[test]
 fn branch_inherited_timestamp_scans_rewrite_source_keys_before_grouping() {
     let source = branch_id(63);

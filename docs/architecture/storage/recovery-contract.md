@@ -61,7 +61,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Data rows | Tables (manifests), checkpoint snapshot, WAL tail | Manifest install, snapshot install, replay | R1, R4 | #3793, #3800, #3809 |
 | Version clock | Rows, WAL, checkpoint, catalog anchors | Max of four terms (MVCC-008) | R5 | none |
 | Timestamp clock | Rows, WAL, checkpoint | Max of three terms (MVCC-007) | R5 | fixed by #3807 |
-| Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children | R1, R2 | #3766, #3790 |
+| Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790 |
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork | R3, R6 | #3795, #3801, #3806 |
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
 | Clear | Catalog `state_revision` only | Not read at recovery | R4 | #3793, #3809 |
@@ -107,7 +107,12 @@ Fixed by #3766 (DUR-020):
 - A miss before such a child's timeline keeps the retryable retention refusal
   instead of naming its first commit.
 
-Making those pre-fork reads answer is #3790's availability gap.
+Fixed by #3790 (DUR-020): a fork child no parent chain covers (a deleted
+parent, an unproven parent, or a chain the coverage guard refuses) completes
+from all its rows, its own and those its inherited layers serve up to each
+layer's fork version. So does the read-time rebuild. Those rows hold the
+child's whole history, so its pre-fork reads answer. The cost is reading the
+child's inherited tables at every open until it materializes (#3816).
 
 ### M2. Eager fork children have no durable state of their own (R3)
 
