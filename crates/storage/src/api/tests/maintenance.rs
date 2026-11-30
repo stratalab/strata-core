@@ -5717,11 +5717,12 @@ fn api_reopen_reclaims_timeline_segments_no_snapshot_references() {
 }
 
 /// #3643: a lost timeline segment is never read as a gap. Strict recovery
-/// refuses the open as corruption; lossy recovery opens degraded and refuses a
-/// timestamp read into the lost history instead of answering it.
+/// refuses the open as corruption. Lossy recovery opens degraded and rebuilds
+/// the timeline from the branch's rows, which carry every commit's stamp
+/// (#3798, DUR-020), so a timestamp read into that history answers exactly.
 #[cfg(feature = "localfs")]
 #[test]
-fn api_a_missing_timeline_segment_refuses_rather_than_resolves() {
+fn api_a_missing_timeline_segment_fails_strict_recovery_and_lossy_rebuilds_from_rows() {
     let root = temp_dir_for_api_test("timeline-missing");
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
     let mut runtime = open_timeline_runtime(
@@ -5768,8 +5769,13 @@ fn api_a_missing_timeline_segment_refuses_rather_than_resolves() {
             .health(),
         Some(RecoveryHealthSummary::Degraded)
     );
-    let refused = read_history_at(&lossy, 25).expect_err("lost history is refused");
-    assert_eq!(refused.class(), StorageApiErrorClass::HistoryUnavailable);
+    for (micros, expected) in [(15, b"v0"), (25, b"v1"), (50, b"v4")] {
+        assert_eq!(
+            read_history_at(&lossy, micros).expect("history rebuilt from rows"),
+            expected,
+            "as of {micros}"
+        );
+    }
 }
 
 /// #3643: a corrupt segment is refused like a missing one — its reference's

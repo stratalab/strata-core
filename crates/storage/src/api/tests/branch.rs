@@ -2885,13 +2885,18 @@ fn fork_current_captures_content_that_outlives_timeline_coverage() {
 }
 
 /// #2852's availability leg (#2853): after a lossy crash, flush-published
-/// content legally outlives timeline coverage (index tip < content watermark).
-/// The retained timeline must then SHRINK to the index's provable prefix — not
-/// vanish into the empty post-elision scan. A fork at a version the surviving
-/// timeline provably covers succeeds; a version past the tip (content present,
-/// mapping shed) keeps refusing.
+/// content outlives the WAL that recorded its commits. The retained timeline
+/// must not vanish into the empty post-elision scan. A fork at a version the
+/// checkpoint's timeline covers succeeds. So does one whose WAL record was
+/// shed: its rows survived in the flushed table and carry its stamp, and
+/// recovery completes the timeline from them (#3798, DUR-020). A version past
+/// the branch's content keeps refusing.
 #[cfg(feature = "localfs")]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one lossy-crash trajectory and its three fork outcomes"
+)]
 fn fork_at_version_inside_surviving_timeline_coverage_succeeds_after_lossy_crash() {
     use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
     use crate::testkit::FsModel;
@@ -2982,18 +2987,101 @@ fn fork_at_version_inside_surviving_timeline_coverage_succeeds_after_lossy_crash
         "post-fork-version content must not leak into the child",
     );
 
-    // Past the tip: the content exists but its timeline mapping was shed —
-    // the refusal stays.
-    let error = runtime
+    // Its WAL record was shed, but its rows carry the stamp: it forks too.
+    let shed_child = branch_with(0x85);
+    let outcome = runtime
         .branch(&branch_request(
-            branch_with(0x85),
+            shed_child,
             BranchAction::ForkAtVersion {
                 source: branch(),
                 version: shed_version,
             },
         ))
-        .expect_err("a shed-coverage version keeps refusing");
+        .expect("fork at a version whose rows survived the crash");
+    assert_eq!(outcome.fork_version(), Some(shed_version));
+    assert_eq!(
+        read_value(&runtime, shed_child, b"late-b"),
+        Some(b"2".to_vec()),
+        "the fork serves the flushed content at its version",
+    );
+
+    // Past the branch's content: no commit to fork at, so the refusal stays.
+    let error = runtime
+        .branch(&branch_request(
+            branch_with(0x86),
+            BranchAction::ForkAtVersion {
+                source: branch(),
+                version: CommitVersion::new(shed_version.as_u64() + 1),
+            },
+        ))
+        .expect_err("a version past the content keeps refusing");
     assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
+}
+
+/// #3798: a fork child its parent chain cannot seed (here its parent was
+/// deleted) still leaves recovery with a complete timeline holding its own
+/// commits, through the remainder fallback and its own rows.
+#[cfg(feature = "localfs")]
+#[test]
+fn a_fork_child_of_a_deleted_parent_reopens_with_a_complete_timeline() {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+
+    let root = temp_dir_for_api_test("fork-child-of-deleted-parent-timeline");
+    let backend = StorageBackend::local_fs(root);
+    let open = || {
+        StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                .with_maintenance_scheduling_policy(
+                    crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+                ),
+            &backend,
+        )
+    };
+    let parent = branch_with(0x87);
+    let child = branch_with(0x88);
+    let own = {
+        let mut runtime = open().expect("durable open").into_runtime();
+        runtime
+            .branch(&create_request(parent))
+            .expect("create parent");
+        put_at(&mut runtime, parent, b"inherited", b"p", 10);
+        runtime
+            .enqueue_maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Flush,
+                MaintenanceScope::Branch(parent),
+            ))
+            .expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain flush");
+        runtime
+            .branch(&branch_request(
+                child,
+                BranchAction::ForkCurrent { source: parent },
+            ))
+            .expect("fork the flushed parent");
+        let own = put_at(&mut runtime, child, b"own", b"c", 20);
+        runtime
+            .branch(&branch_request(parent, BranchAction::Delete))
+            .expect("delete the parent of a copy-on-write child");
+        // Dropped without a close: a crash.
+        own
+    };
+
+    let runtime =
+        reopen_after_drop(|| open().map(StorageOpenOutcome::into_runtime)).expect("reopen");
+    assert!(
+        runtime
+            .retained_timeline_complete_for_test(child)
+            .expect("timeline state"),
+        "the child leaves recovery with a complete timeline",
+    );
+    let looked_up = runtime
+        .lookup_timestamp_for_version(VersionLookupRequest::new(child, own.commit_version()))
+        .expect("the child's own commit is on its timeline");
+    assert_eq!(looked_up.timestamp(), own.commit_timestamp());
+    assert_eq!(
+        read_value(&runtime, child, b"inherited"),
+        Some(b"p".to_vec())
+    );
 }
 
 /// #2852 direction control: the #2521 legitimate-empty-fork case — a source

@@ -856,6 +856,7 @@ fn compute_straddle_read_view_summary(
 /// #3519: fold one data row's commit stamp into the version→timestamp map,
 /// keeping the first timestamp seen for a version (all rows of one commit carry
 /// the same stamp; `CommitVersion::ZERO` is reserved and never a real commit).
+/// Only versions above `floor` are kept (#3798).
 /// Rows carrying a foreign `branch_id` are skipped — the reconstruction is the
 /// branch's OWN timeline, and a materialized owned table holds only this
 /// branch's rows, but the guard mirrors the elided `from_rows` scan it replaces
@@ -863,13 +864,15 @@ fn compute_straddle_read_view_summary(
 fn record_own_commit_stamp(
     stamps: &mut BTreeMap<CommitVersion, Timestamp>,
     branch_id: BranchId,
+    floor: CommitVersion,
     row: &TableRow,
 ) {
     if row.row().physical_key().branch_id() != branch_id {
         return;
     }
     let version = row.commit_version();
-    if version != CommitVersion::ZERO {
+    // Above `floor` also excludes the reserved `CommitVersion::ZERO`.
+    if version > floor {
         stamps
             .entry(version)
             .or_insert_with(|| row.commit_timestamp());
@@ -1266,9 +1269,8 @@ impl BranchReadView {
     /// (active + frozen + owned tables). W3.1c elided the `COMMIT_TIMELINE`
     /// rows, so a commit's `(version, timestamp)` fact now survives durably
     /// only on the data rows it wrote and in a checkpoint's timeline group. A
-    /// branch that was flushed but never checkpointed loses the group (close
-    /// always defers the checkpoint while a non-seeded branch exists), and the
-    /// old timeline-space scan then finds nothing — so this reconstructs the
+    /// branch flushed since its last checkpoint has commits no group holds,
+    /// and the old timeline-space scan then finds nothing — so this reconstructs the
     /// facts from the data rows, which is exact for the branch's own retained
     /// history: every commit writes at least one row carrying its stamp, and
     /// the `BTreeMap` collapses the per-commit row fan-out by version. Inherited
@@ -1278,20 +1280,34 @@ impl BranchReadView {
     pub(crate) fn own_commit_timestamps(
         &self,
     ) -> BranchRuntimeResult<BTreeMap<CommitVersion, Timestamp>> {
+        self.own_commit_timestamps_above(CommitVersion::ZERO)
+    }
+
+    /// D2-A (#3798): `own_commit_timestamps` restricted to versions above
+    /// `floor`. Recovery fills a timeline only above the version its
+    /// checkpoint group proves, so an owned table whose commits all sit at or
+    /// below `floor` is skipped unread: a clean reopen reads no table rows.
+    pub(crate) fn own_commit_timestamps_above(
+        &self,
+        floor: CommitVersion,
+    ) -> BranchRuntimeResult<BTreeMap<CommitVersion, Timestamp>> {
         let mut stamps: BTreeMap<CommitVersion, Timestamp> = BTreeMap::new();
         let branch_id = self.branch_id;
         let active = self.pinned_active();
         for row in active.iter() {
-            record_own_commit_stamp(&mut stamps, branch_id, &row);
+            record_own_commit_stamp(&mut stamps, branch_id, floor, &row);
         }
         for table in &self.frozen {
             for row in table.iter() {
-                record_own_commit_stamp(&mut stamps, branch_id, &row);
+                record_own_commit_stamp(&mut stamps, branch_id, floor, &row);
             }
         }
         for table in self.owned_levels.iter().flatten() {
+            if table.facts().commit_range().max() <= floor {
+                continue;
+            }
             try_for_each_reader_row(table.reader(), |row| {
-                record_own_commit_stamp(&mut stamps, branch_id, row);
+                record_own_commit_stamp(&mut stamps, branch_id, floor, row);
                 Ok(())
             })?;
         }

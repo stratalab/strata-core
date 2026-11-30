@@ -512,8 +512,9 @@ fn history_suggested_fix(code: &str) -> Option<&'static str> {
              `as_of_time` to read the latest state; a later time does not clamp to it."
         }
         "history_unavailable.engine.undated_history" => {
-            "Pass `as_of` set to a commit's `timestamp` instead; these commits predate wall-clock \
-             recording, so `as_of_time` cannot place them."
+            "Pass `as_of` set to a commit's `timestamp` instead; these commits have no recorded \
+             wall-clock time (they predate its recording, or a crash lost it), so `as_of_time` \
+             cannot place them."
         }
         _ => return None,
     })

@@ -852,8 +852,11 @@ pub(super) fn timeline_resolve_wall_clock(
         )),
         // As for a logical time on an empty branch (#3765).
         WallClockResolution::NoCommits => Err(unavailable("branch has no commits")),
-        WallClockResolution::InconsistentDating => Err(unavailable(
-            "branch timeline mixes dated and undated commits inconsistently",
+        // #3798: commits recovered from their rows carry no instant.
+        WallClockResolution::AmongUndatedCommits => Err(outside_timeline(
+            view.branch_id(),
+            CommitTimelineEdge::UndatedHistory,
+            "wall-clock instant falls among commits that record no wall-clock instant",
         )),
     }
 }
@@ -986,7 +989,7 @@ fn seed_retained_timeline(
             )
         })
         .collect::<Vec<_>>();
-    index.seed_from_scan(&entries);
+    index.seed_from_scan(&entries, crate::timeline_index::TimelineProvenance::OwnRows);
 }
 
 pub(super) fn timeline_view_from_read_view(
