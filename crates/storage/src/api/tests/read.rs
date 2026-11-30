@@ -2609,3 +2609,180 @@ fn test_a_crash_after_a_flush_keeps_the_flushed_commits_wall_clock_instant() {
     assert_eq!(resolved.version(), committed.commit_version());
     assert_eq!(resolved.committed_at(), instant);
 }
+
+/// #3798: a durable runtime whose queued maintenance runs only when the test
+/// drains it, so no background worker starts a task first (#3811).
+#[cfg(feature = "localfs")]
+fn open_inline(root: &std::path::Path) -> StorageApiResult<StorageRuntime<'static>> {
+    let backend: &'static StorageBackend =
+        crate::testkit::leak_static(StorageBackend::local_fs(root.to_path_buf()));
+    StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+            .with_maintenance_scheduling_policy(
+                crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            ),
+        backend,
+    )
+    .map(crate::api::StorageOpenOutcome::into_runtime)
+}
+
+/// #3798: queue one maintenance task and drain it. A queued flush on a
+/// single-branch runtime advances the saved flush watermark and reclaims the
+/// WAL below it, so the next open starts replay above the flushed commits.
+#[cfg(feature = "localfs")]
+fn run_queued(
+    runtime: &mut StorageRuntime<'static>,
+    task: crate::api::MaintenanceTask,
+    scope: crate::api::MaintenanceScope,
+) {
+    runtime
+        .enqueue_maintenance(&crate::api::MaintenanceRequest::new(task, scope))
+        .expect("enqueue maintenance");
+    runtime.drain_maintenance().expect("drain maintenance");
+}
+
+#[cfg(feature = "localfs")]
+fn value_at_version(runtime: &StorageRuntime<'static>, version: CommitVersion) -> Option<Vec<u8>> {
+    runtime
+        .read_point(&point_request(b"timed", ReadBound::AtVersion(version)))
+        .expect("exact-version read")
+        .row()
+        .map(|row| read_value(row).to_vec())
+}
+
+/// #3798: commits between the last checkpoint and a queued flush live only in
+/// the flushed table. The checkpoint's timeline group stops below them and WAL
+/// replay starts above them, so recovery used to leave them off a timeline it
+/// still marked complete: an as-of read among them answered from the last
+/// checkpointed commit, and their exact versions were refused. Recovery now
+/// completes the timeline from the branch's own rows.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_after_a_queued_flush_keeps_commits_above_the_checkpoint_on_the_timeline() {
+    use crate::api::{MaintenanceScope, MaintenanceTask};
+    let root = temp_dir_for_api_test("read-queued-flush-above-checkpoint");
+    let flushed = {
+        let mut runtime = open_inline(&root).expect("durable open");
+        commit_put(&mut runtime, b"timed", b"p1", 10);
+        commit_put(&mut runtime, b"timed", b"p2", 20);
+        run_queued(
+            &mut runtime,
+            MaintenanceTask::Checkpoint,
+            MaintenanceScope::Global,
+        );
+        let flushed = commit_put(&mut runtime, b"timed", b"p3", 30);
+        commit_put(&mut runtime, b"timed", b"p4", 40);
+        run_queued(
+            &mut runtime,
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        );
+        commit_put(&mut runtime, b"timed", b"p5", 50);
+        // Dropped without a close: a crash.
+        flushed
+    };
+    let runtime = reopen_after_drop(|| open_inline(&root)).expect("reopen");
+    for (micros, expected) in [(15, b"p1"), (35, b"p3"), (45, b"p4"), (50, b"p5")] {
+        assert_eq!(
+            value_at_timestamp(&runtime, micros),
+            Some(expected.to_vec()),
+            "as of {micros}"
+        );
+    }
+    assert_eq!(
+        value_at_version(&runtime, flushed.commit_version()),
+        Some(b"p3".to_vec()),
+        "a flushed commit's exact version is retained history",
+    );
+}
+
+/// #3798: with no checkpoint at all, a crash after a queued flush left the
+/// timeline empty while its rows came back from the table, so every as-of read
+/// of the flushed history was refused. A time before the first commit still
+/// names the edge it missed.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_after_a_queued_flush_keeps_uncheckpointed_history_on_the_timeline() {
+    use crate::api::{MaintenanceScope, MaintenanceTask};
+    let root = temp_dir_for_api_test("read-queued-flush-no-checkpoint");
+    let first = {
+        let mut runtime = open_inline(&root).expect("durable open");
+        let first = commit_put(&mut runtime, b"timed", b"p1", 10);
+        commit_put(&mut runtime, b"timed", b"p2", 20);
+        run_queued(
+            &mut runtime,
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        );
+        first
+    };
+    let runtime = reopen_after_drop(|| open_inline(&root)).expect("reopen");
+    assert_eq!(value_at_timestamp(&runtime, 15), Some(b"p1".to_vec()));
+    assert_eq!(value_at_timestamp(&runtime, 20), Some(b"p2".to_vec()));
+    assert_eq!(
+        value_at_version(&runtime, first.commit_version()),
+        Some(b"p1".to_vec())
+    );
+    let error = runtime
+        .read_point(&point_request(
+            b"timed",
+            ReadBound::AtTimestamp(Timestamp::from_micros(5)),
+        ))
+        .expect_err("before the first commit");
+    let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+        panic!("expected OutsideCommitTimeline, got {error:?}");
+    };
+    assert_eq!(edge, CommitTimelineEdge::BeforeFirstCommit);
+}
+
+/// #3798: a commit recovered only from its rows has no wall-clock instant
+/// (rows never carry one). A wall-clock read whose answer would include it
+/// refuses as undated history, rather than answering from the dated commit
+/// before it, and so does every later instant: its instant is unknown and the
+/// clock may have stepped back. Instants before it still resolve, and logical
+/// reads are untouched.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_wall_clock_read_among_commits_recovered_from_rows_refuses() {
+    use crate::api::{MaintenanceScope, MaintenanceTask};
+    let root = temp_dir_for_api_test("read-wall-clock-among-row-commits");
+    let base = 1_788_000_000_000_000;
+    let instant = |offset: u64| Timestamp::from_micros(base + offset);
+    let first = {
+        let mut runtime = open_inline(&root).expect("durable open");
+        let first = commit_put_with_committed_at(&mut runtime, b"timed", b"p0", 5, instant(5));
+        commit_put_with_committed_at(&mut runtime, b"timed", b"p1", 10, instant(10));
+        run_queued(
+            &mut runtime,
+            MaintenanceTask::Checkpoint,
+            MaintenanceScope::Global,
+        );
+        commit_put_with_committed_at(&mut runtime, b"timed", b"p2", 20, instant(20));
+        run_queued(
+            &mut runtime,
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        );
+        commit_put_with_committed_at(&mut runtime, b"timed", b"p3", 30, instant(30));
+        first
+    };
+    let runtime = reopen_after_drop(|| open_inline(&root)).expect("reopen");
+    assert_eq!(value_at_timestamp(&runtime, 20), Some(b"p2".to_vec()));
+    // Before p1 the search stops short of the undated p2.
+    for offset in [5, 7] {
+        let resolved = runtime
+            .resolve_wall_clock(WallClockLookupRequest::new(branch(), instant(offset)))
+            .expect("an instant whose answer excludes the undated commit resolves");
+        assert_eq!(resolved.version(), first.commit_version(), "at +{offset}");
+    }
+    // From p1 on, every answer would include p2, whose instant is unknown.
+    for offset in [10, 15, 20, 30, 40] {
+        let error = runtime
+            .resolve_wall_clock(WallClockLookupRequest::new(branch(), instant(offset)))
+            .expect_err("the answer depends on a commit with no instant");
+        let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+            panic!("expected OutsideCommitTimeline at +{offset}, got {error:?}");
+        };
+        assert_eq!(edge, CommitTimelineEdge::UndatedHistory, "at +{offset}");
+    }
+}

@@ -61,11 +61,11 @@ Scope: durable local mode. Cache mode has no recovery.
 | Data rows | Tables (manifests), checkpoint snapshot, WAL tail | Manifest install, snapshot install, replay | R1, R4 | #3793, #3800, #3809 |
 | Version clock | Rows, WAL, checkpoint, catalog anchors | Max of four terms (MVCC-008) | R5 | none |
 | Timestamp clock | Rows, WAL, checkpoint | Max of three terms (MVCC-007) | R5 | fixed by #3807 |
-| Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, parent chain for fork children, a legacy row scan | R1, R2 | #3766, #3790, #3798 |
+| Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children | R1, R2 | #3766, #3790 |
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork | R3, R6 | #3795, #3801, #3806 |
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
 | Clear | Catalog `state_revision` only | Not read at recovery | R4 | #3793, #3809 |
-| Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage | R1, R2 | #3798, #3804 |
+| Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage | R1, R2 | #3804 |
 | Table objects | Manifests and the release ledger | Mark, sweep, purge | R4 | #3805 |
 
 ## The three root mechanisms
@@ -78,9 +78,20 @@ commit writes those rows, so the scan finds nothing and still marks the index
 complete. Commits that live only in tables, with no checkpoint group and below
 `replay_start`, then drop off a timeline that claims to be whole:
 - An at-timestamp read answers from the commit before the gap: a stale value
-  (#3798, `pin_3798_*`).
+  (#3798).
 - An exact version is refused, or the timeline reads as empty (#3798's product
   route, seed 93).
+
+Fixed by #3798 (DUR-020):
+- After WAL replay each parentless branch completes from its own rows above
+  its checkpoint group's watermark.
+- Each fork child then seeds from its parent and fills from its own rows,
+  before its own children seed from it.
+- A child whose inherited layers reach past its parent's recovered history
+  is not seeded from the parent.
+- The index records which source proved it (`TimelineProvenance`).
+
+Groups written before the fix can still be missing commits (#3814).
 
 A fork child completed from its own rows, while its history is inherited, is
 the same defect on a child (#3766). Refusing its pre-fork reads honestly is
@@ -146,7 +157,10 @@ on the flush watermark.
   (`resolve_timestamp_to_commit_version` already does, inherited layers
   included). This closes M1 with no format change. Commits recovered only from
   rows have no `committed_at`, so a wall-clock lookup on them refuses; that is
-  honest, and it is the price.
+  honest, and it is the price. Because a clock can step back, nothing bounds
+  such a commit's instant. So any wall-clock read whose search reaches it
+  refuses, including reads at instants after later commits; only instants
+  before it resolve (DUR-020).
 - B: write timeline segments at every flush as well as at checkpoint. The index
   is then always covered, at the cost of a flush-path write and a larger change
   to the checkpoint-only segment lifecycle.
@@ -188,10 +202,11 @@ The code's order (`LifecycleRecoveryRuntime::recover`, then
    fence scan and tail repair, health, then the checkpoint-and-manifest
    combine with a timeline re-seed.
 3. Catalog replay, pending releases, then the non-seeded branches' manifests,
-   orphans, checkpoint rows, combine and timelines. Parentless branches
-   complete their timelines here (M1's site).
+   orphans, checkpoint rows, combine and timeline groups.
 4. WAL replay, ending with clock restoration.
-5. Fork rebuild, then fork timeline completion.
+5. Fork rebuild, then timeline completion: parentless branches from their own
+   rows (M1's site, #3798), then fork children from their parents and their
+   own rows.
 6. Coverage re-establishment, then format upgrade.
 
 ARCH-004's statement of the order diverges from this. Only the seeded branch's

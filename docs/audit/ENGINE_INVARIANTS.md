@@ -11,7 +11,7 @@
 > **Maintenance**: Update when the *architecture* changes, not when code is refactored.
 > If a new compaction strategy is added, add invariants for it. If a function is renamed, do nothing.
 >
-> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (19) = 93 entries, 92 active
+> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (20) = 94 entries, 93 active
 >
 > **2026-08-19 V1 refresh**: a four-way audit of every entry against the post-promotion codebase
 > re-anchored the pre-V1 families (LSM/CMP/COW/MVCC/ACID/ARCH/SCALE) to V1 mechanisms, retired
@@ -941,9 +941,10 @@ Recovery follows one fixed sequence (stated per step in
    manifest, flush-watermark validation, orphaned-delta detection, the WAL fence scan, then
    its checkpoint/manifest COMBINE and timeline re-seed.
 3. Catalog replay, pending releases, then the non-seeded branches' manifests, orphans,
-   checkpoint rows, COMBINE and timelines.
+   checkpoint rows, COMBINE and timeline groups.
 4. WAL replay, ending with recovered-clock restoration.
-5. Fork-child re-materialization and fork timeline completion.
+5. Fork-child re-materialization, then timeline completion: parentless branches from their
+   own rows, then fork children from their parents (DUR-020).
 6. Timestamp-coverage re-establishment, then format upgrade.
 
 Each step's output MUST NOT depend on a later step's output. Clock restoration precedes the
@@ -1987,10 +1988,13 @@ both directions of the fence. The whole-DB DST sweep (seeds 52 72 76 86 120 150 
 
 ### DUR-011: Durable content is authoritative over retained-timeline coverage
 
-After a lossy recovery, flush-published content legally outlives retained-timeline
-coverage: rows recover from durable tables while their (version→timestamp) facts shed
-with the WAL, and a checkpoint's timeline groups cover only their own watermark — so a
-branch's content watermark may permanently exceed its timeline tip. Operations anchored
+After a lossy recovery, flush-published content legally outlives the WAL that recorded
+it: rows recover from durable tables while their WAL records shed, and a checkpoint's
+timeline groups cover only their own watermark. The rows still carry each commit's
+(version→timestamp) stamp, so recovery completes the timeline from them (DUR-020, #3798);
+what sheds with the WAL is only the wall-clock instant. A fork child's inherited part comes
+from its parent chain instead, and a child whose parent no longer reaches its inherited layers
+refuses those reads (#3790). Operations anchored
 on CONTENT (fork-current above all) MUST resolve from row-source facts
 (`max_commit_version` across active/frozen/owned/inherited), never from timeline bounds
 (#2852: the timeline-based resolution silently forked an EMPTY child over a populated
@@ -2028,8 +2032,8 @@ re-consults in `timeline_view_or_index` / `timeline_version_at_or_before` /
 they are the parent chain's to seed), and the COMBINE-arm
 `seed_branch_timeline_from_groups` re-seed (`lifecycle/recovery.rs`);
 `fork_at_version_inside_surviving_timeline_coverage_succeeds_after_lossy_crash`
-(api/tests/branch.rs) pins the end-to-end choreography with its shed-version refusal
-direction control. `test_keepall_reopen_retains_historical_reads` /
+(api/tests/branch.rs) pins the end-to-end choreography: a version whose WAL record shed
+forks from its rows, and a version past the content keeps refusing. `test_keepall_reopen_retains_historical_reads` /
 `test_pruned_history_stays_unavailable_after_reopen` (api/tests/maintenance.rs) and
 `keep_all_history_survives_close_and_reopen_end_to_end` (engine
 tests/version_retention.rs) pin the #3519 flush-without-checkpoint reopen with its
@@ -2066,9 +2070,9 @@ funnel never runs, and a commit the last checkpoint's group predates would other
 of an index that still claims to be complete — an as-of read inside that run answered from the
 older commit before it. The record is the commit's own stamp and carries its wall-clock
 instant. This covers every commit replay visits; on a single-branch runtime a flush also
-advances the replay start past flushed commits no group covers, which replay then never sees
-(#3798). Completeness is a LIFECYCLE-layer mark
-(`mark_complete_from_birth` for in-process creation; recovery seeds/marks per DUR-011) —
+advances the replay start past flushed commits no group covers, which replay then never sees,
+and recovery fills those from rows (DUR-020). Completeness is a LIFECYCLE-layer mark
+(`mark_complete_from_birth` for in-process creation; recovery completes per DUR-020) —
 direct state construction is incomplete-by-default. Consumers materialize views from the
 index (`timeline_view_or_index`), re-consult after seeding on the scan fallback, and CLAMP
 any bound above the index tip to the tip's provable prefix (`bounded_prefix`) — a bound
@@ -2476,6 +2480,90 @@ run on the locked runtime, and its guard must drop before the lock is released, 
 the one span from `begin_off_lock_publish` to `finish_publish_phase`. A claim made off
 the lock would let a publish start while the close holds it; a holder that kept a slot
 across any other off-lock step would make every close wait out the 30 s safety net.
+
+### DUR-020: A recovered timeline is complete only from sources that cover its rows
+
+Recovery may mark a branch's retained-timeline index complete only from sources that cover
+every surviving row it speaks for (`recovery-contract.md` R2, decision D2-A). The index
+records the source that proved it (`TimelineProvenance`):
+- `Birth`: created in process.
+- `CheckpointGroup { through }`: a checkpoint's group, which covers only commits at or below
+  its watermark.
+- `ParentChain`: seeded from the parent at the fork version.
+- `OwnRows`.
+- `LegacyRows`: a scan of the legacy timeline-row space, which W3.1c stopped writing, so it
+  proves no history since.
+
+After WAL replay:
+- **Every parentless branch** completes from its own rows above `rows_fill_floor` (the group's
+  watermark, else zero). A flush can make commits durable below `replay_start` and above the
+  group, and a lossy crash can shed a commit from the WAL while its table survives (#3798).
+- **Then each fork child** seeds from its parent, then fills from its own rows, before any
+  child of its own seeds from it. A fork can copy pre-fork rows into the child's own table,
+  and that table can outlive the parent's copy.
+- **A child does not seed from a parent chain that may not cover its inherited layers**
+  (`parent_chain_covers_inherited`). Two things can leave it short:
+  - a lossy crash can roll the parent back past the fork while the child's manifest keeps the
+    layer, so the parent's tip falls below `inherited_max_commit_version`;
+  - pruning after the fork can leave the parent's timeline sparse between its group's
+    watermark and its floor, while the child's floor is lower.
+
+  Such a child takes the legacy-scan remainder, which refuses its pre-fork reads (#3790). Each
+  child is settled once, so a child whose own rows refuse the fill is not re-seeded, and a
+  chain of n forks completes within n passes.
+
+A legacy-row scan is never a completion source for a parentless branch. A row that contradicts
+a held entry leaves the index unproven, and reads then resolve from the rows (R1); the
+remainder never re-completes a parentless branch. An index replay flagged as inconsistent
+hides its provenance, so its fill reads every own row.
+
+If the fill cannot read a table, the index withdraws its claim (`mark_unproven`) and the
+open goes ahead: a release open reads no table rows otherwise (degrade on loss, R7).
+
+The fill is bounded: owned tables whose commits all sit at or below the floor are not read.
+After a clean close whose checkpoint ran, a reopen reads no table rows. When checkpoints are
+deferred, or after a crash, every own table holding a commit above the floor is read.
+
+The premise is that a checkpoint group covers every commit of its branch at or below its
+watermark. Groups written by binaries without this fix can violate it, and those commits stay
+off the timeline (#3814).
+
+Rows carry no wall-clock instant, so a commit recovered from rows is undated. An undated
+commit after the first dated one bounds the running max of every boundary at or past it, and
+nothing bounds its instant, because the clock may have stepped back. So a wall-clock search
+that reaches one refuses with `CommitTimelineEdge::UndatedHistory`, whatever dated commits
+follow. A target past the tip refuses the same way, not as after-latest, because the undated
+commit may lie after it. Only boundaries before the first such commit resolve. Logical-timestamp and version
+reads are unaffected.
+
+**Audit**: In `complete_branch_timelines_after_replay` (`lifecycle/durable/bootstrap.rs`),
+verify that parentless branches run `complete_branch_timeline_from_rows`
+(`lifecycle/recovery.rs`) before `seed_forked_branch_timelines_from_parents`. Verify that a
+fork child fills from its own rows right after it is seeded, or first when its group completed
+it, and that the remainder (`ensure_branch_timeline_complete`) runs only for incomplete fork
+children. Verify that nothing before WAL replay completes a parentless branch from a legacy
+timeline-row scan, that every `seed_from_scan` caller names its true source, and that
+`seed_branch_timeline_from_groups` passes the checkpoint watermark. Verify that
+`own_commit_timestamps_above` (`branch/read.rs`) skips only tables whose commit range lies at
+or below the floor.
+
+Truth tables: `rows_fill_floor_truth_table`, `merge_row_facts_truth_table`, the
+`complete_from_rows_*` tests and
+`wall_clock_refuses_every_target_whose_search_reaches_an_undated_entry` (`timeline_index.rs`);
+`parent_chain_covers_inherited_truth_table` (`lifecycle/durable/bootstrap.rs`);
+`branch_read_view_own_commit_timestamps_above_keep_only_commits_above_the_floor` and
+`inherited_max_commit_version_caps_straddle_layers_at_their_fork` (`branch/tests/read_view.rs`).
+
+End to end (`api/tests/read.rs`):
+- `test_a_crash_after_a_queued_flush_keeps_commits_above_the_checkpoint_on_the_timeline`
+- `test_a_crash_after_a_queued_flush_keeps_uncheckpointed_history_on_the_timeline`
+- `test_a_wall_clock_read_among_commits_recovered_from_rows_refuses`
+
+The whole-DB simulation contracts in `testkit/simulation/whole_db/recovery_pins.rs` are the
+volume lane: `flushed_commits_stay_on_a_single_branch_timeline_across_a_crash`,
+`a_lossy_crash_keeps_a_flushed_branch_on_its_timeline`,
+`a_fork_child_reads_inherited_history_by_time_after_a_crash` and
+`a_fork_child_reads_its_own_copy_of_history_its_parent_lost`.
 
 ## How to Use This Catalog
 

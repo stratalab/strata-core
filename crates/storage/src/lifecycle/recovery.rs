@@ -251,6 +251,12 @@ impl<'shell, 'backend, S> LifecycleRecoveryRuntime<'shell, 'backend, S> {
                     self.shell.branch_state(),
                     checkpoint.timeline_groups(),
                     checkpoint.timeline_segment_groups(),
+                    // A recovered branch implies a loaded checkpoint, so the
+                    // watermark is present. ZERO would only make recovery fill
+                    // the whole branch from its rows: slower, never wrong.
+                    checkpoint
+                        .trusted_watermark()
+                        .unwrap_or(CommitVersion::ZERO),
                 );
             }
             (Some(_), None) if orphaned_delta => {
@@ -387,7 +393,12 @@ impl<'shell, 'backend, S> LifecycleRecoveryRuntime<'shell, 'backend, S> {
             )?;
         timeline_groups.extend(segment_timeline_groups);
         if let Some(branch) = recovered_branch.as_ref() {
-            seed_branch_timeline_from_groups(branch, &timeline_groups, &timeline_segment_groups);
+            seed_branch_timeline_from_groups(
+                branch,
+                &timeline_groups,
+                &timeline_segment_groups,
+                watermark,
+            );
         }
         let durable_base_branches = decode_durable_base_branches(container.sections())?;
         Ok((
@@ -413,9 +424,11 @@ impl<'shell, 'backend, S> LifecycleRecoveryRuntime<'shell, 'backend, S> {
     ///
     /// A missing or corrupt segment loses that branch's checkpointed
     /// timeline: under lossy recovery it records `MissingSnapshotObject`
-    /// (`DataLoss`) and leaves the branch unseeded — its history before the WAL
-    /// tail then reads as outside retained history, a refusal, never a wrong
-    /// answer (DUR-015); under strict recovery it is corruption.
+    /// (`DataLoss`) and leaves the branch unseeded. Recovery then completes its
+    /// timeline from its own rows, and a fork child's inherited part from its
+    /// parent chain (DUR-020). Rows restore every commit's stamp but no
+    /// wall-clock instant, so wall-clock reads of that history refuse rather
+    /// than answer. Under strict recovery it is corruption.
     fn load_segment_timeline_groups(
         &mut self,
         request: &LifecycleRecoveryRequest,
@@ -1162,14 +1175,13 @@ pub(super) fn decode_durable_base_branches(
     Ok(recorded)
 }
 
-/// W3.1c: the completeness INVARIANT — every branch leaves recovery with a
-/// provably complete retained-timeline index. If the checkpoint section
-/// already seeded it, this is a no-op. Otherwise seed from a one-time scan of
-/// the branch's timeline-space rows: empty for a fresh branch (complete-empty
-/// is exact), and the full pre-elision history for databases created before
-/// W3.1c removed the rows (their rows still exist in tables). WAL-tail replay
-/// observations extend the result. After this, the index is the timeline's
-/// only read source — the scan never runs at read time again.
+/// The fork-child remainder of recovery's timeline completion: a child its
+/// parent chain could not seed. If the checkpoint section already seeded it,
+/// this is a no-op. Otherwise seed from a one-time scan of the branch's
+/// legacy timeline-space rows, which hold only pre-W3.1c history, merged with
+/// what WAL replay observed. That misses inherited history the child's layers
+/// still hold (#3766, #3790). Parentless branches complete from their rows
+/// instead (`complete_branch_timeline_from_rows`, #3798).
 pub(crate) fn ensure_branch_timeline_complete(branch: &BranchLocalState) -> LifecycleResult<()> {
     if branch.retained_timeline().is_complete() {
         return Ok(());
@@ -1205,7 +1217,54 @@ pub(crate) fn ensure_branch_timeline_complete(branch: &BranchLocalState) -> Life
             )
         })
         .collect::<Vec<_>>();
-    branch.retained_timeline().seed_from_scan(&entries);
+    branch.retained_timeline().seed_from_scan(
+        &entries,
+        crate::timeline_index::TimelineProvenance::LegacyRows,
+    );
+    Ok(())
+}
+
+/// D2-A (#3798): complete a branch's index from its own surviving rows, once
+/// WAL replay has run. The index already holds what its checkpoint group
+/// proves (commits at or below the watermark), what its parent chain proves
+/// for a fork child, and the commits replay observed. Own rows above the
+/// group's watermark supply the rest: commits a flush made durable below
+/// `replay_start`, commits a lossy crash shed from the WAL while their table
+/// survived, and a fork's pre-fork rows copied into the child's own table.
+/// Every commit writes at least one row, and the rows include any legacy
+/// timeline rows, so for a parentless branch the result covers every
+/// surviving commit (R1, R2). A fork child's inherited layers are the parent
+/// chain's to cover. Without a group every own row is read.
+pub(crate) fn complete_branch_timeline_from_rows(branch: &BranchLocalState) -> LifecycleResult<()> {
+    let index = branch.retained_timeline();
+    let floor = crate::timeline_index::rows_fill_floor(index.provenance());
+    let stamps = match branch
+        .capture_read_view()
+        .map_err(branch_error)?
+        .own_commit_timestamps_above(floor)
+    {
+        Ok(stamps) => stamps,
+        // Degrade on loss (R7): a release open reads no table rows, so a table
+        // the fill cannot read must not fail it. The index withdraws its claim
+        // instead; reads resolve from the rows, and those the unreadable table
+        // serves fail there.
+        Err(error) => {
+            tracing::warn!(
+                branch_id = ?branch.branch_id(),
+                %error,
+                "recovery could not read a table to complete the branch timeline; it stays unproven",
+            );
+            index.mark_unproven();
+            return Ok(());
+        }
+    };
+    let rows = stamps
+        .into_iter()
+        .map(|(version, timestamp)| {
+            crate::timeline_index::RetainedTimelineEntry::new(version, timestamp)
+        })
+        .collect::<Vec<_>>();
+    index.complete_from_rows(&rows);
     Ok(())
 }
 
@@ -1233,11 +1292,14 @@ fn decode_timeline_segment_groups(
 }
 
 /// Seed a branch's retained-timeline index from its decoded group, if present,
-/// then (#3643) the durable segment refs that still line up with it.
+/// then (#3643) the durable segment refs that still line up with it. `through`
+/// is the checkpoint watermark: the group proves the branch's commits at or
+/// below it, and recovery fills the rest from rows (D2-A, #3798).
 pub(crate) fn seed_branch_timeline_from_groups(
     branch: &BranchLocalState,
     groups: &[crate::format::SnapshotTimelineBranchGroup],
     segment_groups: &[SnapshotTimelineSegmentGroup],
+    through: CommitVersion,
 ) {
     for group in groups {
         if group.branch_id != branch.branch_id() {
@@ -1256,7 +1318,10 @@ pub(crate) fn seed_branch_timeline_from_groups(
                 .with_committed_at(entry.committed_at)
             })
             .collect::<Vec<_>>();
-        branch.retained_timeline().seed_from_scan(&entries);
+        branch.retained_timeline().seed_from_scan(
+            &entries,
+            crate::timeline_index::TimelineProvenance::CheckpointGroup { through },
+        );
     }
     if let Some(segments) = segment_groups
         .iter()

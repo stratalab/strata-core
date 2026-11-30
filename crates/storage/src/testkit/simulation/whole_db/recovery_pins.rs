@@ -257,45 +257,46 @@ fn recovery_probes_report_nothing_on_a_clean_pruning_trajectory() {
     );
 }
 
-/// Gate-7 pin, #3798. A queued flush on a one-branch runtime advances the
-/// flush watermark, then a zero-loss crash: the flushed commits drop out of
-/// `default`'s retained timeline. A read at a flushed commit's timestamp
-/// answers from the commit before it (a stale value), and an exact read at
-/// that commit's version is refused.
+/// Contract (#3798, was its gate-7 pin). A queued flush on a one-branch
+/// runtime advances the flush watermark, then a zero-loss crash. Recovery
+/// completes `default`'s timeline from its rows, so a read at a flushed
+/// commit's timestamp answers with that commit and its exact version is
+/// retained. Forks taken after the reopen copy the complete timeline, so they
+/// report nothing either.
 #[test]
-fn pin_3798_flushed_commits_leave_a_single_branch_timeline_after_a_crash() {
-    assert_finding(
-        "classic+probes",
-        52,
-        &[
-            "timestamp.wrong_answer[root+reopened]",
-            "version.refused_answerable[root+reopened]:history_unavailable.storage_api.retained",
-        ],
-    );
+fn flushed_commits_stay_on_a_single_branch_timeline_across_a_crash() {
+    assert_clean("classic+probes", 52);
 }
 
-/// Gate-7 pin, #3798 on the product's shape (a second branch always live).
-/// `default`'s commits are durable in tables and a lossy crash sheds the WAL
-/// tail: its rows come back, its timeline is empty.
+/// Contract (#3798 on the product's shape, was its gate-7 pin). `default`'s
+/// commits are durable in tables while a second branch stays live, and a
+/// lossy crash sheds the WAL tail. Its rows come back, and so does its
+/// timeline.
 #[test]
-fn pin_3798_a_lossy_crash_empties_the_timeline_of_a_flushed_branch() {
-    assert_finding(
-        "pruning+system",
-        93,
-        &["timestamp.after_latest_label[root+reopened]:history_unavailable.storage_api.timestamp"],
-    );
+fn a_lossy_crash_keeps_a_flushed_branch_on_its_timeline() {
+    assert_clean("pruning+system", 93);
 }
 
-/// Gate-7 pin, #3790. A fork-at-version child whose own commits a lossy crash
-/// shed comes back with no inherited history on its timeline: a pre-fork read
-/// its inherited layer could serve is refused.
+/// Contract (#3798, was #3790's gate-7 pin). A fork-at-version child whose
+/// own commits a lossy crash shed reads its inherited history by time after
+/// the reopen. The pin's route was the recovery order: the root completed its
+/// timeline only after its fork children had seeded from it, so this child
+/// completed from its own rows alone. Roots now complete first (DUR-020).
+/// #3790's own trigger, a parent index that stays unproven through recovery,
+/// is still open and has no seed.
 #[test]
-fn pin_3790_a_fork_child_cannot_read_inherited_history_by_time_after_a_crash() {
-    assert_finding(
-        "classic+probes+system",
-        105,
-        &["timestamp.refused_answerable[fork_at_version+reopened]:history_unavailable.storage_api.timestamp"],
-    );
+fn a_fork_child_reads_inherited_history_by_time_after_a_crash() {
+    assert_clean("classic+probes+system", 105);
+}
+
+/// Contract (#3798). A hybrid fork copies the source's newest pre-fork rows
+/// into the child's own table, then a lossy crash rolls the source back below
+/// them while the child's table survives. The child fills its timeline from
+/// its own rows as well as its parent's, so a read by time at those commits
+/// answers with them instead of the older state the parent kept.
+#[test]
+fn a_fork_child_reads_its_own_copy_of_history_its_parent_lost() {
+    assert_clean("classic+probes+system", 141);
 }
 
 /// Gate-7 pin, #3793. A cleared root branch after a queued flush: the reopen

@@ -3,7 +3,7 @@
 use super::BranchLocalState;
 use crate::branch::config::BranchRuntimeConfig;
 use crate::branch::error::{BranchRuntimeError, BranchRuntimeResult};
-use crate::branch::facts::{BranchSourceLayout, BranchStateFacts};
+use crate::branch::facts::{BranchSourceLayout, BranchStateFacts, InheritedLayerStatus};
 use crate::branch::read::{
     inherited_table_count, source_layout_from_sources, try_for_each_reader_row,
     BranchInheritedLayer, BranchOwnedTable, BranchReadView, BranchTimestampCoverage,
@@ -139,6 +139,27 @@ impl BranchLocalState {
         #[cfg(debug_assertions)]
         self.debug_assert_shape_consistent();
         self.shape.inherited_tables
+    }
+
+    /// #3798: the newest commit the inherited layers can serve, at or below
+    /// each layer's fork version, folded as the read-view facts fold it: a
+    /// straddle layer from its cached summary, any other from its tables'
+    /// facts. Materialized layers are skipped (their rows are the branch's
+    /// own now). `None` without inherited rows. No rows are read.
+    pub(crate) fn inherited_max_commit_version(&self) -> Option<CommitVersion> {
+        self.inherited_layers
+            .iter()
+            .filter(|layer| layer.status() != InheritedLayerStatus::Materialized)
+            .filter_map(|layer| match layer.straddle_read_view_summary() {
+                Some(summary) => summary.max_commit_version(),
+                None => layer
+                    .owned_levels()
+                    .iter()
+                    .flatten()
+                    .map(|table| table.facts().commit_range().max())
+                    .max(),
+            })
+            .max()
     }
 
     pub(crate) fn source_layout(&self) -> BranchSourceLayout {

@@ -1073,6 +1073,96 @@ fn branch_read_view_timestamp_reads_cover_frozen_and_owned_sources() {
     );
 }
 
+/// #3798: the own-row stamp scan above a floor keeps exactly the commits
+/// above it, from every own source: frozen, owned and active.
+#[test]
+fn branch_read_view_own_commit_timestamps_above_keep_only_commits_above_the_floor() {
+    let branch = branch_id(58);
+    let mut state = BranchLocalState::empty(branch);
+    for (version, timestamp) in [(2, 20), (3, 30)] {
+        state
+            .append_committed_row(storage_row_with(
+                branch,
+                format!("frozen-{version}").into_bytes(),
+                version,
+                timestamp,
+                Timestamp::EPOCH,
+                b"frozen".to_vec(),
+            ))
+            .expect("append frozen row");
+    }
+    assert!(matches!(
+        state.rotate_active(),
+        BranchRotationOutcome::Rotated { .. }
+    ));
+    state
+        .install_l0_table(branch_owned_table(
+            branch,
+            BranchLevel::ZERO,
+            "own-stamps-owned-source",
+            vec![
+                storage_row_with(
+                    branch,
+                    b"owned-4".to_vec(),
+                    4,
+                    40,
+                    Timestamp::EPOCH,
+                    b"owned".to_vec(),
+                ),
+                storage_row_with(
+                    branch,
+                    b"owned-6".to_vec(),
+                    6,
+                    60,
+                    Timestamp::EPOCH,
+                    b"owned".to_vec(),
+                ),
+            ],
+        ))
+        .expect("install owned table");
+    state
+        .append_committed_row(storage_row_with(
+            branch,
+            b"active-7".to_vec(),
+            7,
+            70,
+            Timestamp::EPOCH,
+            b"active".to_vec(),
+        ))
+        .expect("append active row");
+    let view = state.capture_read_view().expect("view");
+    for (floor, expected) in [
+        (0, vec![2, 3, 4, 6, 7]),
+        (3, vec![4, 6, 7]),
+        (4, vec![6, 7]),
+        (6, vec![7]),
+        (7, vec![]),
+    ] {
+        let stamps = view
+            .own_commit_timestamps_above(CommitVersion::new(floor))
+            .expect("own stamps");
+        assert_eq!(
+            stamps
+                .keys()
+                .map(|version| version.as_u64())
+                .collect::<Vec<_>>(),
+            expected,
+            "above {floor}",
+        );
+        assert!(
+            stamps
+                .iter()
+                .all(|(version, timestamp)| timestamp.as_micros() == version.as_u64() * 10),
+            "above {floor}: each commit keeps its own stamp",
+        );
+    }
+    assert_eq!(
+        view.own_commit_timestamps().expect("all own stamps"),
+        view.own_commit_timestamps_above(CommitVersion::ZERO)
+            .expect("stamps above zero"),
+    );
+}
+
 #[test]
 fn branch_read_view_timestamp_tombstones_suppress_fallthrough() {
     let branch = branch_id(58);
@@ -1548,6 +1638,75 @@ fn checked_inherited_layer_admits_straddle_table_and_caps_reads_at_fork() {
             .expect("post-fork latest"),
         None,
         "a row committed after the fork version must not be visible through the inherited layer",
+    );
+}
+
+/// #3798: the inherited layers' newest commit folds as the read-view facts
+/// fold it: a straddle layer only up to its fork, a plain layer from its
+/// tables' facts.
+#[test]
+fn inherited_max_commit_version_caps_straddle_layers_at_their_fork() {
+    let row = |source, key: &[u8], version| {
+        storage_row_with(
+            source,
+            key.to_vec(),
+            version,
+            version * 10,
+            Timestamp::EPOCH,
+            b"inherited".to_vec(),
+        )
+    };
+    let straddle_source = branch_id(0x73);
+    let straddle = || {
+        branch_inherited_layer(
+            straddle_source,
+            CommitVersion::new(5),
+            InheritedLayerStatus::Active,
+            vec![vec![branch_owned_table(
+                straddle_source,
+                BranchLevel::ZERO,
+                "inherited-max-straddle",
+                vec![row(straddle_source, b"a", 3), row(straddle_source, b"b", 7)],
+            )]],
+        )
+    };
+    let plain_source = branch_id(0x75);
+    let plain = branch_inherited_layer(
+        plain_source,
+        CommitVersion::new(4),
+        InheritedLayerStatus::Active,
+        vec![vec![branch_owned_table(
+            plain_source,
+            BranchLevel::ZERO,
+            "inherited-max-plain",
+            vec![row(plain_source, b"c", 2), row(plain_source, b"d", 4)],
+        )]],
+    );
+    let materialized = branch_inherited_layer(
+        branch_id(0x76),
+        CommitVersion::new(100),
+        InheritedLayerStatus::Materialized,
+        Vec::new(),
+    );
+
+    let mut alone = BranchLocalState::empty(branch_id(0x74));
+    assert_eq!(alone.inherited_max_commit_version(), None);
+    alone
+        .attach_inherited_layers(vec![straddle()])
+        .expect("attach straddle layer");
+    assert_eq!(
+        alone.inherited_max_commit_version(),
+        Some(CommitVersion::new(3)),
+        "the straddle row past the fork is not inherited",
+    );
+
+    let mut chained = BranchLocalState::empty(branch_id(0x77));
+    chained
+        .attach_inherited_layers(vec![materialized, straddle(), plain])
+        .expect("attach layers");
+    assert_eq!(
+        chained.inherited_max_commit_version(),
+        Some(CommitVersion::new(4))
     );
 }
 

@@ -3473,9 +3473,7 @@ impl<'a> StorageRuntime<'a> {
         branch_id: BranchId,
     ) -> StorageApiResult<()> {
         let mark = |state: &crate::branch::state::BranchLocalState| {
-            state
-                .retained_timeline()
-                .mark_incomplete_for_fork_recovery();
+            state.retained_timeline().mark_unproven();
         };
         match &self.inner {
             StorageRuntimeInner::Cache(slot) => mark(

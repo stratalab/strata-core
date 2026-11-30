@@ -339,4 +339,11 @@ exclude_re = [
     # never Absent, and an inherited row is no newer than the fork, which
     # precedes every own commit replay reconciles.
     "replace > with >= in missing_rows_superseded",
+    # `own_commit_timestamps_above`'s table skip, `max() <= floor` (#3798).
+    # `<` and `==` are equivalent: the skip only saves reading a table whose
+    # commits all sit at or below the floor, and the per-row `version > floor`
+    # filter drops every row of such a table anyway, so the stamps returned are
+    # the same. `>` (skipping tables that do hold commits above the floor) is
+    # killed by `branch_read_view_own_commit_timestamps_above_keep_only_commits_above_the_floor`.
+    "replace <= with (<|==) in BranchReadView::own_commit_timestamps_above",
 ]

@@ -66,6 +66,17 @@ even though raw `committed_at` can regress (skew). Documented as "the nearest
 commit boundary at or before the instant," never exact. Target before the first
 instant-bearing commit → raise; target after the tip → raise (D3).
 
+A commit with no instant can also follow dated ones. Recovery restores a commit
+from its table rows when its WAL record, the only carrier of its instant, is gone
+(#3798, `recovery-contract.md` D2-A). Its unknown instant takes part in the
+running max of every boundary at or past it, and a clock that can step back means
+nothing bounds it. So a target whose search reaches such a commit raises
+(`history_unavailable.engine.undated_history`), even when later dated commits
+would fit. A target past the tip raises the same way rather than as
+after-latest, because the undated commit may lie after it. Only targets whose
+boundary comes before it resolve. Guessing an ordering instead could include a
+commit made after the target.
+
 ## Determinism
 
 Wall-clock is the enemy of golden vectors and DST replay, so contain it:

@@ -920,7 +920,10 @@ impl LifecycleBranchCatalog {
         fork_version: CommitVersion,
     ) {
         if let Some(entries) = source.retained_timeline().snapshot_entries(fork_version) {
-            child.retained_timeline().seed_from_scan(&entries);
+            child.retained_timeline().seed_from_scan(
+                &entries,
+                crate::timeline_index::TimelineProvenance::ParentChain,
+            );
         }
     }
 

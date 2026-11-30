@@ -196,6 +196,71 @@ fn fork_resolves_pre_fork_as_of_across_reopens() {
     );
 }
 
+/// #3798: recovery lists branches by id, so a grandfork whose id sorts before
+/// its parent's is visited first and can seed only on a later pass, once its
+/// parent has seeded. With no checkpoint group anywhere (one session, then a
+/// crash) every child seeds from its parent chain. A copy-on-write grandfork
+/// owns no rows to fall back on, and must still resolve pre-fork as-of reads
+/// through both hops.
+#[cfg(feature = "localfs")]
+#[test]
+fn a_grandfork_listed_before_its_parent_resolves_pre_fork_as_of_after_a_crash() {
+    use crate::api::{
+        MaintenanceRequest, MaintenanceScope, MaintenanceTask, StorageMaintenanceSchedulingPolicy,
+    };
+    let root = temp_dir_for_api_test("grandfork-listed-first-as-of-crash");
+    let backend: &'static StorageBackend =
+        crate::testkit::leak_static(StorageBackend::local_fs(root));
+    let open = || {
+        StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                .with_maintenance_scheduling_policy(
+                    StorageMaintenanceSchedulingPolicy::DeterministicInline,
+                ),
+            backend,
+        )
+        .map(StorageOpenOutcome::into_runtime)
+    };
+    let run = |runtime: &mut StorageRuntime<'static>, task, branch_id: BranchId| {
+        runtime
+            .enqueue_maintenance(&MaintenanceRequest::new(
+                task,
+                MaintenanceScope::Branch(branch_id),
+            ))
+            .expect("enqueue maintenance");
+        runtime.drain_maintenance().expect("drain maintenance");
+    };
+    let fork = fork_branch_id(0xC2);
+    let grand = fork_branch_id(0xC1);
+    {
+        let mut runtime = open().expect("durable open");
+        put(&mut runtime, default_branch(), b"paris", 10);
+        put(&mut runtime, default_branch(), b"london", 20);
+        run(&mut runtime, MaintenanceTask::Flush, default_branch());
+        fork_current(&mut runtime, fork, default_branch());
+        put(&mut runtime, fork, b"tokyo", 30);
+        run(&mut runtime, MaintenanceTask::Flush, fork);
+        // With its inherited layer materialized, `fork` owns all its rows, so
+        // `grand` forks copy-on-write over them and owns none itself.
+        run(&mut runtime, MaintenanceTask::Materialize, fork);
+        fork_current(&mut runtime, grand, fork);
+        // Dropped without a close: a crash, and no checkpoint ever ran.
+    }
+
+    let runtime = reopen_after_drop(open).expect("reopen");
+    for (micros, expected) in [(10, &b"paris"[..]), (20, b"london"), (30, b"tokyo")] {
+        assert_eq!(
+            read_at(
+                &runtime,
+                grand,
+                ReadBound::AtTimestamp(Timestamp::from_micros(micros))
+            ),
+            Some(expected.to_vec()),
+            "grandfork as of {micros}"
+        );
+    }
+}
+
 /// #2521 (engine fallback removal): forking a branch with NO commit history
 /// is the legitimate empty-fork case — storage forks at version zero and the
 /// child keeps its parent linkage instead of degrading to an unparented

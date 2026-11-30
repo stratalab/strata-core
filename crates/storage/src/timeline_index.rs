@@ -106,11 +106,13 @@ pub(crate) enum WallClockResolution {
     /// The branch has no commits at all: nothing is undated, and an instant is
     /// neither before nor after a history that does not exist yet (#3588).
     NoCommits,
-    /// A dated commit is followed by an undated one. Instants only ever arrive
-    /// as a suffix (`observe_committed_at` never downgrades, `seed_from_scan`
-    /// preserves, and every commit since S2a carries one), so this shape means
-    /// the index disagrees with itself — refuse rather than resolve against it.
-    InconsistentDating,
+    /// An undated commit after the first dated one is at or before the point
+    /// where the search stopped. Its instant is unknown and clocks can step
+    /// back, so no boundary at or past it can be proven to precede the instant.
+    /// Recovery restores such commits from their rows, which carry no instant
+    /// (#3798, D2-A). Instants whose boundary comes before the first of them
+    /// still resolve.
+    AmongUndatedCommits,
 }
 
 /// The index's answer for a version→timestamp lookup. `Unproven` means the
@@ -120,6 +122,39 @@ pub(crate) enum RetainedVersionLookup {
     Unproven,
     Absent,
     Found(Timestamp),
+}
+
+/// D2-A (`recovery-contract.md`, #3798): the source that proved an index
+/// complete. A recovered index may claim completeness only from sources that
+/// cover the branch's surviving rows, so recovery reads the provenance to learn
+/// what is still left to fill from those rows (`rows_fill_floor`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TimelineProvenance {
+    /// Created in process: every commit since flowed through `observe`.
+    Birth,
+    /// Restored from a checkpoint's timeline group. It covers the branch's
+    /// commits at or below the checkpoint watermark `through`, and no others.
+    CheckpointGroup { through: CommitVersion },
+    /// Seeded from the parent's index, at or below the fork version.
+    ParentChain,
+    /// Rebuilt from the branch's own rows.
+    OwnRows,
+    /// Seeded from a scan of the legacy timeline-row space, which W3.1c
+    /// stopped writing, so it proves no history since. Recovery uses it only
+    /// for a fork child its parent could not seed (#3766).
+    LegacyRows,
+}
+
+/// D2-A (#3798): the version at or below which `provenance` already proves a
+/// recovered index, so recovery fills it only from rows above that version. A
+/// checkpoint group covers its watermark. No other source proves anything
+/// about a recovered branch's rows: a birth mark on a restored branch is the
+/// catalog's, not the branch history's.
+pub(crate) const fn rows_fill_floor(provenance: Option<TimelineProvenance>) -> CommitVersion {
+    match provenance {
+        Some(TimelineProvenance::CheckpointGroup { through }) => through,
+        _ => CommitVersion::ZERO,
+    }
 }
 
 #[derive(Debug)]
@@ -133,6 +168,9 @@ struct RetainedTimelineState {
     /// construction (pre-open commits are unknown); set by the first
     /// scan-backed seed. In-process observations keep it current after that.
     complete: bool,
+    /// D2-A: the source of the last completion. Meaningful only while
+    /// `complete`; `provenance()` hides it otherwise.
+    provenance: Option<TimelineProvenance>,
     /// #3643: durable segment refs for the full chunks `[k·N, (k+1)·N)` of
     /// `entries`, in chunk order — adopted from a COMPLETED checkpoint or
     /// seeded at recovery, never from one still in flight.
@@ -182,6 +220,35 @@ pub(crate) struct TimelineChunkPlan {
     pub(crate) tail: std::ops::Range<usize>,
 }
 
+/// D2-A (#3798): merge row facts into an index's entries, both in version
+/// order. Returns the merged entries and the position of the first one taken
+/// from `rows`, or `None` when a row disagrees with a held entry's timestamp.
+/// A held entry wins a tie, because it may carry the commit's instant.
+fn merge_row_facts(
+    held: &[RetainedTimelineEntry],
+    rows: &[RetainedTimelineEntry],
+) -> Option<(Vec<RetainedTimelineEntry>, Option<usize>)> {
+    let mut merged = Vec::with_capacity(held.len().saturating_add(rows.len()));
+    let mut first_inserted = None;
+    let mut held = held.iter().copied().peekable();
+    for row in rows {
+        while let Some(entry) = held.next_if(|entry| entry.commit_version() < row.commit_version())
+        {
+            merged.push(entry);
+        }
+        match held.next_if(|entry| entry.commit_version() == row.commit_version()) {
+            Some(entry) if entry.commit_timestamp() == row.commit_timestamp() => merged.push(entry),
+            Some(_) => return None,
+            None => {
+                first_inserted.get_or_insert(merged.len());
+                merged.push(*row);
+            }
+        }
+    }
+    merged.extend(held);
+    Some((merged, first_inserted))
+}
+
 pub(crate) fn timeline_chunk_plan(total: usize, sealed: usize, chunk: usize) -> TimelineChunkPlan {
     let full = total / chunk;
     let reused = sealed.min(full);
@@ -228,6 +295,7 @@ impl RetainedCommitTimeline {
                 entries: Vec::new(),
                 timestamps_monotonic: true,
                 complete: false,
+                provenance: None,
                 sealed: Vec::new(),
                 tail: None,
                 revision: 0,
@@ -239,6 +307,13 @@ impl RetainedCommitTimeline {
     /// recovery invariant checks this before deciding to scan-seed).
     pub(crate) fn is_complete(&self) -> bool {
         self.inner.read().complete
+    }
+
+    /// D2-A: the source that proved the index complete, or `None` while it is
+    /// not.
+    pub(crate) fn provenance(&self) -> Option<TimelineProvenance> {
+        let state = self.inner.read();
+        state.provenance.filter(|_| state.complete)
     }
 
     /// W3.1b oracle alias. `pub(crate)` and reached only from `cfg(test)`
@@ -257,17 +332,21 @@ impl RetainedCommitTimeline {
         let mut state = self.inner.write();
         if state.entries.is_empty() {
             state.complete = true;
+            state.provenance = Some(TimelineProvenance::Birth);
         }
     }
 
+    /// Withdraw the index's completeness claim, so reads resolve from rows.
+    ///
     /// #2521/#2522: a forked branch restored from the catalog manifest must
     /// not keep `create_branch`'s complete-from-birth marking — "empty is
     /// exact" only holds for branches created from birth, and a false
     /// complete-empty index permanently erases the fork's inherited pre-fork
     /// coverage (`snapshot_entries` would return `Some([])`, defeating every
     /// downstream guard). Recovery re-completes it from the parent chain
-    /// after WAL replay.
-    pub(crate) fn mark_incomplete_for_fork_recovery(&self) {
+    /// after WAL replay. #3798: recovery also withdraws the claim when it
+    /// cannot read the rows that would prove it.
+    pub(crate) fn mark_unproven(&self) {
         let mut state = self.inner.write();
         state.complete = false;
     }
@@ -370,7 +449,11 @@ impl RetainedCommitTimeline {
         }
     }
 
-    pub(crate) fn seed_from_scan(&self, scanned: &[RetainedTimelineEntry]) {
+    pub(crate) fn seed_from_scan(
+        &self,
+        scanned: &[RetainedTimelineEntry],
+        provenance: TimelineProvenance,
+    ) {
         let mut state = self.inner.write();
         let mut merged = Vec::with_capacity(scanned.len().saturating_add(state.entries.len()));
         let mut observed = state.entries.iter().copied().peekable();
@@ -413,11 +496,43 @@ impl RetainedCommitTimeline {
         state.entries = merged;
         state.timestamps_monotonic = timestamps_monotonic;
         state.complete = true;
+        state.provenance = Some(provenance);
         // #3643: replaced entries void every durable chunk ref; recovery
         // re-seeds them after the seed (`seed_segments`).
         state.sealed.clear();
         state.tail = None;
         state.revision = state.revision.wrapping_add(1);
+    }
+
+    /// D2-A (#3798): complete the index from the branch's own surviving rows.
+    /// `rows` holds the `(version, timestamp)` fact of every own commit above
+    /// the version the index already proves (`rows_fill_floor`), in version
+    /// order. A version the index lacks is inserted with no wall-clock instant,
+    /// because rows never carry one. A version it holds at a different
+    /// timestamp contradicts the rows, which are authoritative (R1), so the
+    /// index is left unproven and reads resolve from the rows. Otherwise the
+    /// index is complete. An index that was unproven, or carried a restored
+    /// branch's birth mark, now names the rows as its source; one proven by a
+    /// checkpoint group, a parent chain or a legacy scan keeps that source.
+    /// Durable segment refs survive up to the first inserted entry.
+    pub(crate) fn complete_from_rows(&self, rows: &[RetainedTimelineEntry]) {
+        let mut state = self.inner.write();
+        let Some((merged, first_inserted)) = merge_row_facts(&state.entries, rows) else {
+            state.complete = false;
+            return;
+        };
+        if let Some(at) = first_inserted {
+            state.timestamps_monotonic = merged
+                .windows(2)
+                .all(|pair| pair[0].commit_timestamp() <= pair[1].commit_timestamp());
+            state.entries = merged;
+            // #3643: chunks before the first insertion hold the same entries.
+            state.rewrote_entry(at);
+        }
+        if !state.complete || state.provenance == Some(TimelineProvenance::Birth) {
+            state.provenance = Some(TimelineProvenance::OwnRows);
+        }
+        state.complete = true;
     }
 
     /// #3643: what a checkpoint at `bound` must make durable. `None` unless the
@@ -684,11 +799,16 @@ impl RetainedCommitTimeline {
 /// `[100, 105, 102, 110]`, `resolve(103)` is V1 — NOT the V3 that carries 102 —
 /// because reaching V3 would drag in V2 at 105, which is after the target.
 ///
-/// **Undated commits** (`committed_at == None`) are part of history at every
-/// in-range target and are never themselves boundaries: version order decides
-/// what a prefix contains, and they sit below every dated commit in it. Their
-/// instants are unknown, so they cannot be compared to a target — which is also
-/// why a target landing before the dated range refuses instead of guessing.
+/// **Undated commits** (`committed_at == None`) are part of history and are
+/// never themselves boundaries: version order decides what a prefix contains.
+/// Their instants are unknown, so they cannot be compared to a target. Before
+/// the first dated commit (history older than the field) that is why a target
+/// below the dated range refuses instead of guessing. After it (commits
+/// recovered from their rows, #3798), an undated commit's instant bounds the
+/// running max of every boundary at or past it, and nothing bounds that
+/// instant: the clock may have stepped back. So once the search reaches one,
+/// the target refuses, whatever dated commits follow. Only boundaries before
+/// the first such commit resolve.
 fn resolve_wall_clock(entries: &[RetainedTimelineEntry], target: Timestamp) -> WallClockResolution {
     // No commits means no history to be undated (#3588).
     if entries.is_empty() {
@@ -701,14 +821,34 @@ fn resolve_wall_clock(entries: &[RetainedTimelineEntry], target: Timestamp) -> W
         return WallClockResolution::NoDatedHistory;
     };
     let dated = &entries[dated_start..];
-    if dated.iter().any(|entry| entry.committed_at().is_none()) {
-        return WallClockResolution::InconsistentDating;
+
+    // Walk once, carrying the running max over dated entries; `matched`
+    // trails the last one whose runmax still fits under the target.
+    // Non-decreasing by construction, so the first overshoot ends the search.
+    // `undated_reached` records an undated commit met before the search
+    // stopped: its unknown instant may lie past the target.
+    let mut running_max: Option<Timestamp> = None;
+    let mut matched: Option<RetainedTimelineEntry> = None;
+    let mut undated_reached = false;
+    for entry in dated {
+        let Some(instant) = entry.committed_at() else {
+            undated_reached = true;
+            continue;
+        };
+        let next_max = running_max.map_or(instant, |current| current.max(instant));
+        if next_max > target {
+            break;
+        }
+        running_max = Some(next_max);
+        matched = Some(*entry);
+    }
+    if undated_reached {
+        return WallClockResolution::AmongUndatedCommits;
     }
 
-    // Past the tip raises rather than clamping to current state (D3), so the
-    // global max is checked before searching. It is the runmax of the last
-    // entry, which is what "the latest dated commit" means once instants can
-    // regress.
+    // Past the tip raises rather than clamping to current state (D3). The
+    // global max is the runmax of the last entry, which is what "the latest
+    // dated commit" means once instants can regress.
     let latest_dated = dated
         .iter()
         .filter_map(|entry| entry.committed_at())
@@ -716,23 +856,6 @@ fn resolve_wall_clock(entries: &[RetainedTimelineEntry], target: Timestamp) -> W
         .expect("a non-empty dated suffix has a maximum instant");
     if target > latest_dated {
         return WallClockResolution::AfterLatestDated;
-    }
-
-    // Walk once, carrying the running max; `matched` trails the last entry
-    // whose runmax still fits under the target. Non-decreasing by
-    // construction, so the first overshoot ends the search.
-    let mut running_max: Option<Timestamp> = None;
-    let mut matched: Option<RetainedTimelineEntry> = None;
-    for entry in dated {
-        let instant = entry
-            .committed_at()
-            .expect("dated suffix entries all carry an instant");
-        let next_max = running_max.map_or(instant, |current| current.max(instant));
-        if next_max > target {
-            break;
-        }
-        running_max = Some(next_max);
-        matched = Some(*entry);
     }
 
     match matched {
@@ -791,6 +914,239 @@ mod tests {
             first_version: CommitVersion::new(first as u64),
             last_version: CommitVersion::new((first + count - 1) as u64),
             crc32: 0,
+        }
+    }
+
+    /// D2-A (#3798): only a checkpoint group proves a recovered index below
+    /// some version; every other source leaves the whole branch to its rows.
+    #[test]
+    fn rows_fill_floor_truth_table() {
+        for (provenance, floor) in [
+            (None, 0),
+            (Some(TimelineProvenance::Birth), 0),
+            (Some(TimelineProvenance::ParentChain), 0),
+            (Some(TimelineProvenance::OwnRows), 0),
+            (
+                Some(TimelineProvenance::CheckpointGroup {
+                    through: CommitVersion::new(7),
+                }),
+                7,
+            ),
+        ] {
+            assert_eq!(
+                rows_fill_floor(provenance),
+                CommitVersion::new(floor),
+                "{provenance:?}"
+            );
+        }
+    }
+
+    /// D2-A (#3798): row facts merge into held entries in version order; the
+    /// first inserted position is reported; a held entry wins a tie and keeps
+    /// its instant; a disagreeing timestamp refuses the merge.
+    #[test]
+    fn merge_row_facts_truth_table() {
+        let versions = |entries: &[RetainedTimelineEntry]| {
+            entries
+                .iter()
+                .map(|entry| entry.commit_version().as_u64())
+                .collect::<Vec<_>>()
+        };
+        for (held, rows, merged, first) in [
+            (vec![], vec![], vec![], None),
+            (vec![entry(1, 10), entry(2, 20)], vec![], vec![1, 2], None),
+            (
+                vec![],
+                vec![entry(1, 10), entry(2, 20)],
+                vec![1, 2],
+                Some(0),
+            ),
+            (
+                vec![entry(1, 10), entry(3, 30)],
+                vec![entry(2, 20)],
+                vec![1, 2, 3],
+                Some(1),
+            ),
+            (
+                vec![entry(1, 10), entry(2, 20)],
+                vec![entry(3, 30), entry(4, 40)],
+                vec![1, 2, 3, 4],
+                Some(2),
+            ),
+            (
+                vec![entry(2, 20)],
+                vec![entry(1, 10), entry(3, 30)],
+                vec![1, 2, 3],
+                Some(0),
+            ),
+            (
+                vec![entry(1, 10), entry(2, 20)],
+                vec![entry(2, 20)],
+                vec![1, 2],
+                None,
+            ),
+        ] {
+            let (actual, actual_first) =
+                merge_row_facts(&held, &rows).expect("consistent facts merge");
+            assert_eq!(versions(&actual), merged, "{held:?} + {rows:?}");
+            assert_eq!(actual_first, first, "{held:?} + {rows:?}");
+        }
+
+        let (kept, _) = merge_row_facts(&[dated(1, 10, 100)], &[entry(1, 10)]).expect("tie");
+        assert_eq!(kept, vec![dated(1, 10, 100)], "the held instant survives");
+        assert_eq!(merge_row_facts(&[entry(1, 10)], &[entry(1, 11)]), None);
+    }
+
+    /// D2-A (#3798): an unproven index completes from its rows, merged with
+    /// what replay observed, and names the rows as its source.
+    #[test]
+    fn complete_from_rows_completes_an_unproven_index() {
+        let index = RetainedCommitTimeline::new();
+        index.observe(CommitVersion::new(3), Timestamp::from_micros(30));
+        index.complete_from_rows(&[entry(1, 10), entry(2, 30)]);
+
+        assert_eq!(index.provenance(), Some(TimelineProvenance::OwnRows));
+        assert_eq!(
+            index.materialized_entries(None),
+            Some(vec![entry(1, 10), entry(2, 30), entry(3, 30)])
+        );
+        // Equal neighbouring timestamps still search by timestamp.
+        assert_eq!(
+            index.lookup_at_or_before(Timestamp::from_micros(30), None),
+            Some(RetainedTimelineLookup::Matched(entry(3, 30)))
+        );
+    }
+
+    /// D2-A (#3798): a group-seeded index keeps its provenance. Its durable
+    /// segment refs all survive a fill that inserts nothing; a fill that
+    /// inserts an entry keeps only the chunks before it.
+    #[test]
+    fn complete_from_rows_keeps_a_proven_index_source_and_its_earlier_segments() {
+        // Two full chunks, versions 1..=2N+1 without N+5 (in the second).
+        let gap = (N + 5) as u64;
+        let through = CommitVersion::new((2 * N + 1) as u64);
+        let group = (1..=(2 * N + 1) as u64)
+            .filter(|version| *version != gap)
+            .map(|version| entry(version, version * 10))
+            .collect::<Vec<_>>();
+        let refs = [
+            segment(1, 1, N),
+            TimelineSegmentRef {
+                last_version: through,
+                ..segment(2, N + 1, N)
+            },
+        ];
+        let seeded = || {
+            let index = RetainedCommitTimeline::new();
+            index.seed_from_scan(&group, TimelineProvenance::CheckpointGroup { through });
+            index.seed_segments(&refs);
+            index
+        };
+
+        let unchanged = seeded();
+        unchanged
+            .complete_from_rows(&[entry(1, 10), entry(through.as_u64(), through.as_u64() * 10)]);
+        let plan = unchanged.persist_plan(through).expect("plan");
+        assert_eq!(
+            plan.reused,
+            refs.to_vec(),
+            "nothing inserted, nothing stale"
+        );
+        assert_eq!(plan.tail, TimelineTailPlan::None);
+
+        let filled = seeded();
+        filled.complete_from_rows(&[entry(gap, gap * 10)]);
+        assert_eq!(
+            filled.provenance(),
+            Some(TimelineProvenance::CheckpointGroup { through })
+        );
+        assert_eq!(
+            filled
+                .materialized_entries(None)
+                .expect("complete")
+                .iter()
+                .map(|entry| entry.commit_version().as_u64())
+                .collect::<Vec<_>>(),
+            (1..=through.as_u64()).collect::<Vec<_>>()
+        );
+        let plan = filled.persist_plan(through).expect("plan");
+        assert_eq!(
+            plan.reused,
+            refs[..1].to_vec(),
+            "only the chunk before the gap"
+        );
+        assert_eq!(
+            plan.new_chunks.len(),
+            1,
+            "the chunk holding the gap is resealed"
+        );
+        assert!(matches!(plan.tail, TimelineTailPlan::Write(ref tail) if tail.len() == 1));
+    }
+
+    /// D2-A (#3798): a row that contradicts a held entry leaves the index
+    /// unproven, so reads resolve from the rows.
+    #[test]
+    fn complete_from_rows_leaves_a_contradicted_index_unproven() {
+        let index = index_with(2);
+        index.complete_from_rows(&[entry(2, 999)]);
+        assert!(!index.is_complete());
+        assert_eq!(index.provenance(), None);
+    }
+
+    /// D2-A: the provenance names the last completing source, and is hidden
+    /// while the index is unproven.
+    #[test]
+    fn provenance_names_the_completing_source_and_hides_while_unproven() {
+        let index = RetainedCommitTimeline::new();
+        assert_eq!(index.provenance(), None);
+        index.mark_complete_from_birth();
+        assert_eq!(index.provenance(), Some(TimelineProvenance::Birth));
+        index.seed_from_scan(&[entry(1, 10)], TimelineProvenance::ParentChain);
+        assert_eq!(index.provenance(), Some(TimelineProvenance::ParentChain));
+        index.observe(CommitVersion::new(1), Timestamp::from_micros(11));
+        assert_eq!(index.provenance(), None, "a conflicting observation");
+    }
+
+    /// D2-A (#3798): after a fill from rows, an index that was unproven or
+    /// carried a birth mark names the rows; one proven by another source keeps
+    /// it. A stale label on a poisoned index does not survive.
+    #[test]
+    fn complete_from_rows_names_its_source_truth_table() {
+        let through = CommitVersion::new(9);
+        let birth = || {
+            let index = RetainedCommitTimeline::new();
+            index.mark_complete_from_birth();
+            index
+        };
+        let seeded = |provenance| {
+            let index = RetainedCommitTimeline::new();
+            index.seed_from_scan(&[entry(1, 10)], provenance);
+            index
+        };
+        let poisoned = || {
+            let index = seeded(TimelineProvenance::ParentChain);
+            index.observe(CommitVersion::new(1), Timestamp::from_micros(11));
+            index
+        };
+        for (index, expected) in [
+            (RetainedCommitTimeline::new(), TimelineProvenance::OwnRows),
+            (birth(), TimelineProvenance::OwnRows),
+            (poisoned(), TimelineProvenance::OwnRows),
+            (
+                seeded(TimelineProvenance::ParentChain),
+                TimelineProvenance::ParentChain,
+            ),
+            (
+                seeded(TimelineProvenance::LegacyRows),
+                TimelineProvenance::LegacyRows,
+            ),
+            (
+                seeded(TimelineProvenance::CheckpointGroup { through }),
+                TimelineProvenance::CheckpointGroup { through },
+            ),
+        ] {
+            index.complete_from_rows(&[entry(2, 20)]);
+            assert_eq!(index.provenance(), Some(expected));
         }
     }
 
@@ -954,9 +1310,9 @@ mod tests {
         let plan = incomplete
             .persist_plan(CommitVersion::new(N as u64))
             .expect("plan");
-        incomplete.mark_incomplete_for_fork_recovery();
+        incomplete.mark_unproven();
         incomplete.adopt_segments(plan.revision, &refs[..1], None);
-        incomplete.seed_from_scan(&[]);
+        incomplete.seed_from_scan(&[], TimelineProvenance::OwnRows);
         assert!(incomplete
             .persist_plan(CommitVersion::new(N as u64))
             .expect("complete again")
@@ -1031,7 +1387,7 @@ mod tests {
         // An incomplete index seeds nothing.
         let incomplete = RetainedCommitTimeline::new();
         incomplete.seed_segments(&refs);
-        incomplete.seed_from_scan(&[]);
+        incomplete.seed_from_scan(&[], TimelineProvenance::OwnRows);
         assert!(incomplete
             .persist_plan(CommitVersion::new(1))
             .expect("plan")
@@ -1122,7 +1478,7 @@ mod tests {
         index.observe(CommitVersion::new(1), Timestamp::from_micros(10));
         index.observe_committed_at(CommitVersion::new(1), Timestamp::from_micros(1_788_000));
 
-        index.seed_from_scan(&[entry(1, 10), entry(2, 20)]);
+        index.seed_from_scan(&[entry(1, 10), entry(2, 20)], TimelineProvenance::OwnRows);
 
         let entries = index
             .materialized_entries(None)
@@ -1226,7 +1582,7 @@ mod tests {
             None
         );
 
-        index.seed_from_scan(&[entry(1, 10)]);
+        index.seed_from_scan(&[entry(1, 10)], TimelineProvenance::OwnRows);
         assert_eq!(
             index.committed_at_for_versions(&[CommitVersion::new(1)], None),
             Some(vec![Some(Timestamp::from_micros(100))])
@@ -1383,22 +1739,82 @@ mod tests {
         );
     }
 
-    /// Instants only ever arrive as a suffix. A dated entry followed by an
-    /// undated one means the index disagrees with itself — refuse rather than
-    /// resolve against a shape that should not exist.
+    /// #3798: recovery restores commits from their rows without an instant, so
+    /// an undated entry can follow a dated one. Once the search reaches one,
+    /// the target refuses, whatever dated entries follow: the undated commit's
+    /// instant is unknown and the clock may have stepped back. Targets whose
+    /// search stops before it still resolve.
     #[test]
-    fn wall_clock_refuses_a_dated_entry_followed_by_an_undated_one() {
-        let entries = [dated(1, 10, 100), entry(2, 20), dated(3, 30, 300)];
+    fn wall_clock_refuses_every_target_whose_search_reaches_an_undated_entry() {
+        let among = WallClockResolution::AmongUndatedCommits;
+        let interior = [dated(1, 10, 100), entry(2, 20), dated(3, 30, 300)];
+        for (target, expected) in [
+            (50, WallClockResolution::BeforeDatedHistory),
+            (99, WallClockResolution::BeforeDatedHistory),
+            (100, among),
+            (299, among),
+            (300, among),
+            (301, among),
+        ] {
+            assert_eq!(
+                resolve(&interior, target),
+                expected,
+                "interior, at {target}"
+            );
+        }
 
-        assert_eq!(
-            resolve(&entries, 150),
-            WallClockResolution::InconsistentDating
-        );
-        assert_eq!(
-            resolve(&entries, 50),
-            WallClockResolution::InconsistentDating,
-            "the shape is refused before any target comparison"
-        );
+        let tail = [dated(1, 10, 100), entry(2, 20)];
+        for (target, expected) in [
+            (99, WallClockResolution::BeforeDatedHistory),
+            (100, among),
+            (101, among),
+        ] {
+            assert_eq!(resolve(&tail, target), expected, "tail, at {target}");
+        }
+
+        let both = [
+            entry(1, 10),
+            dated(2, 20, 100),
+            dated(3, 30, 150),
+            entry(4, 40),
+            dated(5, 50, 200),
+        ];
+        for (target, expected) in [
+            (50, WallClockResolution::BeforeDatedWithUndatedPrefix),
+            (120, WallClockResolution::Matched(both[1])),
+            (150, among),
+            (200, among),
+        ] {
+            assert_eq!(
+                resolve(&both, target),
+                expected,
+                "prefix and interior, at {target}"
+            );
+        }
+
+        // The undated V2 really happened at 110, then the clock stepped back:
+        // as of 105 the answer is V1, and no rule can tell V3 is not.
+        let stepped_back = [dated(1, 10, 100), entry(2, 20), dated(3, 30, 101)];
+        assert_eq!(resolve(&stepped_back, 105), among);
+
+        let regressed = [
+            dated(1, 10, 100),
+            dated(2, 20, 105),
+            entry(3, 30),
+            dated(4, 40, 102),
+            dated(5, 50, 110),
+        ];
+        for (target, expected) in [
+            (103, WallClockResolution::Matched(regressed[0])),
+            (106, among),
+            (111, among),
+        ] {
+            assert_eq!(
+                resolve(&regressed, target),
+                expected,
+                "regressed, at {target}"
+            );
+        }
     }
 
     /// Commits inside one microsecond are indistinguishable by instant, so the
@@ -1446,7 +1862,7 @@ mod tests {
             "incomplete index cannot prove exactness"
         );
 
-        index.seed_from_scan(&[entry(1, 10)]);
+        index.seed_from_scan(&[entry(1, 10)], TimelineProvenance::OwnRows);
         assert_eq!(
             index.resolve_wall_clock(Timestamp::from_micros(100), None),
             Some(WallClockResolution::Matched(dated(1, 10, 100))),
@@ -1494,7 +1910,7 @@ mod tests {
 
     fn seeded(entries: &[RetainedTimelineEntry]) -> Arc<RetainedCommitTimeline> {
         let index = RetainedCommitTimeline::new();
-        index.seed_from_scan(entries);
+        index.seed_from_scan(entries, TimelineProvenance::OwnRows);
         index
     }
 
@@ -1669,7 +2085,7 @@ mod tests {
     fn seed_merges_scan_with_newer_observations() {
         let index = RetainedCommitTimeline::new();
         index.observe(CommitVersion::new(3), Timestamp::from_micros(30));
-        index.seed_from_scan(&[entry(1, 10), entry(2, 20)]);
+        index.seed_from_scan(&[entry(1, 10), entry(2, 20)], TimelineProvenance::OwnRows);
         assert_eq!(
             index.lookup_at_or_before(Timestamp::from_micros(30), None),
             Some(RetainedTimelineLookup::Matched(entry(3, 30)))
