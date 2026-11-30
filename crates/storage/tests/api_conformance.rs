@@ -192,19 +192,6 @@ fn api_conformance_branch_lifecycle_round_trip() {
         Some(b"parent-value".to_vec())
     );
 
-    let cleared = runtime
-        .branch(&BranchRequest::new(
-            branch,
-            BranchAction::Clear,
-            Some(BranchGeneration::new(1)),
-        ))
-        .expect("clear branch");
-    assert_eq!(cleared.operation(), BranchOperation::Cleared);
-    assert_eq!(
-        read_conformance_value(&runtime, branch, space.clone(), key.clone()),
-        None
-    );
-
     let deleted = runtime
         .branch(&BranchRequest::new(
             branch,

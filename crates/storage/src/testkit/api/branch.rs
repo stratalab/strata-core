@@ -21,7 +21,6 @@ pub struct StorageApiBranchModelOutcome {
     fork_current: usize,
     fork_at_version: usize,
     fork_at_timestamp: usize,
-    clears: usize,
     deletes: usize,
     recreate_transitions: usize,
     invalid_source_rejections: usize,
@@ -55,10 +54,6 @@ impl StorageApiBranchModelOutcome {
 
     pub const fn fork_at_timestamp(self) -> usize {
         self.fork_at_timestamp
-    }
-
-    pub const fn clears(self) -> usize {
-        self.clears
     }
 
     pub const fn deletes(self) -> usize {
@@ -104,7 +99,7 @@ pub fn check_storage_api_branch_model_contract(
         &mut outcome,
     )?;
     check_fork_routes(&mut runtime, &key, &old_value, &new_value, &mut outcome)?;
-    check_catalog_routes(&mut runtime, &key, &mut outcome)?;
+    check_catalog_routes(&mut runtime, &mut outcome)?;
     check_recreate_and_invalid_source(&mut runtime, &mut outcome)?;
 
     Ok(outcome)
@@ -237,7 +232,6 @@ fn check_fork_at_timestamp(
 
 fn check_catalog_routes(
     runtime: &mut StorageRuntime<'_>,
-    key: &[u8],
     outcome: &mut StorageApiBranchModelOutcome,
 ) -> Result<(), TestkitError> {
     let current_child = branch_id(0x52);
@@ -258,19 +252,7 @@ fn check_catalog_routes(
         return Err(TestkitError::new("list did not surface generated branches"));
     }
     outcome.lists += 1;
-
-    let cleared = runtime
-        .branch(&request(
-            current_child,
-            BranchAction::Clear,
-            Some(BranchGeneration::new(1)),
-        ))
-        .map_err(testkit_error)?;
-    if cleared.operation() != BranchOperation::Cleared {
-        return Err(TestkitError::new("clear did not report cleared operation"));
-    }
-    outcome.clears += 1;
-    assert_read_value(runtime, current_child, key, None, outcome)
+    Ok(())
 }
 
 fn check_recreate_and_invalid_source(

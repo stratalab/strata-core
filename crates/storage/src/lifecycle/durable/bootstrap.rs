@@ -165,7 +165,7 @@ pub(crate) struct LifecycleDurableLocalRuntime<'a, S = CommitManualTimestampSour
     // makes the runtime `!Sync`, which is fine behind the runtime mutex (only
     // `Send` is required, as for the WAL service's `sealed_retention` cache).
     pub(super) retention_watermark: Cell<CachedRetentionWatermark>,
-    // Released table references from `clear_branch`/`delete_branch` queue
+    // Released table references from `delete_branch` queue
     // here until the next retention pass drains them. In-memory only —
     // restart loses the buffer; durable persistence of release tombstones
     // is tracked in the closeout doc as a separate workstream.
@@ -175,7 +175,7 @@ pub(crate) struct LifecycleDurableLocalRuntime<'a, S = CommitManualTimestampSour
     // recovery so monotonicity holds across restarts.
     pub(super) branch_catalog_sequence: u64,
     // Pending-releases manifest publish sequence counter. Increments on
-    // each PendingReleasesManifest publication (push by clear/delete or
+    // each PendingReleasesManifest publication (push by delete or
     // drain by retention). Loaded from the manifest on recovery so the
     // sequence remains monotonic across restarts. Zero before the first
     // publication.
@@ -1628,37 +1628,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         }
     }
 
-    pub(crate) fn clear_branch(
-        &mut self,
-        branch_id: BranchId,
-        generation_guard: CommitBranchGenerationGuard,
-    ) -> LifecycleResult<crate::lifecycle::LifecycleBranchClearOutcome> {
-        require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
-        let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let outcome = self
-            .branch_catalog
-            .clear_branch(branch_id, generation_guard)?;
-        let plan = outcome.release_plan().clone();
-        if !plan.protected_tables().is_empty() {
-            if let Ok(health) =
-                crate::lifecycle::telemetry_health_debt("pinned view blocks clear/delete release")
-            {
-                self.record_recovery_health(Some(&health));
-            }
-        }
-        self.pending_releases.push(plan);
-        self.publish_branch_catalog()?;
-        self.publish_pending_releases()?;
-        // Table-object GC: the buffered release plan (and the refs the clear dropped) are
-        // reclaimed by the retention → quarantine → purge cycle. Best-effort, coalescing.
-        let _ = self.enqueue_maintenance(
-            crate::lifecycle::MaintenanceTaskRequest::table_object_retention(branch_id),
-        );
-        // BS2.3: clear reset the branch to an empty state; republish the (now empty) snapshot.
-        self.publish_branch_snapshot(branch_id);
-        Ok(outcome)
-    }
-
     pub(crate) fn delete_branch(
         &mut self,
         branch_id: BranchId,
@@ -1678,7 +1647,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         let plan = outcome.release_plan().clone();
         if !plan.protected_tables().is_empty() {
             if let Ok(health) =
-                crate::lifecycle::telemetry_health_debt("pinned view blocks clear/delete release")
+                crate::lifecycle::telemetry_health_debt("pinned view blocks delete release")
             {
                 self.record_recovery_health(Some(&health));
             }
@@ -1729,7 +1698,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     }
 
     /// Publish a fresh `PendingReleasesManifest` reflecting the current
-    /// in-memory buffer. Called after `clear_branch`, `delete_branch`,
+    /// in-memory buffer. Called after `delete_branch`
     /// and after each retention drain that consumed entries. The
     /// sequence counter advances monotonically so recovery can resolve
     /// concurrent-writer scenarios across restarts.
@@ -1759,8 +1728,9 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
 fn pending_releases_to_durable_entries(
     plans: &[crate::branch::facts::BranchReleasePlan],
 ) -> Result<Vec<crate::format::PendingReleasesEntry>, crate::format::FormatError> {
-    // Group by branch_id; multiple plans for the same branch (multiple
-    // clear/delete operations between drains) merge their releasable
+    // Group by branch_id; multiple plans for the same branch id (a delete,
+    // a recreate under a new generation and another delete, all between
+    // drains) merge their releasable
     // tables into a single entry. Entries are sorted by branch_id byte
     // order to match the manifest's canonical encoding.
     use std::collections::BTreeMap;

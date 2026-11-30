@@ -68,41 +68,6 @@ fn prefix_scan_branch_a_does_not_emit_branch_b_rows() {
 }
 
 #[test]
-fn clear_branch_a_does_not_change_branch_b() {
-    let branch_a = branch_id(51);
-    let branch_b = branch_id(52);
-    let key_b = physical_key(branch_b, b"branch-b");
-    let mut catalog = LifecycleBranchCatalog::new(BranchRuntimeConfig::default()).expect("catalog");
-    catalog
-        .create_branch(branch_a, generation(1), None)
-        .expect("create a");
-    catalog
-        .create_branch(branch_b, generation(1), None)
-        .expect("create b");
-    catalog
-        .branch_state_mut(branch_b, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("state b")
-        .append_committed_row(put_row(branch_b, 2, b"branch-b", b"b"))
-        .expect("append b");
-
-    catalog
-        .clear_branch(branch_a, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear a");
-
-    assert_eq!(
-        catalog
-            .capture_read_view(branch_b)
-            .expect("view b")
-            .latest(&key_b)
-            .expect("read b")
-            .expect("row b")
-            .row()
-            .value(),
-        b"b"
-    );
-}
-
-#[test]
 fn delete_branch_a_does_not_change_branch_b() {
     let branch_a = branch_id(77);
     let branch_b = branch_id(78);

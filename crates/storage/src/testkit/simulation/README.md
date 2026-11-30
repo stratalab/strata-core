@@ -128,8 +128,8 @@ a finding reproduces under its own profile only. The probes check:
 timestamp reads at, after, before and past a commit; exact versions on and
 off the timeline, and refusal below the published floor; key history; floor
 monotonicity; reopen health; and commit-timestamp monotonicity. `pruning(w)` adds pruning compactions under a
-retention window, `with_clears()` adds branch clears, and
-`with_system_branch()` keeps a second branch always live (the engine's shape).
+retention window, and `with_system_branch()` keeps a second branch always
+live (the engine's shape).
 
 A probe mismatch is a finding, not an abort: the trajectory continues, and
 the finding's signature names the probe, the branch's origin and the refusal

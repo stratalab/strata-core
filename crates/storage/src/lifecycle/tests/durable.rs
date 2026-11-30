@@ -2828,27 +2828,6 @@ fn cross_branch_commit_after_quiesce_rejects() {
 }
 
 #[test]
-fn durable_clear_branch_requires_quiesce_and_rejects_when_branch_guard_active() {
-    let backend: &'static DurableTestBackend =
-        crate::testkit::leak_static(DurableTestBackend::new());
-    let branch = branch_id(0x50);
-    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
-    let pre_branches = runtime.list_branches(false).len();
-
-    let guard = runtime
-        .guard_set()
-        .try_acquire_branch_guard(branch)
-        .expect("active commit guard");
-
-    let error = runtime
-        .clear_branch(branch, generation_guard())
-        .expect_err("clear_branch must reject while branch guard is active");
-    assert_quiesce_unavailable(&error);
-    assert_eq!(runtime.list_branches(false).len(), pre_branches);
-    drop(guard);
-}
-
-#[test]
 fn durable_delete_branch_requires_quiesce_and_rejects_when_branch_guard_active() {
     let backend: &'static DurableTestBackend =
         crate::testkit::leak_static(DurableTestBackend::new());
@@ -2973,7 +2952,7 @@ fn branch_lifecycle_quiesce_guard_releases_on_failure_so_followup_acquire_succee
     let branch = branch_id(0x58);
     let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
 
-    // Hold a branch guard so the next clear_branch call fails on quiesce
+    // Hold a branch guard so the next delete_branch call fails on quiesce
     // acquisition. The wrapper returns an error; if RAII Drop did not run,
     // the runtime's guard set would remain quiesced and subsequent attempts
     // would keep failing even after the guard is released.
@@ -2981,11 +2960,10 @@ fn branch_lifecycle_quiesce_guard_releases_on_failure_so_followup_acquire_succee
         .guard_set()
         .try_acquire_branch_guard(branch)
         .expect("active commit guard");
-    let first_attempt = runtime.clear_branch(branch, generation_guard());
-    assert!(
-        first_attempt.is_err(),
-        "first clear_branch attempt must fail while guard held"
-    );
+    let first_attempt = runtime
+        .delete_branch(branch, generation_guard(), None)
+        .expect_err("first delete_branch attempt must fail while guard held");
+    assert_quiesce_unavailable(&first_attempt);
     drop(guard);
 
     // The wrapper's failure must have released the quiesce token via the
@@ -2999,8 +2977,8 @@ fn branch_lifecycle_quiesce_guard_releases_on_failure_so_followup_acquire_succee
 
     // And the wrapper should now succeed because no guard is held.
     runtime
-        .clear_branch(branch, generation_guard())
-        .expect("clear_branch succeeds once guard is released");
+        .delete_branch(branch, generation_guard(), None)
+        .expect("delete_branch succeeds once guard is released");
 }
 
 fn assert_quiesce_unavailable(error: &LifecycleError) {

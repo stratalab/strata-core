@@ -42,8 +42,8 @@ Scope: durable local mode. Cache mode has no recovery.
   Inheritance is recorded durably at fork, as copy-on-write children already do.
 - **R4. Destructive operations are durable.** What a delete or a prune removed
   stays removed across every recovery path: WAL replay, checkpoint install,
-  table manifests, timeline groups and fork rebuilds. Clear fails this today
-  (M3), and D3 removes it.
+  table manifests, timeline groups and fork rebuilds. Clear failed this (M3),
+  and D3 removed it (#3793).
 - **R5. Clocks resume above the lineage.** Versions resume above every surviving
   durable reference (MVCC-008); commit timestamps above every surviving row
   (MVCC-007, #3803).
@@ -64,7 +64,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790 |
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork | R3, R6 | #3795, #3801, #3806 |
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
-| Clear | Catalog `state_revision` only | Not read at recovery | R4 | #3793, #3809 |
+| Clear | Removed by D3 (#3793) | None | R4 | None |
 | Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage | R1, R2 | #3804 |
 | Table objects | Manifests and the release ledger | Mark, sweep, purge | R4 | #3805 |
 
@@ -130,7 +130,8 @@ every open re-derives it from the source's recovered state
   history omits them silently (#3795, seed 116).
 - A source cleared since the fork leaves nothing to rebuild, so the child
   loses its inherited rows (#3809, `pin_3809_*`). Delete refuses this case
-  (`require_no_recovery_dependent_children`); clear does not check it.
+  (`require_no_recovery_dependent_children`); clear did not check it, and D3
+  removed clear (#3793).
 
 Fixed by #3795 (D1, DUR-008): an eager fork writes its copied rows as durable
 tables at the fork and publishes the child's manifest, which carries its
@@ -143,8 +144,8 @@ rows wait in memory, and a manifest published before they flush omits them).
 An eager fork whose tables cannot be written (over the generated-artifact
 budget, say) keeps its rows in memory and is rebuilt as before. Children forked
 before the fix keep the old behaviour (#3822). Clearing a source no longer
-takes a durable eager child's rows (#3809's symptom), though clear itself still
-is not durable (M3).
+takes a durable eager child's rows (#3809's symptom), and D3 has since removed
+clear (M3).
 
 ### M3. Clear is not durable (R4)
 
@@ -154,6 +155,12 @@ recovery never reads `state_revision`. Every recovery path then brings the
 pre-clear branch back: WAL records, checkpoint rows, table manifests and
 timeline groups (#3793, `pin_3793_*`). One trajectory fails the reopen outright
 on the flush watermark.
+
+Fixed by #3793 (D3): `BranchAction::Clear` and every layer under it are
+removed, along with the simulation's clear grammar and its two pins. Nothing
+outside `crates/storage` issued it. An absence guard
+(`crates/storage/tests/branch_clear_absence.rs`) keeps it out until a clear
+comes back with a durable design that every recovery path respects (R4).
 
 ## Decisions
 

@@ -264,7 +264,7 @@ The read view must remain valid while concurrent branch mutations happen:
 - branch-level compaction
 - inherited layer materialization
 - fork
-- branch clear/delete
+- branch delete
 - recovery-time state rebuild
 
 Readers must never see a partial branch state. A reader may see either the old
@@ -321,7 +321,7 @@ Required invariants:
 4. If table publication succeeds but branch-state publication fails, L6 must
    either roll back the in-memory install or report a typed visible-but-not-
    durable state that L8 can reconcile.
-5. A branch clear/delete racing with flush must not resurrect a deleted branch.
+5. A branch delete racing with flush must not resurrect a deleted branch.
 6. Flush output becomes branch-owned table reachability only through an L6 state
    transition and an L4-published reachability record.
 
@@ -678,10 +678,11 @@ L6 must not know primitive snapshot DTOs. Engine may decode primitive-shaped
 sections if the format still uses them. Storage should receive generic rows or
 opaque storage-family rows.
 
-## Branch Deletion And Clearing
+## Branch Deletion
 
-Clearing a branch is a storage mutation over branch-local state and inherited
-references.
+Deleting a branch is a storage mutation over branch-local state and inherited
+references. (Storage offered a branch clear too; recovery contract D3 removed
+it because it was not durable, #3793.)
 
 L6 owns:
 
@@ -818,9 +819,9 @@ Required test families:
 20. Fault tests for branch manifest publish failure.
 21. Property tests for latest/getv/history consistency over one row chain.
 22. Fuzz tests for branch key decoding/rewriting.
-23. Concurrency tests for fork vs writes, materialization vs writes, and clear
+23. Concurrency tests for fork vs writes, materialization vs writes, and delete
     branch vs flush/compaction.
-24. Pinned read views during flush, compaction, materialization, and clear.
+24. Pinned read views during flush, compaction, materialization, and delete.
 25. Flush publish failure and visible-but-not-durable reconciliation.
 26. Fork publish failure before destination visibility.
 27. Branch compaction output install and shared-table reachability safety.

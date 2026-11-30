@@ -533,7 +533,7 @@ impl MaintenanceTaskRequest {
 
     /// Table-object retention (the GC mark) for `branch_id`'s runtime — the same
     /// `Retention`/`Branch` shape the public `Reclaim` API enqueues, emitted automatically when a
-    /// publish drops table refs, when a branch clear/delete buffers a release plan, and once after
+    /// publish drops table refs, when a branch delete buffers a release plan, and once after
     /// recovery (reconciling any prior session's backlog). Branch-scoped only: the table-object
     /// path never touches snapshots (no implicit snapshot pruning).
     pub(crate) fn table_object_retention(branch_id: BranchId) -> Self {

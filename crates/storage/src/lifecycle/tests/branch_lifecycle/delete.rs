@@ -1,43 +1,6 @@
 use super::*;
 
 #[test]
-fn clear_branch_new_view_empty_and_pinned_view_keeps_old_rows() {
-    let branch = branch_id(4);
-    let key = physical_key(branch, b"clear-key");
-    let mut catalog = catalog_with_branch(branch, generation(1));
-    catalog
-        .branch_state_mut(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("state")
-        .append_committed_row(put_row(branch, 3, b"clear-key", b"before"))
-        .expect("append");
-    let pinned = catalog.capture_read_view(branch).expect("pinned view");
-
-    let outcome = catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
-
-    assert_eq!(outcome.descriptor().status(), LifecycleBranchStatus::Active);
-    assert_eq!(outcome.descriptor().state_revision(), 2);
-    assert_eq!(outcome.release_plan().released_branch_id(), branch);
-    assert!(outcome.release_plan().removed_refs().is_empty());
-    assert_eq!(
-        pinned
-            .latest(&key)
-            .expect("pinned read")
-            .expect("old row")
-            .row()
-            .value(),
-        b"before"
-    );
-    assert!(catalog
-        .capture_read_view(branch)
-        .expect("new view")
-        .latest(&key)
-        .expect("new read")
-        .is_none());
-}
-
-#[test]
 fn pinned_view_survives_snapshot_state_replacement() {
     let branch = branch_id(5);
     let key = physical_key(branch, b"snapshot-replace-pin");
@@ -84,51 +47,6 @@ fn pinned_view_survives_snapshot_state_replacement() {
             .row()
             .value(),
         b"new"
-    );
-}
-
-#[test]
-fn clear_branch_keeps_branch_id_and_generation_active() {
-    let branch = branch_id(55);
-    let mut catalog = catalog_with_branch(branch, generation(3));
-    let outcome = catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(3)))
-        .expect("clear");
-
-    assert_eq!(outcome.descriptor().branch_id(), branch);
-    assert_eq!(outcome.descriptor().generation(), generation(3));
-    assert_eq!(outcome.descriptor().status(), LifecycleBranchStatus::Active);
-}
-
-#[test]
-fn clear_branch_rejects_missing_branch() {
-    let missing = branch_id(56);
-    let mut catalog = LifecycleBranchCatalog::new(BranchRuntimeConfig::default()).expect("catalog");
-
-    assert_eq!(
-        catalog.clear_branch(missing, CommitBranchGenerationGuard::exact(generation(1))),
-        Err(LifecycleError::BranchNotFound { branch_id: missing })
-    );
-}
-
-#[test]
-fn clear_branch_rejects_deleted_branch() {
-    let branch = branch_id(57);
-    let mut catalog = catalog_with_branch(branch, generation(1));
-    catalog
-        .delete_branch(
-            branch,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            Some(CommitVersion::new(2)),
-        )
-        .expect("delete");
-
-    assert_eq!(
-        catalog.clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1))),
-        Err(LifecycleError::BranchNotWritable {
-            branch_id: branch,
-            state: "deleted",
-        })
     );
 }
 
@@ -275,8 +193,12 @@ fn pinned_reachability_protects_removed_tables_from_release() {
     let pinned = catalog.pin_reachability(branch).expect("pin");
 
     let outcome = catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
+        .delete_branch(
+            branch,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            Some(CommitVersion::new(3)),
+        )
+        .expect("delete");
 
     assert_eq!(pinned.table_refs().len(), 1);
     assert!(outcome.release_plan().releasable_tables().is_empty());
@@ -345,21 +267,34 @@ fn pinned_view_release_unblocks_retention_candidate() {
         .pin_reachability(branch)
         .expect("pinned reachability");
     let protected = catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
+        .delete_branch(
+            branch,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            Some(CommitVersion::new(3)),
+        )
+        .expect("delete");
     assert_eq!(protected.release_plan().protected_tables().len(), 1);
 
     assert!(catalog.release_pinned_reachability(&pin));
+    // The recreated branch holds the same rows, so the same table: a pin
+    // that was not released would still protect it.
+    catalog
+        .create_branch(branch, generation(2), Some(CommitVersion::new(4)))
+        .expect("recreate");
     catalog
         .replace_active_branch_state(
             branch,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            owned_state(branch, &[put_row(branch, 3, b"release-pin-2", b"value")]),
+            CommitBranchGenerationGuard::exact(generation(2)),
+            owned_state(branch, &[put_row(branch, 2, b"release-pin", b"value")]),
         )
         .expect("replace new state");
     let unprotected = catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear without pin");
+        .delete_branch(
+            branch,
+            CommitBranchGenerationGuard::exact(generation(2)),
+            Some(CommitVersion::new(6)),
+        )
+        .expect("delete without pin");
     assert_eq!(unprotected.release_plan().releasable_tables().len(), 1);
 }
 
@@ -425,154 +360,6 @@ fn repeated_pinned_reachability_for_same_branch_is_deduped() {
 
     assert!(outcome.release_plan().releasable_tables().is_empty());
     assert_eq!(outcome.release_plan().protected_tables().len(), 1);
-}
-
-#[test]
-fn clear_branch_removes_active_frozen_owned_and_inherited_rows() {
-    let source = branch_id(42);
-    let child = branch_id(43);
-    let child_key = physical_key(child, b"clear-inherited");
-    let mut catalog = catalog_with_branch(source, generation(1));
-    catalog
-        .replace_active_branch_state(
-            source,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            owned_state(source, &[put_row(source, 2, b"clear-inherited", b"parent")]),
-        )
-        .expect("replace source");
-    catalog
-        .fork_current(source, child, generation(1), None)
-        .expect("fork");
-    assert!(catalog
-        .capture_read_view(child)
-        .expect("before clear")
-        .latest(&child_key)
-        .expect("read")
-        .is_some());
-
-    catalog
-        .clear_branch(child, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear child");
-
-    assert!(catalog
-        .capture_read_view(child)
-        .expect("after clear")
-        .latest(&child_key)
-        .expect("read")
-        .is_none());
-}
-
-#[test]
-fn clear_branch_after_clear_accepts_new_commits() {
-    let branch = branch_id(44);
-    let key = physical_key(branch, b"after-clear");
-    let mut catalog = catalog_with_branch(branch, generation(1));
-    catalog
-        .branch_state_mut(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("state")
-        .append_committed_row(put_row(branch, 1, b"after-clear", b"old"))
-        .expect("append old");
-    catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
-    catalog
-        .branch_state_mut(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("state")
-        .append_committed_row(put_row(branch, 2, b"after-clear", b"new"))
-        .expect("append new");
-
-    assert_eq!(
-        catalog
-            .capture_read_view(branch)
-            .expect("view")
-            .latest(&key)
-            .expect("read")
-            .expect("row")
-            .row()
-            .value(),
-        b"new"
-    );
-}
-
-#[test]
-fn clear_branch_stale_compaction_output_cannot_resurrect_rows() {
-    let branch = branch_id(45);
-    let mut catalog = catalog_with_branch(branch, generation(1));
-    let old_state = owned_state(branch, &[put_row(branch, 2, b"stale-output", b"old")]);
-    catalog
-        .replace_active_branch_state(
-            branch,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            old_state.clone(),
-        )
-        .expect("replace source");
-    let stale_descriptor = catalog.lookup(branch).expect("descriptor");
-    catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
-
-    assert_eq!(
-        catalog.replace_active_branch_state_with_descriptor(stale_descriptor, old_state),
-        Err(LifecycleError::BranchNotWritable {
-            branch_id: branch,
-            state: "stale branch descriptor",
-        })
-    );
-}
-
-#[test]
-fn clear_branch_stale_flush_output_cannot_resurrect_rows() {
-    let branch = branch_id(94);
-    let mut catalog = catalog_with_branch(branch, generation(1));
-    let stale_state = owned_state(branch, &[put_row(branch, 2, b"stale-flush", b"old")]);
-    catalog
-        .replace_active_branch_state(
-            branch,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            stale_state.clone(),
-        )
-        .expect("replace");
-    let descriptor = catalog.lookup(branch).expect("descriptor");
-    catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
-
-    assert_eq!(
-        catalog.replace_active_branch_state_with_descriptor(descriptor, stale_state),
-        Err(LifecycleError::BranchNotWritable {
-            branch_id: branch,
-            state: "stale branch descriptor",
-        })
-    );
-}
-
-#[test]
-fn clear_branch_stale_materialization_output_cannot_resurrect_rows() {
-    let branch = branch_id(95);
-    let mut catalog = catalog_with_branch(branch, generation(1));
-    let stale_state = owned_state(
-        branch,
-        &[put_row(branch, 2, b"stale-materialization", b"old")],
-    );
-    catalog
-        .replace_active_branch_state(
-            branch,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            stale_state.clone(),
-        )
-        .expect("replace");
-    let descriptor = catalog.lookup(branch).expect("descriptor");
-    catalog
-        .clear_branch(branch, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear");
-
-    assert_eq!(
-        catalog.replace_active_branch_state_with_descriptor(descriptor, stale_state),
-        Err(LifecycleError::BranchNotWritable {
-            branch_id: branch,
-            state: "stale branch descriptor",
-        })
-    );
 }
 
 #[test]
@@ -886,8 +673,12 @@ fn pinned_view_inherited_layer_rows_remain_readable() {
     let view = catalog.capture_read_view(child).expect("child view");
     // Verify reads through inherited layer survive after capture.
     catalog
-        .clear_branch(child, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear child");
+        .delete_branch(
+            child,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            Some(CommitVersion::new(4)),
+        )
+        .expect("delete child");
 
     assert_eq!(
         view.latest(&child_key)
@@ -928,10 +719,14 @@ fn pinned_view_materialized_rows_remain_readable() {
         )
         .expect("materialize");
     let view = catalog.capture_read_view(child).expect("child view");
-    // Now clear; the pinned view must still see the materialized rows.
+    // Now delete; the pinned view must still see the materialized rows.
     catalog
-        .clear_branch(child, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear child");
+        .delete_branch(
+            child,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            Some(CommitVersion::new(4)),
+        )
+        .expect("delete child");
 
     assert_eq!(
         view.latest(&child_key)
@@ -944,7 +739,7 @@ fn pinned_view_materialized_rows_remain_readable() {
 }
 
 #[test]
-fn clear_branch_release_facts_name_owned_and_inherited_tables() {
+fn delete_branch_release_facts_name_inherited_tables() {
     let parent = branch_id(150);
     let child = branch_id(151);
     let mut catalog = catalog_with_branch(parent, generation(1));
@@ -956,25 +751,21 @@ fn clear_branch_release_facts_name_owned_and_inherited_tables() {
             owned_state(parent, &[put_row(parent, 2, b"release-owned", b"parent")]),
         )
         .expect("seed parent");
-    // Child inherits parent's table, then gets its own owned table after fork.
+    // The child inherits the parent's table as a layer.
     catalog
         .fork_current(parent, child, generation(1), None)
         .expect("fork");
-    // Replace the child's state with both inherited layer and its own
-    // owned table by going through replace_active_branch_state with
-    // owned_state — owned_state's snapshot install creates an owned
-    // table in the child. After replace, the child has both an inherited
-    // layer (from the fork) and an owned table (from the snapshot install).
-    let child_state = catalog.branch_state(child).expect("child state").clone();
-    let _ = child_state; // not directly used; we just verified clone path.
 
     let outcome = catalog
-        .clear_branch(child, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("clear child");
+        .delete_branch(
+            child,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            Some(CommitVersion::new(3)),
+        )
+        .expect("delete child");
 
-    // Clear must surface the child's removed refs (the inherited layer
-    // and whatever owned tables existed). Verify at least the inherited
-    // ref is present.
+    // Delete must surface the child's removed refs, the inherited layer
+    // among them.
     let removed_kinds: std::collections::BTreeSet<&'static str> = outcome
         .release_plan()
         .removed_refs()
