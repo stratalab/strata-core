@@ -1180,8 +1180,9 @@ pub(super) fn decode_durable_base_branches(
 /// this is a no-op. Otherwise seed from a one-time scan of the branch's
 /// legacy timeline-space rows, which hold only pre-W3.1c history, merged with
 /// what WAL replay observed. That misses inherited history the child's layers
-/// still hold (#3766, #3790). Parentless branches complete from their rows
-/// instead (`complete_branch_timeline_from_rows`, #3798).
+/// still hold, so recovery labels such a child `UnverifiedFork` (#3766) and
+/// its pre-fork reads refuse (#3790). Parentless branches complete from their
+/// rows instead (`complete_branch_timeline_from_rows`, #3798).
 pub(crate) fn ensure_branch_timeline_complete(branch: &BranchLocalState) -> LifecycleResult<()> {
     if branch.retained_timeline().is_complete() {
         return Ok(());

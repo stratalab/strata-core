@@ -128,21 +128,81 @@ pub(crate) enum RetainedVersionLookup {
 /// complete. A recovered index may claim completeness only from sources that
 /// cover the branch's surviving rows, so recovery reads the provenance to learn
 /// what is still left to fill from those rows (`rows_fill_floor`).
+///
+/// #3766: it also says whether the index holds the history a fork child
+/// inherited (`provenance_proves_history`). Every source but `UnverifiedFork`
+/// does: a source that would leave that history out is labelled
+/// `UnverifiedFork` instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TimelineProvenance {
     /// Created in process: every commit since flowed through `observe`.
     Birth,
     /// Restored from a checkpoint's timeline group. It covers the branch's
     /// commits at or below the checkpoint watermark `through`, and no others.
+    /// Recovery relabels a fork child's group once it checks it against the
+    /// parent chain, so only a parentless branch keeps this label.
     CheckpointGroup { through: CommitVersion },
-    /// Seeded from the parent's index, at or below the fork version.
+    /// Seeded from the parent's index, at or below the fork version, where
+    /// the parent's index proves its own history.
     ParentChain,
-    /// Rebuilt from the branch's own rows.
+    /// Rebuilt from the own rows of a branch with no inherited layers, which
+    /// hold its whole history.
     OwnRows,
     /// Seeded from a scan of the legacy timeline-row space, which W3.1c
     /// stopped writing, so it proves no history since. Recovery uses it only
-    /// for a fork child its parent could not seed (#3766).
+    /// for a fork child its parent could not seed, and fills it from the
+    /// child's own rows.
     LegacyRows,
+    /// #3766: a fork child's index that nothing shows to hold the history the
+    /// child inherited. It was seeded from a parent chain that does not prove
+    /// its own history, rebuilt from the rows of a branch that inherits
+    /// layers, or restored from a checkpoint group that recovery could not
+    /// check against the parent chain. Its entries still serve reads.
+    UnverifiedFork,
+}
+
+/// #3766: whether an index labelled `provenance` holds every commit of its
+/// branch's history, so a miss before its first entry is before the branch's
+/// first commit. A complete index does unless nothing verified the history its
+/// fork child inherited. An unproven index (`None`) leaves lookups to a scan of
+/// the branch's own rows, which hold its whole history only when it inherits
+/// no layers.
+pub(crate) const fn provenance_proves_history(
+    provenance: Option<TimelineProvenance>,
+    inherits_layers: bool,
+) -> bool {
+    match provenance {
+        Some(TimelineProvenance::UnverifiedFork) => false,
+        Some(_) => true,
+        None => !inherits_layers,
+    }
+}
+
+/// #3766: the label for a fork child's index checked against its parent
+/// chain, given the parent index's provenance (`None` when the index is
+/// unproven or no chain covers the child). The child proves its inherited
+/// history only if the parent's index proves the parent's own. A fork at
+/// version zero inherits no history, so it proves it whatever its parent.
+pub(crate) fn parent_chain_provenance(
+    parent: Option<TimelineProvenance>,
+    fork_version: CommitVersion,
+) -> TimelineProvenance {
+    match parent {
+        _ if fork_version == CommitVersion::ZERO => TimelineProvenance::ParentChain,
+        None | Some(TimelineProvenance::UnverifiedFork) => TimelineProvenance::UnverifiedFork,
+        Some(_) => TimelineProvenance::ParentChain,
+    }
+}
+
+/// #3766: the label for an index rebuilt from a branch's own rows. They hold
+/// the whole history of a branch with no inherited layers, and none of the
+/// history one inherits.
+pub(crate) const fn own_rows_provenance(inherits_layers: bool) -> TimelineProvenance {
+    if inherits_layers {
+        TimelineProvenance::UnverifiedFork
+    } else {
+        TimelineProvenance::OwnRows
+    }
 }
 
 /// D2-A (#3798): the version at or below which `provenance` already proves a
@@ -220,10 +280,11 @@ pub(crate) struct TimelineChunkPlan {
     pub(crate) tail: std::ops::Range<usize>,
 }
 
-/// D2-A (#3798): merge row facts into an index's entries, both in version
-/// order. Returns the merged entries and the position of the first one taken
-/// from `rows`, or `None` when a row disagrees with a held entry's timestamp.
-/// A held entry wins a tie, because it may carry the commit's instant.
+/// D2-A (#3798): merge row facts, or a parent chain's entries (#3766), into
+/// an index's entries, both in version order. Returns the merged entries and
+/// the position of the first one taken from `rows`, or `None` when a row
+/// disagrees with a held entry's timestamp. A held entry wins a tie, because it
+/// may carry the commit's instant.
 fn merge_row_facts(
     held: &[RetainedTimelineEntry],
     rows: &[RetainedTimelineEntry],
@@ -285,6 +346,24 @@ impl RetainedTimelineState {
         self.sealed.truncate(at / TIMELINE_CHUNK_ENTRIES);
         self.tail = None;
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Merge `facts` into the entries (`merge_row_facts`). Returns false, and
+    /// changes nothing, when a fact contradicts a held entry. Durable segment
+    /// refs survive up to the first inserted entry.
+    fn merge_facts(&mut self, facts: &[RetainedTimelineEntry]) -> bool {
+        let Some((merged, first_inserted)) = merge_row_facts(&self.entries, facts) else {
+            return false;
+        };
+        if let Some(at) = first_inserted {
+            self.timestamps_monotonic = merged
+                .windows(2)
+                .all(|pair| pair[0].commit_timestamp() <= pair[1].commit_timestamp());
+            self.entries = merged;
+            // #3643: chunks before the first insertion hold the same entries.
+            self.rewrote_entry(at);
+        }
+        true
     }
 }
 
@@ -349,6 +428,18 @@ impl RetainedCommitTimeline {
     pub(crate) fn mark_unproven(&self) {
         let mut state = self.inner.write();
         state.complete = false;
+    }
+
+    /// #3766: no entries and no claim, as a restored fork child's index is
+    /// before its parent chain seeds it.
+    #[cfg(test)]
+    pub(crate) fn reset_for_test(&self) {
+        let mut state = self.inner.write();
+        state.entries.clear();
+        state.complete = false;
+        state.sealed.clear();
+        state.tail = None;
+        state.revision = state.revision.wrapping_add(1);
     }
 
     /// W3.1b: the persistable form — entries with version ≤ `bound`, in
@@ -517,22 +608,36 @@ impl RetainedCommitTimeline {
     /// Durable segment refs survive up to the first inserted entry.
     pub(crate) fn complete_from_rows(&self, rows: &[RetainedTimelineEntry]) {
         let mut state = self.inner.write();
-        let Some((merged, first_inserted)) = merge_row_facts(&state.entries, rows) else {
+        if !state.merge_facts(rows) {
             state.complete = false;
             return;
-        };
-        if let Some(at) = first_inserted {
-            state.timestamps_monotonic = merged
-                .windows(2)
-                .all(|pair| pair[0].commit_timestamp() <= pair[1].commit_timestamp());
-            state.entries = merged;
-            // #3643: chunks before the first insertion hold the same entries.
-            state.rewrote_entry(at);
         }
         if !state.complete || state.provenance == Some(TimelineProvenance::Birth) {
             state.provenance = Some(TimelineProvenance::OwnRows);
         }
         state.complete = true;
+    }
+
+    /// #3766: check a complete fork child's index against its parent chain,
+    /// once recovery has finished the parent's. `entries` is the parent's
+    /// index at or below the fork version, and `provenance` says whether the
+    /// parent's index proves its own history (`ParentChain`) or not
+    /// (`UnverifiedFork`). An entry the index lacks is taken in, and the index
+    /// takes `provenance`. An entry that contradicts a held one proves
+    /// nothing: the index keeps its entries and is labelled `UnverifiedFork`.
+    /// With no `entries` (no parent chain covers the child) it is only
+    /// relabelled. Durable segment refs survive up to the first insertion.
+    pub(crate) fn adopt_parent_chain(
+        &self,
+        entries: &[RetainedTimelineEntry],
+        provenance: TimelineProvenance,
+    ) {
+        let mut state = self.inner.write();
+        state.provenance = Some(if state.merge_facts(entries) {
+            provenance
+        } else {
+            TimelineProvenance::UnverifiedFork
+        });
     }
 
     /// #3643: what a checkpoint at `bound` must make durable. `None` unless the
@@ -1144,10 +1249,147 @@ mod tests {
                 seeded(TimelineProvenance::CheckpointGroup { through }),
                 TimelineProvenance::CheckpointGroup { through },
             ),
+            (
+                seeded(TimelineProvenance::UnverifiedFork),
+                TimelineProvenance::UnverifiedFork,
+            ),
         ] {
             index.complete_from_rows(&[entry(2, 20)]);
             assert_eq!(index.provenance(), Some(expected));
         }
+    }
+
+    /// #3766: a complete index proves its branch's history unless nothing
+    /// verified the history its fork child inherited. An unproven index leaves
+    /// lookups to the branch's own rows, which prove it only for a branch with
+    /// no inherited layers.
+    #[test]
+    fn provenance_proves_history_truth_table() {
+        let through = CommitVersion::new(9);
+        for (provenance, without_layers, with_layers) in [
+            (None, true, false),
+            (Some(TimelineProvenance::Birth), true, true),
+            (
+                Some(TimelineProvenance::CheckpointGroup { through }),
+                true,
+                true,
+            ),
+            (Some(TimelineProvenance::ParentChain), true, true),
+            (Some(TimelineProvenance::OwnRows), true, true),
+            (Some(TimelineProvenance::LegacyRows), true, true),
+            (Some(TimelineProvenance::UnverifiedFork), false, false),
+        ] {
+            assert_eq!(
+                provenance_proves_history(provenance, false),
+                without_layers,
+                "{provenance:?} without inherited layers"
+            );
+            assert_eq!(
+                provenance_proves_history(provenance, true),
+                with_layers,
+                "{provenance:?} with inherited layers"
+            );
+        }
+    }
+
+    /// #3766: a parent chain proves a child's inherited history only from a
+    /// parent index that proves its own, except at fork version zero, where
+    /// there is none to prove. A branch's own rows prove its history only when
+    /// it inherits no layers.
+    #[test]
+    fn parent_chain_and_own_rows_provenance_truth_table() {
+        use TimelineProvenance::{
+            Birth, CheckpointGroup, LegacyRows, OwnRows, ParentChain, UnverifiedFork,
+        };
+        let through = CommitVersion::new(9);
+        for (parent, expected) in [
+            (None, UnverifiedFork),
+            (Some(Birth), ParentChain),
+            (Some(CheckpointGroup { through }), ParentChain),
+            (Some(ParentChain), ParentChain),
+            (Some(OwnRows), ParentChain),
+            (Some(LegacyRows), ParentChain),
+            (Some(UnverifiedFork), UnverifiedFork),
+        ] {
+            assert_eq!(
+                parent_chain_provenance(parent, CommitVersion::new(1)),
+                expected,
+                "{parent:?}"
+            );
+            assert_eq!(
+                parent_chain_provenance(parent, CommitVersion::ZERO),
+                ParentChain,
+                "{parent:?} at fork version zero"
+            );
+        }
+        assert_eq!(own_rows_provenance(false), OwnRows);
+        assert_eq!(own_rows_provenance(true), UnverifiedFork);
+    }
+
+    /// #3766: a complete fork child's index takes in the parent-chain entries
+    /// it lacks and the chain's label. A chain that contradicts a held entry
+    /// proves nothing: the index keeps its entries, still complete, and is
+    /// labelled unverified. With no chain it is only relabelled.
+    #[test]
+    fn adopt_parent_chain_takes_in_missing_history_or_marks_the_index_unverified() {
+        let through = CommitVersion::new(9);
+        let child = || {
+            let index = RetainedCommitTimeline::new();
+            index.seed_from_scan(
+                &[entry(3, 30)],
+                TimelineProvenance::CheckpointGroup { through },
+            );
+            index
+        };
+
+        let adopted = child();
+        adopted.adopt_parent_chain(
+            &[entry(1, 10), entry(2, 20)],
+            TimelineProvenance::ParentChain,
+        );
+        assert_eq!(adopted.provenance(), Some(TimelineProvenance::ParentChain));
+        assert_eq!(
+            adopted.materialized_entries(None),
+            Some(vec![entry(1, 10), entry(2, 20), entry(3, 30)])
+        );
+        assert_eq!(
+            adopted.lookup_at_or_before(Timestamp::from_micros(15), None),
+            Some(RetainedTimelineLookup::Matched(entry(1, 10)))
+        );
+
+        let from_unproven_parent = child();
+        from_unproven_parent
+            .adopt_parent_chain(&[entry(1, 10)], TimelineProvenance::UnverifiedFork);
+        assert_eq!(
+            from_unproven_parent.provenance(),
+            Some(TimelineProvenance::UnverifiedFork)
+        );
+        assert_eq!(
+            from_unproven_parent.materialized_entries(None),
+            Some(vec![entry(1, 10), entry(3, 30)])
+        );
+
+        let contradicted = child();
+        contradicted.adopt_parent_chain(&[entry(3, 31)], TimelineProvenance::ParentChain);
+        assert_eq!(
+            contradicted.provenance(),
+            Some(TimelineProvenance::UnverifiedFork)
+        );
+        assert_eq!(
+            contradicted.materialized_entries(None),
+            Some(vec![entry(3, 30)])
+        );
+
+        let unchecked = child();
+        unchecked.adopt_parent_chain(&[], TimelineProvenance::UnverifiedFork);
+        assert_eq!(
+            unchecked.provenance(),
+            Some(TimelineProvenance::UnverifiedFork)
+        );
+        assert_eq!(
+            unchecked.materialized_entries(None),
+            Some(vec![entry(3, 30)])
+        );
     }
 
     /// #3643: the chunk arithmetic, on both sides of every boundary.

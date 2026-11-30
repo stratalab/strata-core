@@ -3472,22 +3472,41 @@ impl<'a> StorageRuntime<'a> {
         &self,
         branch_id: BranchId,
     ) -> StorageApiResult<()> {
-        let mark = |state: &crate::branch::state::BranchLocalState| {
+        self.with_branch_state_for_test(branch_id, |state| {
             state.retained_timeline().mark_unproven();
-        };
+        })
+    }
+
+    /// #3766: empties the branch's index and withdraws its claim, the state
+    /// recovery leaves a reopened fork child in before its parent chain seeds
+    /// it. The next timestamp read rebuilds it from the branch's own rows.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn reset_retained_timeline_for_test(
+        &self,
+        branch_id: BranchId,
+    ) -> StorageApiResult<()> {
+        self.with_branch_state_for_test(branch_id, |state| {
+            state.retained_timeline().reset_for_test();
+        })
+    }
+
+    #[cfg(all(test, feature = "localfs"))]
+    fn with_branch_state_for_test(
+        &self,
+        branch_id: BranchId,
+        f: impl FnOnce(&crate::branch::state::BranchLocalState),
+    ) -> StorageApiResult<()> {
         match &self.inner {
-            StorageRuntimeInner::Cache(slot) => mark(
-                slot.lock()
-                    .branch_catalog()
-                    .branch_state(branch_id)
-                    .map_err(map_lifecycle_error)?,
-            ),
-            StorageRuntimeInner::DurableOwned(slot) => mark(
-                slot.lock()
-                    .branch_catalog()
-                    .branch_state(branch_id)
-                    .map_err(map_lifecycle_error)?,
-            ),
+            StorageRuntimeInner::Cache(slot) => f(slot
+                .lock()
+                .branch_catalog()
+                .branch_state(branch_id)
+                .map_err(map_lifecycle_error)?),
+            StorageRuntimeInner::DurableOwned(slot) => f(slot
+                .lock()
+                .branch_catalog()
+                .branch_state(branch_id)
+                .map_err(map_lifecycle_error)?),
             StorageRuntimeInner::Closed => {
                 return Err(StorageApiError::InvalidRuntimeState {
                     reason: "timeline inspection requires an open runtime",

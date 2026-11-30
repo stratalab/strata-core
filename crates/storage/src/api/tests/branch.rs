@@ -459,7 +459,167 @@ fn a_fork_child_names_its_first_commit_only_from_a_timeline_that_covers_its_birt
     runtime
         .mark_retained_timeline_incomplete_for_test(branch())
         .expect("mark the source's index unproven");
+    // The first read answers from the rebuild; the second from the index the
+    // rebuild seeded, which still proves the branch's birth.
+    for attempt in 0..2 {
+        let error = read_timed_at(&runtime, branch(), 5).expect_err("before the source's history");
+        let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+            panic!("attempt {attempt}: expected OutsideCommitTimeline, got {error:?}");
+        };
+        assert_eq!(
+            edge,
+            CommitTimelineEdge::BeforeFirstCommit,
+            "attempt {attempt}"
+        );
+    }
+}
+
+/// #3766: a fork child whose index was rebuilt from its own rows leaves out
+/// the history it inherited, so a miss before its own commits never names its
+/// first commit: a pre-fork timestamp keeps the retryable retention refusal on
+/// every retry, and so does one before the parent's whole history. Its own
+/// commits still read. A branch forked from it inherits the gap, while the
+/// source still proves where it began.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_fork_child_missing_its_inherited_history_never_names_its_first_commit() {
+    let mut runtime = open_runtime();
+    put_at(&mut runtime, branch(), b"timed", b"one", 10);
+    put_at(&mut runtime, branch(), b"timed", b"two", 20);
+    runtime
+        .flush_default_branch_for_test()
+        .expect("flush so the child inherits a table");
+    let child = branch_with(0x4A);
+    runtime
+        .branch(&branch_request(
+            child,
+            BranchAction::ForkCurrent { source: branch() },
+        ))
+        .expect("fork");
+    put_at(&mut runtime, child, b"timed", b"three", 30);
+
+    runtime
+        .reset_retained_timeline_for_test(child)
+        .expect("drop the child's inherited history");
+    for (attempt, micros) in [(0, 15), (1, 15), (2, 5)] {
+        let error = read_timed_at(&runtime, child, micros)
+            .expect_err("the child's timeline leaves its inherited history out");
+        assert!(
+            matches!(error, StorageApiError::TimestampHistoryUnavailable { .. }),
+            "attempt {attempt}: the miss keeps the retention refusal: {error:?}"
+        );
+    }
+    assert_eq!(
+        read_timed_at(&runtime, child, 30).expect("the child's own commit reads"),
+        Some(b"three".to_vec())
+    );
+    assert!(runtime
+        .retained_timeline_complete_for_test(child)
+        .expect("child index"));
+
+    let grandchild = branch_with(0x4B);
+    runtime
+        .branch(&branch_request(
+            grandchild,
+            BranchAction::ForkCurrent { source: child },
+        ))
+        .expect("fork the grandchild");
+    let error =
+        read_timed_at(&runtime, grandchild, 5).expect_err("the grandchild inherits the gap");
+    assert!(
+        matches!(error, StorageApiError::TimestampHistoryUnavailable { .. }),
+        "a fork of such a child keeps the retention refusal: {error:?}"
+    );
     let error = read_timed_at(&runtime, branch(), 5).expect_err("before the source's history");
+    let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+        panic!("expected OutsideCommitTimeline, got {error:?}");
+    };
+    assert_eq!(edge, CommitTimelineEdge::BeforeFirstCommit);
+}
+
+/// #3766: a fork child's index rebuilt from its own rows leaves out the
+/// history it inherited, and materializing that history into the child's own
+/// tables does not put it back on the index. A checkpoint then saves the
+/// index as it is. Recovery checks the restored timeline against its parent's
+/// and takes in what it lacks, so after a reopen the child reads its pre-fork
+/// history by time and names its first commit again.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_recovery_restores_inherited_history_a_checkpoint_saved_without_it() {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+
+    let root = temp_dir_for_api_test("fork-child-checkpointed-without-inherited-history");
+    let backend = StorageBackend::local_fs(root);
+    let open = || {
+        StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                .with_maintenance_scheduling_policy(
+                    crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+                ),
+            &backend,
+        )
+        .map(StorageOpenOutcome::into_runtime)
+    };
+    let run = |runtime: &mut StorageRuntime<'_>, task, scope| {
+        runtime
+            .enqueue_maintenance(&MaintenanceRequest::new(task, scope))
+            .expect("enqueue maintenance");
+        runtime.drain_maintenance().expect("drain maintenance");
+    };
+    let parent = branch_with(0x8A);
+    let child = branch_with(0x8B);
+    {
+        let mut runtime = open().expect("durable open");
+        runtime
+            .branch(&create_request(parent))
+            .expect("create parent");
+        put_at(&mut runtime, parent, b"timed", b"one", 10);
+        put_at(&mut runtime, parent, b"timed", b"two", 20);
+        run(
+            &mut runtime,
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(parent),
+        );
+        runtime
+            .branch(&branch_request(
+                child,
+                BranchAction::ForkCurrent { source: parent },
+            ))
+            .expect("fork the flushed parent");
+        put_at(&mut runtime, child, b"timed", b"three", 30);
+        runtime
+            .reset_retained_timeline_for_test(child)
+            .expect("drop the child's inherited history");
+        assert_eq!(
+            read_timed_at(&runtime, child, 30).expect("the read rebuilds the child's index"),
+            Some(b"three".to_vec())
+        );
+        // A copy-on-write child defers checkpoints until it owns its rows.
+        run(
+            &mut runtime,
+            MaintenanceTask::Materialize,
+            MaintenanceScope::Branch(child),
+        );
+        let error = read_timed_at(&runtime, child, 15)
+            .expect_err("the rebuilt index still leaves the inherited history out");
+        assert!(
+            matches!(error, StorageApiError::TimestampHistoryUnavailable { .. }),
+            "the miss keeps the retention refusal: {error:?}"
+        );
+        run(
+            &mut runtime,
+            MaintenanceTask::Checkpoint,
+            MaintenanceScope::Global,
+        );
+        // Dropped without a close: a crash after the checkpoint.
+    }
+
+    let runtime = reopen_after_drop(open).expect("reopen");
+    assert_eq!(
+        read_timed_at(&runtime, child, 15).expect("pre-fork history reads"),
+        Some(b"one".to_vec())
+    );
+    let error = read_timed_at(&runtime, child, 5).expect_err("before the parent's history");
     let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
         panic!("expected OutsideCommitTimeline, got {error:?}");
     };
@@ -3020,7 +3180,9 @@ fn fork_at_version_inside_surviving_timeline_coverage_succeeds_after_lossy_crash
 
 /// #3798: a fork child its parent chain cannot seed (here its parent was
 /// deleted) still leaves recovery with a complete timeline holding its own
-/// commits, through the remainder fallback and its own rows.
+/// commits, through the remainder fallback and its own rows. #3766: nothing
+/// there covers the history it inherited, so a miss before its own commits
+/// keeps the retryable retention refusal rather than naming its first commit.
 #[cfg(feature = "localfs")]
 #[test]
 fn a_fork_child_of_a_deleted_parent_reopens_with_a_complete_timeline() {
@@ -3081,6 +3243,16 @@ fn a_fork_child_of_a_deleted_parent_reopens_with_a_complete_timeline() {
     assert_eq!(
         read_value(&runtime, child, b"inherited"),
         Some(b"p".to_vec())
+    );
+    let error = runtime
+        .lookup_version_at_or_before_timestamp(TimestampLookupRequest::new(
+            child,
+            Timestamp::from_micros(15),
+        ))
+        .expect_err("the inherited commit is not on the child's timeline");
+    assert!(
+        matches!(error, StorageApiError::TimestampHistoryUnavailable { .. }),
+        "a pre-fork miss keeps the retention refusal: {error:?}"
     );
 }
 
