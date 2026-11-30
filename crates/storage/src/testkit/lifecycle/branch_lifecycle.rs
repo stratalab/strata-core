@@ -233,6 +233,10 @@ fn check_generation_and_stale_work(
         catalog.create_branch(branch, generation(1)?, None).is_err(),
         "same generation recreated deleted branch",
     )?;
+    // A second delete case: the deleted branch refuses a same-generation
+    // recreate. Two cases also keep the exact count from equalling the
+    // accessor's constant-1 mutant.
+    outcome.delete += 1;
     catalog
         .create_branch(branch, generation(2)?, Some(CommitVersion::new(5)))
         .map_err(testkit_error)?;
@@ -306,7 +310,7 @@ mod tests {
             .expect("contract");
         assert_eq!(outcome.catalog_cases(), 1);
         assert_eq!(outcome.fork_cases(), 1);
-        assert_eq!(outcome.delete_cases(), 1);
+        assert_eq!(outcome.delete_cases(), 2);
         assert_eq!(outcome.pinned_view_cases(), 1);
         assert_eq!(outcome.generation_cases(), 1);
         assert_eq!(outcome.stale_work_cases(), 1);
