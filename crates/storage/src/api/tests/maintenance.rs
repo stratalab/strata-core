@@ -7138,3 +7138,167 @@ fn test_flush_watermark_advances_past_a_deleted_branchs_version_below_the_floor(
         );
     }
 }
+
+#[cfg(feature = "localfs")]
+fn lossy_prune_options(policy: StorageDurabilityPolicy) -> StorageOpenOptions {
+    StorageOpenOptions::durable_local(policy)
+        .with_version_retention_window(Some(2))
+        .with_maintenance_scheduling_policy(StorageMaintenanceSchedulingPolicy::DeterministicInline)
+}
+
+/// #3806: commits `k` v1..v4 and flushes them, commits v5..v9 into the memtable, runs
+/// a pruning compaction (window 2, so the floor is the unflushed v7), then crashes
+/// with an ordered-atomic power loss. Returns the backend and the floor's timestamp.
+#[cfg(feature = "localfs")]
+fn prune_to_an_unflushed_floor_then_crash(
+    name: &str,
+    policy: StorageDurabilityPolicy,
+) -> (StorageBackend, strata_core::Timestamp) {
+    use crate::testkit::FsModel;
+
+    let backend = StorageBackend::reordering_local_fs(temp_dir_for_api_test(name));
+    let mut runtime = StorageRuntime::open_with_backend(lossy_prune_options(policy), &backend)
+        .expect("open")
+        .into_runtime();
+    for value in 1..=4u8 {
+        runtime.commit(&put_batch(b"k", &[value])).expect("commit");
+    }
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        ))
+        .expect("flush v1..v4 to tables");
+    let unflushed: Vec<_> = (5..=9u8)
+        .map(|value| runtime.commit(&put_batch(b"k", &[value])).expect("commit"))
+        .collect();
+    runtime
+        .force_branch_compaction_for_test(branch())
+        .expect("pruning compaction");
+    assert_eq!(
+        runtime
+            .retained_history_floor_for_test(branch())
+            .expect("floor"),
+        Some(CommitVersion::new(7)),
+        "precondition: the floor is v9 minus the window, an unflushed commit"
+    );
+    drop(runtime);
+    backend
+        .reordering_crash(FsModel::OrderedAtomic, 7)
+        .expect("materialize crash");
+    (backend, unflushed[2].commit_timestamp())
+}
+
+/// #3806: a pruning compaction under `Standard` takes its floor from the in-memory
+/// clock, so the floor's own commit can still sit in the unsynced WAL tail when the
+/// manifest that records the floor publishes. A power loss then sheds that tail and
+/// leaves the durable floor above every surviving row. The next commit must land at
+/// the floor and at or above its timestamp, or it lands below its own branch's floor and
+/// every read at it is refused as pruned history. At the floor, not above it: the
+/// flush-watermark proof needs a row there, so the watermark keeps advancing.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_lossy_crash_after_a_prune_resumes_the_clocks_at_the_floor() {
+    let options = || lossy_prune_options(StorageDurabilityPolicy::Standard);
+    let (backend, floor_timestamp) = prune_to_an_unflushed_floor_then_crash(
+        "lossy-crash-above-floor",
+        StorageDurabilityPolicy::Standard,
+    );
+    let mut runtime = reopen_after_drop(|| StorageRuntime::open_with_backend(options(), &backend))
+        .expect("reopen after the lossy crash")
+        .into_runtime();
+    assert_eq!(
+        history_of_k(&runtime),
+        vec![vec![4]],
+        "precondition: the crash shed every commit at or above the floor"
+    );
+    let floor = runtime
+        .retained_history_floor_for_test(branch())
+        .expect("floor after reopen")
+        .expect("the floor is durable");
+    assert_eq!(floor, CommitVersion::new(7), "floors never move down (R6)");
+
+    let next = runtime
+        .commit(&put_batch(b"k", &[42]))
+        .expect("commit after the reopen");
+    assert_eq!(
+        next.commit_version(),
+        floor,
+        "the version clock resumes just below the floor, so the next commit fills it"
+    );
+    assert!(
+        next.commit_timestamp() >= floor_timestamp,
+        "the timestamp clock resumes at or above the floor's timestamp: {:?}",
+        next.commit_timestamp()
+    );
+    for bound in [
+        ReadBound::AtVersion(next.commit_version()),
+        ReadBound::AtTimestamp(next.commit_timestamp()),
+    ] {
+        let read = runtime
+            .read_point(&PointReadRequest::new(
+                branch(),
+                engine_space(),
+                api_key(b"k"),
+                bound,
+            ))
+            .unwrap_or_else(|error| panic!("a read at the new commit: {:?}", error.code()));
+        assert_eq!(
+            read.row()
+                .and_then(|row| row.value().map(|value| value.as_bytes().to_vec())),
+            Some(vec![42])
+        );
+    }
+    // The flush-watermark proof needs a row at every version from the floor up
+    // (DUR-021), so the floor version itself must not be left empty.
+    runtime
+        .enqueue_maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        ))
+        .expect("enqueue flush");
+    runtime.drain_maintenance().expect("drain");
+    assert_eq!(
+        runtime
+            .diagnostics(DiagnosticsRequest::new(DiagnosticsScope::Global))
+            .expect("diagnostics")
+            .checkpoint()
+            .flush_watermark(),
+        Some(next.commit_version()),
+        "the flush watermark advances past the floor"
+    );
+    drop(runtime);
+
+    let runtime = reopen_after_drop(|| StorageRuntime::open_with_backend(options(), &backend))
+        .expect("second reopen")
+        .into_runtime();
+    assert_eq!(history_of_k(&runtime), vec![vec![42], vec![4]]);
+}
+
+/// #3806, the control: under `Always` the crash sheds nothing, so rows above the
+/// floor survive and the clocks resume just above them, not above the floor.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_floor_below_the_surviving_rows_leaves_the_reopened_clocks_alone() {
+    let (backend, _) = prune_to_an_unflushed_floor_then_crash(
+        "crash-below-surviving-rows",
+        StorageDurabilityPolicy::Always,
+    );
+    let runtime = reopen_after_drop(|| {
+        StorageRuntime::open_with_backend(
+            lossy_prune_options(StorageDurabilityPolicy::Always),
+            &backend,
+        )
+    })
+    .expect("reopen")
+    .into_runtime();
+    let next = runtime
+        .commit(&put_batch(b"k", &[42]))
+        .expect("commit after the reopen");
+    assert_eq!(next.commit_version(), CommitVersion::new(10));
+    assert_eq!(
+        next.commit_timestamp(),
+        strata_core::Timestamp::from_micros(10),
+        "the clock resumes above v9's timestamp, the newest surviving row"
+    );
+}

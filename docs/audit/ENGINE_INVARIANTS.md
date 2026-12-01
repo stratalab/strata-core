@@ -471,7 +471,9 @@ commit-runtime scaffold).
 Monotonicity is WITHIN a durable lineage: after a crash that legally sheds unsynced
 acks (Standard mode), recovery resumes the counter above every DURABLE reference and
 may re-issue version numbers the shed acks once carried — by design, since the shed
-versions left no durable trace. The reopen publishes `recovered_visible_version`
+versions left no durable trace. A retained-history floor is the one durable fact that can
+name a shed version, and it only bounds reads, so recovery may re-issue the floor version
+itself (MVCC-008, #3806). The reopen publishes `recovered_visible_version`
 (the open outcome); any consumer holding pre-crash version handles above it must
 rebase on that anchor (#2859 family B: the whole-DB DST's model adopted a
 state-matched watermark above the recovered domain and its stale acks collided with
@@ -481,7 +483,8 @@ reopen's recovered visible version under lossy families).
 **Audit**: Find `CommitVersionAllocator::allocate_next` (`commit/allocator.rs`) and its
 overflow guard. Verify recovery restores the counter
 to at least the maximum of: the checkpoint watermark, the replayed WAL max (fenced records
-included), the restored branch states' max committed version, AND the branch catalog's version
+included), the restored branch states' max committed version (each raised to one below its
+retained-history floor, MVCC-008), AND the branch catalog's version
 anchors (`descriptor_version_anchor`: `created_at`, fork anchors, deletion watermarks — deleted
 descriptors included). The catalog term is load-bearing: lifecycle publishes are durably fenced,
 so the catalog can survive a crash that sheds the WAL and every state, and a counter restarted
@@ -549,6 +552,12 @@ checkpoint that carries no rows for them, and a lossy crash can shed the WAL tai
 keeping the tables. Without the term the floor restarted at the default timestamp, the next
 commit landed at or below the history it followed, and an as-of read of that history
 answered with the newer value (#3803).
+The restored-state term also counts each state's timestamp floor (the `CompleteSince`
+start a pruning compaction records), which need not be a row. A compaction under `Standard`
+takes its floor from the in-memory clock, so a power loss can shed the floor's own commit
+with the unsynced WAL tail while the manifest recording the floor survives. Without the
+floor in the term, the next commit's timestamp landed below the branch's coverage and every
+as-of read at it was refused as pruned history (#3806).
 As with versions (MVCC-003), the floor holds within a durable lineage: it covers every
 surviving row, and the timestamps of a deleted generation or a shed commit may be reissued,
 since no read can reach anything that still carries them.
@@ -557,17 +566,24 @@ since no read can reach anything that still carries them.
 below-floor rejection, and recovery catch-up arms. In the recovered-clock computation
 (`lifecycle/durable/bootstrap.rs`), verify the timestamp catch-up takes the greater of the
 checkpoint term and `restored_timestamp_max`, which `restored_branch_state_maxima` folds
-over the same live branch states as `restored_catalog_max`. Tests:
+over the same live branch states as `restored_catalog_max`, each state's
+`retained_timestamp_floor` included. Tests:
 `commit_timestamp_guard_*` (`commit/tests/allocator.rs`);
 `test_commit_timestamps_resume_above_flushed_history_across_a_reopen`
-(`api/tests/open_close.rs`); `as_of_history_survives_a_clean_close_of_a_flushed_branch`
+(`api/tests/open_close.rs`);
+`test_a_lossy_crash_after_a_prune_resumes_the_clocks_at_the_floor` and its control
+`test_a_floor_below_the_surviving_rows_leaves_the_reopened_clocks_alone`
+(`api/tests/maintenance.rs`); `as_of_history_survives_a_clean_close_of_a_flushed_branch`
 (`crates/engine/tests/clean_close.rs`).
 
 ### MVCC-008: The recovered clock resumes above every catalog anchor
 
 After ANY recovery, the version allocator MUST resume strictly above the maximum of: the
 checkpoint watermark, the replayed WAL maximum (generation-fenced records included), every
-restored branch state's max committed version, AND every catalog descriptor's version
+restored branch state's max committed version, raised to one below its retained-history
+floor so the next commit can take the floor version itself (#3806: a power loss can shed
+every commit at or above a durable floor; the flush-watermark proof needs a row at the floor,
+DUR-021), AND every catalog descriptor's version
 anchors — `created_at`, fork anchors, deletion watermarks — including DELETED descriptors
 (`descriptor_version_anchor` over `list_branches(true)`). The catalog term is load-bearing:
 lifecycle publishes are durably fenced, so the catalog can survive a crash that sheds the
@@ -578,8 +594,11 @@ recovery prose because it is regressible independently of allocator monotonicity
 
 **Audit**: Find `catalog_anchor_max` in the recovered-clock computation
 (`lifecycle/durable/bootstrap.rs`). The single regression to check for: a
-`list_branches(false)` (excluding deleted) at this site. MVCC-003's re-issue contract tests
-cover the lossy-domain interplay.
+`list_branches(false)` (excluding deleted) at this site. In `restored_branch_state_maxima`,
+verify each state's term is `coverage_lower_bound_above_floor(max_commit_version,
+retained_history_floor)`, the bound DUR-021's proofs use
+(`test_a_lossy_crash_after_a_prune_resumes_the_clocks_at_the_floor`).
+MVCC-003's re-issue contract tests cover the lossy-domain interplay.
 
 ### MVCC-009: Every history-access operation honors the published retained-history floor
 
@@ -1878,9 +1897,20 @@ holds appended-but-unsynced bytes it depends on. Pending-vs-confirmed semantics:
 publish is exonerated only by a later covering durability event; discarded raced bytes
 confirm the violation.
 
+Two dependencies on version-domain facts are tolerated rather than ordered, and recovery
+repairs both by raising the clocks past them. The branch catalog publishes its version anchors
+over unsynced WAL, and recovery resumes the version clock above them (MVCC-008, #2850). A
+pruning compaction takes its retained-history floor from the in-memory clock, so under
+`Standard` its manifest can publish while the floor's own commit is still in the unsynced WAL
+tail, and a power loss can shed every commit at or above a floor that survives. Recovery
+resumes both clocks so the next commit lands at or above the floor and its timestamp (MVCC-007,
+MVCC-008, #3806). That costs no fsync under the lock and repairs a database that already holds
+such a floor.
+
 **Audit**: `WriteOrderingWatchdog` (testkit) is the tripwire; `tests/write_ordering.rs`
 keeps the strict barrier-free lane; the DST fault/crash lanes run the watchdog stacked over
-every trajectory and fail on any CONFIRMED violation.
+every trajectory and fail on any CONFIRMED violation. The tolerated floor dependency is pinned
+by `test_a_lossy_crash_after_a_prune_resumes_the_clocks_at_the_floor`.
 
 ### DUR-005: The commit-version watermark is sync-attested and monotonic
 
@@ -2774,6 +2804,9 @@ would fail. Pruned commits are not the only such versions: versions are database
 deleted branch's commit or a burned version leaves one too. Within a process, a manifest floor
 with no live floor can only be the `max_commit_version` fallback, which no prune backs, so it
 exempts nothing. After a reopen, recovery restores the manifest's floor as the live floor.
+When a lossy crash shed every commit at or above that floor, recovery resumes the version clock
+one below it, so the next commit fills the floor version and the proof finds no gap there
+(MVCC-008, #3806).
 
 The proof reads its rows from the branch's in-memory layout, not the manifest's tables. That
 relies on each manifest being built from the whole layout and on the manifest's `covered_max`

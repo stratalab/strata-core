@@ -23,6 +23,7 @@ use crate::lifecycle::admission_ramp::{
     admission_mode_from_env, LifecycleAdmissionMode, WriteRateBucket,
 };
 use crate::lifecycle::background::{MaintenanceClock, RealMaintenanceClock};
+use crate::lifecycle::checkpoint::coverage_lower_bound_above_floor;
 use crate::lifecycle::flush::{
     flush_branch_drain_with, flush_drain_request_for_branch, flush_durable_branch_with_budget,
 };
@@ -4337,7 +4338,8 @@ fn replay_admitted_record<S>(
 }
 
 /// The highest commit version and the highest commit timestamp held by the
-/// live restored branch states, after replay.
+/// live restored branch states after replay, raised to what their retained-history
+/// floors require.
 ///
 /// #3803 (MVCC-007): the timestamp covers each state's own rows and its
 /// copy-on-write inherited layers. A fork child's materialized rows,
@@ -4347,6 +4349,15 @@ fn replay_admitted_record<S>(
 /// and replay only the WAL it replays. After a flush, commits can live in
 /// tables alone; without this term the timestamp floor restarts at the
 /// default, and the next commit lands at or below the history it follows.
+///
+/// #3806: a pruning floor and its timestamp are durable facts that need not be rows.
+/// A compaction under `Standard` takes its floor from the in-memory clock, so a power
+/// loss can shed the floor's own commit with the unsynced WAL tail while the manifest
+/// that records the floor survives. Without these terms the clocks resume below the
+/// floor, and every read at the next commit is refused as pruned history. The version
+/// term is one below the floor (`coverage_lower_bound_above_floor`), so the next commit
+/// can take the floor version itself: the flush-watermark proof needs a row at every
+/// version from the floor up (DUR-021), and an empty floor version would stall it.
 ///
 /// The return type is spelled out rather than `LifecycleResult` so the
 /// mutation gate can build mutants for it (#3337).
@@ -4359,8 +4370,13 @@ fn restored_branch_state_maxima(
         .map(|descriptor| {
             let state = branch_catalog.branch_state(descriptor.branch_id())?;
             Ok((
-                state.max_commit_version().unwrap_or(CommitVersion::ZERO),
-                state.timestamp_max(),
+                coverage_lower_bound_above_floor(
+                    state.max_commit_version().unwrap_or(CommitVersion::ZERO),
+                    state.retained_history_floor(),
+                ),
+                state
+                    .timestamp_max()
+                    .max(state.timestamp_coverage().retained_timestamp_floor()),
             ))
         })
         .try_fold(
@@ -4472,7 +4488,8 @@ fn replay_wal_into_catalog<S>(
     // branch would reject all mutating commits (`require_branch_not_ahead_of_visible` fails
     // closed) and the allocator would re-issue their commit versions.
     // #3803 (MVCC-007): the same states also yield the highest commit
-    // timestamp; see `restored_branch_state_maxima`.
+    // timestamp. #3806: both terms also count each state's retained-history
+    // floor; see `restored_branch_state_maxima`.
     let (restored_catalog_max, restored_timestamp_max) =
         restored_branch_state_maxima(branch_catalog)?;
     // #2850: fold in the catalog's version-domain ANCHORS as well. Branch
