@@ -25,6 +25,59 @@ fn table_manifest_flush_proof_accepts_coverage_above_checkpoint() {
         .expect("table manifest extends checkpoint");
 }
 
+/// #3829: the publish proof needs a row only for versions at or above the
+/// lower of the live floor and the floor its table manifest records. Rows hold
+/// v4, v7 and v8 above a watermark of 3, so v5 and v6 are a gap. A floor of 7
+/// on both sides exempts them. A floor of 6 does not, since the floor's own
+/// version needs a row. A candidate just below the floor needs no row at all.
+/// A live floor ahead of the manifest's exempts only what the manifest's does.
+#[test]
+fn table_manifest_flush_proof_needs_no_row_below_the_retained_floor() {
+    let backend: &'static CheckpointTestBackend =
+        crate::testkit::leak_static(CheckpointTestBackend::new());
+    let branch = branch_id(0xb3);
+    let mut rows = rows_for_versions(branch, 4..=4, b"below-floor");
+    rows.extend(rows_for_versions(branch, 7..=8, b"below-floor"));
+    let v = CommitVersion::new;
+    for (index, (live, durable, candidate, accepted)) in [
+        (None, None, v(8), false),
+        (Some(v(6)), Some(v(6)), v(8), false),
+        (Some(v(7)), Some(v(7)), v(8), true),
+        (Some(v(8)), Some(v(8)), v(7), true),
+        (Some(v(7)), None, v(8), false),
+        (Some(v(7)), Some(v(6)), v(8), false),
+        (None, Some(v(7)), v(8), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let identity = format!("below-floor-{index}");
+        let manifest = durable_manifest_with_floor(backend, branch, &identity, &rows, durable);
+        let mut state = state_with_installed_table(branch, &identity, &rows);
+        state.set_retained_history_floor(live);
+        let proof = LifecycleTableManifestFlushCoverageProof::from_branch_manifest(
+            candidate,
+            &state,
+            &manifest,
+            &RecoveryHealth::Healthy,
+        )
+        .expect("proof");
+        let result = proof.validate_extends_checkpoint(v(3));
+        let case = format!("live={live:?} durable={durable:?} candidate={candidate:?}");
+        if accepted {
+            result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        } else {
+            assert_eq!(
+                result
+                    .expect_err("a gap the floors do not exempt rejects")
+                    .code(),
+                "failed_precondition.lifecycle.wal_retention",
+                "{case}"
+            );
+        }
+    }
+}
+
 #[test]
 fn table_manifest_flush_proof_rejects_table_object_without_manifest() {
     let backend: &'static CheckpointTestBackend =

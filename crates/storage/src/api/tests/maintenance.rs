@@ -6834,3 +6834,307 @@ fn test_a_crash_after_pruning_flushed_history_reopens() {
         }
     }
 }
+
+/// Runs the #3829 store and returns the flush watermark after each of three
+/// flushes, then crashes and reopens it, checking that the open keeps `k`'s
+/// history and the last watermark. `prune` runs a pruning compaction before the
+/// three flushes. It drops v5 and v6, which are flushed but above the watermark.
+#[cfg(feature = "localfs")]
+fn flush_watermarks_after_a_prune(
+    name: &str,
+    options: StorageOpenOptions,
+    prune: bool,
+) -> Vec<Option<CommitVersion>> {
+    let flush = MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch()));
+    let flush_watermark = |runtime: &StorageRuntime<'_>| {
+        runtime
+            .diagnostics(DiagnosticsRequest::new(DiagnosticsScope::Global))
+            .expect("diagnostics")
+            .checkpoint()
+            .flush_watermark()
+    };
+    let (backend, mut runtime) = open_durable_runtime_with_backend(name, options);
+    let mut written = 0u8;
+    let mut write_k = |runtime: &mut StorageRuntime<'static>, count: u8| {
+        for _ in 0..count {
+            written += 1;
+            runtime
+                .commit(&put_batch(b"k", &[written]))
+                .expect("commit k");
+        }
+    };
+    write_k(&mut runtime, 4);
+    runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+    runtime.drain_maintenance().expect("drain");
+    assert_eq!(
+        flush_watermark(&runtime),
+        Some(CommitVersion::new(4)),
+        "{name}"
+    );
+    write_k(&mut runtime, 6);
+    // A foreground flush does not run the watermark task.
+    runtime.maintenance(&flush).expect("foreground flush");
+    assert_eq!(
+        flush_watermark(&runtime),
+        Some(CommitVersion::new(4)),
+        "{name}"
+    );
+    if prune {
+        runtime
+            .force_branch_compaction_for_test(branch())
+            .expect("pruning compaction");
+        assert_eq!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("floor"),
+            Some(CommitVersion::new(8)),
+            "{name}"
+        );
+    }
+    let mut watermarks = Vec::new();
+    for _ in 0..3 {
+        write_k(&mut runtime, 1);
+        runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain");
+        watermarks.push(flush_watermark(&runtime));
+    }
+    if !prune {
+        assert_eq!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("floor"),
+            None,
+            "{name}: the control never prunes"
+        );
+    }
+    let history = history_of_k(&runtime);
+    drop(runtime);
+    let runtime = reopen_after_drop(|| StorageRuntime::open_with_backend(options, backend))
+        .unwrap_or_else(|error| panic!("{name}: reopen after a crash: {error:?}"))
+        .into_runtime();
+    assert_eq!(history_of_k(&runtime), history, "{name}");
+    assert_eq!(
+        flush_watermark(&runtime),
+        watermarks.last().copied().flatten(),
+        "{name}: the reopen keeps the published watermark"
+    );
+    watermarks
+}
+
+/// #3829: a pruning compaction can drop every row of a commit that was flushed
+/// but is not yet under the flush watermark. The watermark publish proved that
+/// every version above the WAL retention watermark has a durable row, so it
+/// counted those versions as a gap and every later candidate failed, leaving
+/// WAL reclaim to the next checkpoint. A version below the retained-history
+/// floor needs no row. The inline policy proves coverage off the lock; the
+/// enqueue policy proves it under the lock in the drain. The control runs
+/// without retention, so nothing prunes.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_pruning_does_not_stall_the_flush_watermark() {
+    let expected: Vec<_> = (11..=13).map(|v| Some(CommitVersion::new(v))).collect();
+    for (policy, label) in [
+        (
+            StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            "inline",
+        ),
+        (
+            StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            "enqueue",
+        ),
+    ] {
+        for prune in [true, false] {
+            // The control keeps every version, so nothing prunes.
+            let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                .with_version_retention_window(prune.then_some(2))
+                .with_maintenance_scheduling_policy(policy);
+            let name = format!("flush-watermark-{label}-prune-{prune}");
+            assert_eq!(
+                flush_watermarks_after_a_prune(&name, options, prune),
+                expected,
+                "{name}: the flush watermark advances"
+            );
+        }
+    }
+}
+
+/// #3829: the flush-watermark publish proof must exempt only versions the open
+/// check exempts too, or a crash leaves a watermark the open rejects. Versions
+/// are database-global, so a commit on a fork that was later deleted leaves a
+/// version with no row on the default branch. The test setter puts the
+/// in-memory floor above that version while the table manifest records no
+/// floor. In production a compaction leaves the live floor ahead when it
+/// raises the floor in memory and its manifest publish fails or defers. The
+/// proof takes the lower of the two floors, so the gap defers the watermark
+/// and the reopen succeeds. Each policy reaches one proof builder: inline the
+/// off-lock one, enqueue the under-lock one.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_flush_watermark_exempts_only_what_the_durable_floor_exempts() {
+    for (policy, label) in [
+        (
+            StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            "inline",
+        ),
+        (
+            StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            "enqueue",
+        ),
+    ] {
+        let name = format!("flush-watermark-floor-ahead-of-manifest-{label}");
+        let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+            .with_maintenance_scheduling_policy(policy);
+        let (backend, mut runtime) = open_durable_runtime_with_backend(&name, options);
+        let flush =
+            MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch()));
+        let flush_watermark = |runtime: &StorageRuntime<'_>| {
+            runtime
+                .diagnostics(DiagnosticsRequest::new(DiagnosticsScope::Global))
+                .expect("diagnostics")
+                .checkpoint()
+                .flush_watermark()
+        };
+        runtime.commit(&put_batch(b"k", b"1")).expect("commit v1");
+        runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain");
+        assert_eq!(
+            flush_watermark(&runtime),
+            Some(CommitVersion::new(1)),
+            "{name}"
+        );
+        let child = branch_with(0x38);
+        fork_branch(&mut runtime, child);
+        runtime
+            .commit(&put_batch_for(child, b"fork", b"2"))
+            .expect("commit v2 on the fork");
+        runtime
+            .branch(&BranchRequest::new(
+                child,
+                BranchAction::Delete,
+                Some(BranchGeneration::new(1)),
+            ))
+            .expect("delete the fork");
+        runtime.commit(&put_batch(b"k", b"3")).expect("commit v3");
+        runtime.commit(&put_batch(b"k", b"4")).expect("commit v4");
+        runtime
+            .set_retained_history_floor_for_test(branch(), CommitVersion::new(4))
+            .expect("in-memory floor above v2");
+        runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain");
+        assert_eq!(
+            flush_watermark(&runtime),
+            Some(CommitVersion::new(1)),
+            "{name}: the fork's version is a gap the durable floor does not exempt"
+        );
+        drop(runtime);
+        let runtime = reopen_after_drop(|| StorageRuntime::open_with_backend(options, backend))
+            .unwrap_or_else(|error| panic!("{name}: reopen after a crash: {error:?}"))
+            .into_runtime();
+        assert_eq!(
+            history_of_k(&runtime),
+            vec![b"4".to_vec(), b"3".to_vec(), b"1".to_vec()],
+            "{name}"
+        );
+    }
+}
+
+/// #3829: when the live floor and the table manifest's floor agree, a version
+/// below them needs no row even when no prune removed it. A deleted branch's
+/// commit at v5 sits below the floor of 9 next to the pruned v6 and v7, so the
+/// watermark advances past all three, and the reopen accepts it. The branch is
+/// created empty, not forked: deleting a fork degrades health and turns
+/// pruning off (#3831).
+#[cfg(feature = "localfs")]
+#[test]
+fn test_flush_watermark_advances_past_a_deleted_branchs_version_below_the_floor() {
+    for (policy, label) in [
+        (
+            StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            "inline",
+        ),
+        (
+            StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            "enqueue",
+        ),
+    ] {
+        let name = format!("flush-watermark-deleted-branch-below-floor-{label}");
+        let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+            .with_version_retention_window(Some(2))
+            .with_maintenance_scheduling_policy(policy);
+        let (backend, mut runtime) = open_durable_runtime_with_backend(&name, options);
+        let flush =
+            MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch()));
+        let flush_watermark = |runtime: &StorageRuntime<'_>| {
+            runtime
+                .diagnostics(DiagnosticsRequest::new(DiagnosticsScope::Global))
+                .expect("diagnostics")
+                .checkpoint()
+                .flush_watermark()
+        };
+        let write_k = |runtime: &mut StorageRuntime<'static>,
+                       values: std::ops::RangeInclusive<u8>| {
+            for value in values {
+                runtime
+                    .commit(&put_batch(b"k", &[value]))
+                    .expect("commit k");
+            }
+        };
+        write_k(&mut runtime, 1..=4);
+        runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain");
+        assert_eq!(
+            flush_watermark(&runtime),
+            Some(CommitVersion::new(4)),
+            "{name}"
+        );
+        let other = branch_with(0x39);
+        runtime
+            .branch(&BranchRequest::new(
+                other,
+                BranchAction::Create,
+                Some(BranchGeneration::new(1)),
+            ))
+            .expect("create a second branch");
+        runtime
+            .commit(&put_batch_for(other, b"other", b"5"))
+            .expect("commit v5 on the second branch");
+        runtime
+            .branch(&BranchRequest::new(
+                other,
+                BranchAction::Delete,
+                Some(BranchGeneration::new(1)),
+            ))
+            .expect("delete the second branch");
+        write_k(&mut runtime, 6..=11);
+        runtime.maintenance(&flush).expect("foreground flush");
+        runtime
+            .force_branch_compaction_for_test(branch())
+            .expect("pruning compaction");
+        assert_eq!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("floor"),
+            Some(CommitVersion::new(9)),
+            "{name}"
+        );
+        write_k(&mut runtime, 12..=12);
+        runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain");
+        assert_eq!(
+            flush_watermark(&runtime),
+            Some(CommitVersion::new(12)),
+            "{name}: v5, v6 and v7 sit below the floor both sides record"
+        );
+        let history = history_of_k(&runtime);
+        drop(runtime);
+        let runtime = reopen_after_drop(|| StorageRuntime::open_with_backend(options, backend))
+            .unwrap_or_else(|error| panic!("{name}: reopen after a crash: {error:?}"))
+            .into_runtime();
+        assert_eq!(history_of_k(&runtime), history, "{name}");
+        assert_eq!(
+            flush_watermark(&runtime),
+            Some(CommitVersion::new(12)),
+            "{name}"
+        );
+    }
+}

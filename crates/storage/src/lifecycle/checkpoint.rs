@@ -15,6 +15,7 @@ use crate::format::{
 };
 use crate::layout::ObjectLayout;
 use crate::lifecycle::recovery::encode_checkpoint_row_section;
+use crate::lifecycle::retained_history_extension::RetainedHistoryFacts;
 use crate::lifecycle::wal_retention_watermark;
 use crate::object::ObjectName;
 use crate::observability::perf_trace;
@@ -157,6 +158,9 @@ pub(crate) struct LifecycleTableManifestBranchCoverage {
     covered_min: CommitVersion,
     covered_max: CommitVersion,
     covered_versions: Vec<CommitVersion>,
+    // #3829: the floor below which a version needs no row in
+    // `covered_versions` (`publish_proof_retained_floor`).
+    retained_history_floor: Option<CommitVersion>,
     manifest_sequence: u64,
     manifest_object: ObjectName,
     table_count: usize,
@@ -756,6 +760,7 @@ impl LifecycleTableManifestFlushCoverageProof {
             branch.inherited_layers(),
             manifest,
             floor,
+            branch.retained_history_floor(),
         )?;
         Self::new(
             candidate,
@@ -774,7 +779,12 @@ impl LifecycleTableManifestFlushCoverageProof {
     /// captured under the lock and stamped into the proof; the apply step re-reads the
     /// current manifest/health epochs and calls `validate_current_epochs` /
     /// `validate_current_branch_epochs`, which reject a proof built before a concurrent
-    /// flush/compaction advanced the table-manifest sequence.
+    /// flush/compaction advanced the table-manifest sequence. `retained_history_floor`
+    /// is the branch's live floor, captured under the lock with `owned_levels` (#3829).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the off-lock proof takes each input the lock-held capture snapshots"
+    )]
     pub(crate) fn from_durable_snapshot(
         candidate: CommitVersion,
         branch_id: BranchId,
@@ -783,6 +793,7 @@ impl LifecycleTableManifestFlushCoverageProof {
         manifest: &TableManifest,
         recovery_health_epoch: u64,
         floor: CommitVersion,
+        retained_history_floor: Option<CommitVersion>,
     ) -> LifecycleResult<Self> {
         if branch_id != manifest.branch_id() {
             return Err(LifecycleError::WalRetentionProofIncomplete {
@@ -795,6 +806,7 @@ impl LifecycleTableManifestFlushCoverageProof {
             inherited_layers,
             manifest,
             floor,
+            retained_history_floor,
         )?;
         Self::new(
             candidate,
@@ -949,6 +961,7 @@ impl LifecycleTableManifestBranchCoverage {
             covered_min,
             covered_max,
             covered_versions: Vec::new(),
+            retained_history_floor: None,
             manifest_sequence: 1,
             manifest_object,
             table_count,
@@ -963,6 +976,7 @@ impl LifecycleTableManifestBranchCoverage {
         covered_min: CommitVersion,
         covered_max: CommitVersion,
         mut covered_versions: Vec<CommitVersion>,
+        retained_history_floor: Option<CommitVersion>,
         manifest_sequence: u64,
         manifest_object: ObjectName,
         table_count: usize,
@@ -975,6 +989,7 @@ impl LifecycleTableManifestBranchCoverage {
             covered_min,
             covered_max,
             covered_versions,
+            retained_history_floor,
             manifest_sequence,
             manifest_object,
             table_count,
@@ -1045,10 +1060,13 @@ impl LifecycleTableManifestBranchCoverage {
         checkpoint_watermark: CommitVersion,
         candidate: CommitVersion,
     ) -> LifecycleResult<()> {
-        if candidate <= checkpoint_watermark {
+        // #3829: a version below the retained-history floor needs no row.
+        let covered_from =
+            coverage_lower_bound_above_floor(checkpoint_watermark, self.retained_history_floor);
+        if candidate <= covered_from {
             return Ok(());
         }
-        let Some(first_needed) = checkpoint_watermark.as_u64().checked_add(1) else {
+        let Some(first_needed) = covered_from.as_u64().checked_add(1) else {
             return Err(LifecycleError::WalRetentionProofIncomplete {
                 reason: "table manifest flush proof checkpoint lower bound overflowed",
             });
@@ -1174,6 +1192,7 @@ fn branch_coverage_from_manifest(
         covered_min,
         covered_max,
         Vec::new(),
+        None,
         manifest.manifest_sequence(),
         manifest_object,
         table_count,
@@ -1191,8 +1210,13 @@ fn branch_coverage_from_state_and_manifest(
     inherited_layers: &[BranchInheritedLayer],
     manifest: &TableManifest,
     floor: CommitVersion,
+    live_floor: Option<CommitVersion>,
 ) -> LifecycleResult<LifecycleTableManifestBranchCoverage> {
     let base = branch_coverage_from_manifest(candidate, manifest)?;
+    let durable_floor =
+        RetainedHistoryFacts::from_extension_sections(manifest.extension_sections())
+            .map_err(format_error)?
+            .map(|facts| facts.retained_version_floor);
     let covered_versions = branch_durable_commit_versions_in_interval(
         owned_levels,
         inherited_layers,
@@ -1204,11 +1228,48 @@ fn branch_coverage_from_state_and_manifest(
         base.covered_min(),
         base.covered_max(),
         covered_versions,
+        publish_proof_retained_floor(live_floor, durable_floor),
         manifest.manifest_sequence(),
         base.manifest_object().clone(),
         base.table_count(),
         base.row_families(),
     )
+}
+
+/// The exclusive lower bound of the versions a durable-row coverage check needs
+/// a row for: `watermark`, raised to just below the retained-history floor.
+/// Pruning (CMP-002) can drop every row of a commit below the floor and never
+/// drops a row at or above it, so a version below the floor needs no row. The
+/// timestamp half of the pruning rule cannot be checked for a row that is gone,
+/// so the version floor alone decides. Recovery applies it at open (#3804) and
+/// the flush-watermark publish applies it to its proof (#3829).
+pub(crate) fn coverage_lower_bound_above_floor(
+    watermark: CommitVersion,
+    retained_history_floor: Option<CommitVersion>,
+) -> CommitVersion {
+    retained_history_floor.map_or(watermark, |floor| {
+        watermark.max(CommitVersion::new(floor.as_u64().saturating_sub(1)))
+    })
+}
+
+/// #3829: the floor the flush-watermark publish proof exempts versions below.
+/// It is the lower of the branch's live floor and the floor the proof's table
+/// manifest records, and there is none when either is absent. The open check
+/// exempts only versions below the floor of the table manifest it recovers, so
+/// publish must not exempt more. The live floor runs ahead of the manifest when
+/// a compaction installs and its manifest publish fails or defers. Within a
+/// process, a manifest floor with no live floor can only be the
+/// `max_commit_version` fallback, which no prune backs. After a reopen,
+/// recovery restores the manifest's floor as the live floor, so both sides
+/// agree. Versions are database-global, so a version below the floor may also
+/// belong to a deleted branch, which leaves a gap no prune explains.
+pub(crate) fn publish_proof_retained_floor(
+    live_floor: Option<CommitVersion>,
+    durable_floor: Option<CommitVersion>,
+) -> Option<CommitVersion> {
+    live_floor
+        .zip(durable_floor)
+        .map(|(live, durable)| live.min(durable))
 }
 
 /// Commit versions in `[floor, candidate]` held by the branch's durable owned-level

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use super::checkpoint::branch_durable_ranges_cover_interval;
 #[cfg(debug_assertions)]
 use super::checkpoint::branch_durable_rows_cover_interval;
+use super::checkpoint::coverage_lower_bound_above_floor;
 use super::{
     preflight_table_manifest_with_checkpoint, require_generated_artifact_budget,
     LifecycleDurableLocalShell, LifecycleError, LifecycleLowerLayer, LifecycleResult,
@@ -1658,12 +1659,9 @@ fn table_manifest_covers_flush_watermark(
 
 /// #3804: the exclusive lower bound of the versions the flush-watermark
 /// coverage check needs a durable row for. The interval starts above the
-/// trusted checkpoint watermark, which the checkpoint covers. Pruning
-/// (CMP-002) can drop every row of a commit below the retained-history floor
-/// and never drops a row at or above it, so a version below the floor needs
-/// no row either: the bound rises to just below the floor. The timestamp half
-/// of the pruning rule cannot be checked for a row that is gone, so the
-/// version floor alone decides.
+/// trusted checkpoint watermark, which the checkpoint covers, and rises to
+/// just below the retained-history floor, since a version below the floor
+/// needs no row (`coverage_lower_bound_above_floor`).
 ///
 /// A recorded snapshot without a trusted watermark was lost (a lossy open).
 /// Rows at or below its watermark may have lived only in that snapshot, so a
@@ -1679,9 +1677,7 @@ pub(crate) fn flush_coverage_lower_bound(
     if recorded_snapshot.is_some() && trusted_checkpoint_watermark.is_none() {
         return checkpoint_watermark;
     }
-    retained_history_floor.map_or(checkpoint_watermark, |floor| {
-        checkpoint_watermark.max(CommitVersion::new(floor.as_u64().saturating_sub(1)))
-    })
+    coverage_lower_bound_above_floor(checkpoint_watermark, retained_history_floor)
 }
 
 fn manifest_snapshot_watermark(

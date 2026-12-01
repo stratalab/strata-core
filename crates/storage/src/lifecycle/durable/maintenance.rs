@@ -137,6 +137,8 @@ pub(crate) struct FlushWatermarkCoverageInputs {
     inherited_layers: Vec<BranchInheritedLayer>,
     table_manifest: TableManifest,
     floor: CommitVersion,
+    // #3829: the branch's retained-history floor, captured with `owned_levels`.
+    retained_history_floor: Option<CommitVersion>,
     recovery_health_epoch: u64,
     task_candidate: Option<CommitVersion>,
     candidates: Vec<CommitVersion>,
@@ -3087,6 +3089,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             .expect("seeded branch is always present in the catalog");
         let owned_levels = branch.layout_snapshot();
         let inherited_layers = branch.inherited_layers().to_vec();
+        let retained_history_floor = branch.retained_history_floor();
         // The lowest commit still in the memtable: a candidate at or above it is not
         // durably flushed. Bounds candidate selection off-lock; the apply step re-checks
         // the current memtable under the lock.
@@ -3108,6 +3111,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             inherited_layers,
             table_manifest,
             floor,
+            retained_history_floor,
             recovery_health_epoch,
             task_candidate,
             candidates,
@@ -5185,7 +5189,8 @@ impl MaintenanceTaskRunner for DurableFlushWatermarkMaintenanceRunner<'_, '_> {
             // durable record. Commit versions are database-global: a branch
             // that is alone again after a fork was deleted owns only some of
             // the versions below the candidate, and its manifest cannot cover
-            // the rest (a "commit-version gap"). That is an unprovable
+            // the rest (a "commit-version gap"). A gap below the proof's
+            // floor needs no row (#3829); above it, the gap is an unprovable
             // advance, not a failure — defer, as the proof arm above and the
             // background runner (`persist_off_lock_flush_watermark_coverage`)
             // already do; the checkpoint remains the reclaim path.
@@ -6578,6 +6583,10 @@ impl FlushWatermarkCoverageInputs {
                     return None;
                 }
             }
+            // Any build or validation error means this candidate is not
+            // coverable now: the next candidate is tried, and `None` defers
+            // the task. A manifest the proof cannot read also fails the
+            // under-lock runner and the open, which surface it.
             let proof = LifecycleTableManifestFlushCoverageProof::from_durable_snapshot(
                 candidate,
                 self.branch_id,
@@ -6586,6 +6595,7 @@ impl FlushWatermarkCoverageInputs {
                 &self.table_manifest,
                 self.recovery_health_epoch,
                 self.floor,
+                self.retained_history_floor,
             )
             .ok()?;
             proof.validate_extends_checkpoint(self.floor).ok()?;

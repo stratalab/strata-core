@@ -808,6 +808,18 @@ fn durable_manifest(
     identity: &str,
     rows: &[StorageRow],
 ) -> TableManifest {
+    durable_manifest_with_floor(backend, branch, identity, rows, None)
+}
+
+/// `durable_manifest`, recording `floor` as the manifest's retained-history
+/// floor when it is set.
+fn durable_manifest_with_floor(
+    backend: &'static CheckpointTestBackend,
+    branch: BranchId,
+    identity: &str,
+    rows: &[StorageRow],
+    floor: Option<CommitVersion>,
+) -> TableManifest {
     let identity = TableIdentity::new(identity).expect("table identity");
     let bytes = table_bytes(identity.clone(), rows);
     let facts = TableObjectService::new(backend)
@@ -828,13 +840,25 @@ fn durable_manifest(
     let extras =
         crate::table::TableSummaryExtras::from_rows(reader.rows()).expect("recovery test extras");
     let row_split = TableRowSplit::new(extras.put_rows(), extras.tombstone_rows());
+    let mut extensions =
+        vec![table_row_split_extension_section(&[row_split]).expect("row-split section")];
+    if let Some(floor) = floor {
+        extensions.push(
+            crate::lifecycle::retained_history_extension::RetainedHistoryFacts {
+                retained_version_floor: floor,
+                retained_timestamp_floor: None,
+            }
+            .to_extension_section()
+            .expect("retained-history section"),
+        );
+    }
     let manifest = TableManifest::new(
         branch,
         None,
         1,
         vec![TableManifestLevel::new(BranchLevel::ZERO, vec![reference]).expect("level")],
         Vec::new(),
-        vec![table_row_split_extension_section(&[row_split]).expect("row-split section")],
+        extensions,
     )
     .expect("manifest");
     TableManifestService::new(backend)
@@ -1165,4 +1189,59 @@ fn wal_record(
         WalCommitPayload::new([vec![row], timeline.to_vec()].concat()).expect("payload"),
     )
     .expect("wal record")
+}
+
+/// #3804/#3829: a coverage check needs a row only above the watermark and at
+/// or above the retained-history floor.
+#[test]
+fn coverage_lower_bound_above_floor_truth_table() {
+    use crate::lifecycle::checkpoint::coverage_lower_bound_above_floor;
+    let v = CommitVersion::new;
+    for (watermark, floor, expected) in [
+        // No floor: the watermark alone.
+        (v(0), None, v(0)),
+        (v(4), None, v(4)),
+        // The floor raises the bound to just below it; the floor's own
+        // version still needs a row.
+        (v(0), Some(v(8)), v(7)),
+        (v(4), Some(v(8)), v(7)),
+        (v(7), Some(v(8)), v(7)),
+        // A watermark at or above the floor keeps its own bound.
+        (v(8), Some(v(8)), v(8)),
+        (v(11), Some(v(8)), v(11)),
+        // A floor at the first version or a zero floor exempts nothing.
+        (v(0), Some(v(1)), v(0)),
+        (v(0), Some(v(0)), v(0)),
+    ] {
+        assert_eq!(
+            coverage_lower_bound_above_floor(watermark, floor),
+            expected,
+            "watermark={watermark:?} floor={floor:?}"
+        );
+    }
+}
+
+/// #3829: the publish proof exempts below the lower of the live and manifest
+/// floors, and below nothing when either is absent.
+#[test]
+fn publish_proof_retained_floor_truth_table() {
+    use crate::lifecycle::checkpoint::publish_proof_retained_floor;
+    let v = CommitVersion::new;
+    for (live, durable, expected) in [
+        (None, None, None),
+        // The live floor ahead of a manifest that records none.
+        (Some(v(7)), None, None),
+        // A manifest floor with no live floor is the fallback, not a prune.
+        (None, Some(v(7)), None),
+        (Some(v(7)), Some(v(7)), Some(v(7))),
+        // The live floor ahead of the manifest's: the manifest's.
+        (Some(v(9)), Some(v(7)), Some(v(7))),
+        (Some(v(6)), Some(v(7)), Some(v(6))),
+    ] {
+        assert_eq!(
+            publish_proof_retained_floor(live, durable),
+            expected,
+            "live={live:?} durable={durable:?}"
+        );
+    }
 }
