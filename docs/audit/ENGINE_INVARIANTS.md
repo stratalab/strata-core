@@ -160,6 +160,16 @@ but tombstone cleanup for dead keys may be a separate code path — verify both.
 Recovery relies on this exact shape: a replayed commit or a checkpoint-delta row below both
 floors whose every value has such a survivor is one the pruner dropped, and it stays dropped
 (ACID-005, #3797, #3800). A policy whose survivor can sit elsewhere needs its own rule there.
+Because no row at or above the floor is ever dropped, the flush-watermark coverage check at
+open needs a durable row only for versions above both the trusted checkpoint watermark and
+`floor - 1` (`flush_coverage_lower_bound`, `lifecycle/recovery.rs`, #3804). That holds for
+the release range check and for the debug per-version check alike. It relies on a table
+manifest's floor sitting at or above every version pruned from that manifest's own tables:
+the floor and the pruned outputs install in one manifest, and the install keeps the higher of
+the live and proof floors (#3801). A lost snapshot (a lossy open) leaves the floor out, since
+rows below it may have lived only in that snapshot. The cost is detection: below the floor the
+release check no longer notices a table missing from the manifest. Telling a prune from a loss
+there would need a durable record of what each prune removed.
 
 When the floor is 0, all versions pass through unchanged. Every pruning run is additionally
 gated by the full safety proof (ARCH-005).
@@ -167,6 +177,9 @@ gated by the full safety proof (ARCH-005).
 **Audit**: Find `BranchCompactionPruningPolicy` and `decide_below_floor_value`
 (`branch/pruning.rs`). Verify the rules above, including floor==0 pass-through, exactly-at-floor
 kept, only-tombstone-below-floor kept, and the `row_is_below_floors` version+timestamp combine.
+Verify that `table_manifest_covers_flush_watermark` passes the `flush_coverage_lower_bound`
+result to both `branch_durable_ranges_cover_interval` and `branch_durable_rows_cover_interval`.
+The regression test is `test_a_crash_after_pruning_flushed_history_reopens`.
 
 ### CMP-003: Grandparent overlap control
 
@@ -1085,7 +1098,9 @@ snapshot watermark/id, `flushed_through_commit_id`), per-branch `TableManifest`s
 `meta/wal-watermark` singleton (deliberately OUTSIDE the manifest family — DUR-005). Each
 governs its own domain; cross-domain reads are limited to DECLARED coupling points, of which
 the load-bearing one is `flushed_through_commit_id`: recovery reads it to detect an orphaned
-delta and to run the checkpoint/manifest COMBINE (DUR-010). Undeclared cross-authority reads
+delta and to run the checkpoint/manifest COMBINE (DUR-010). It also bounds the replay start
+once the recovered table manifest covers it. That coverage check reads the manifest's
+retained-history floor, because a version below the floor needs no row (#3804). Undeclared cross-authority reads
 are the regression this entry guards against. The `DatabaseManifest` is additionally the
 FIRST durable publish of a new store (only lock and temporary objects legally precede it),
 and its replace is atomic — so a store holding any WAL/meta/table/snapshot/quarantine object
@@ -1094,7 +1109,8 @@ fresh one (#3015: fabrication silently reset the snapshot-id floor and checkpoin
 
 **Audit**: Enumerate the authorities (`format/manifest.rs`, `layout/mod.rs` for the
 watermark). Verify recovery's cross-domain reads are exactly the declared set
-(`lifecycle/recovery.rs` — orphaned-delta detection and the COMBINE); flag any new
+(`lifecycle/recovery.rs` — orphaned-delta detection, the COMBINE, and the flush-watermark
+coverage check in `validate_flush_watermark_is_recoverable`); flag any new
 durability-manifest field consulted for table-loading decisions or vice versa. For the
 creation-ordering law, verify `load_or_create_manifest` (`lifecycle/durable.rs`) refuses on
 `durable_residue_exists` and that no creation-path publish precedes `create_initial`.
@@ -2141,7 +2157,9 @@ of an index that still claims to be complete — an as-of read inside that run a
 older commit before it. The record is the commit's own stamp and carries its wall-clock
 instant. This covers every commit replay visits; on a single-branch runtime a flush also
 advances the replay start past flushed commits no group covers, which replay then never sees,
-and recovery fills those from rows (DUR-020). Completeness is a LIFECYCLE-layer mark
+and recovery fills those from rows (DUR-020). A commit that a prune emptied below the retained
+floor has no rows to fill from, so after a crash the index can lack its stamp; every read that
+would land on it resolves below the floor and is refused (MVCC-009, #3804). Completeness is a LIFECYCLE-layer mark
 (`mark_complete_from_birth` for in-process creation; recovery completes per DUR-020) —
 direct state construction is incomplete-by-default. Consumers materialize views from the
 index (`timeline_view_or_index`), re-consult after seeding on the scan fallback, and CLAMP

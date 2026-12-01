@@ -2978,6 +2978,40 @@ fn seeded_branch_is_orphaned_delta_truth_table() {
     }
 }
 
+/// #3804: the flush-watermark coverage check needs a row for each version
+/// above the trusted checkpoint watermark and at or above the retained-history
+/// floor. A lost snapshot leaves the floor out.
+#[test]
+fn flush_coverage_lower_bound_truth_table() {
+    use crate::lifecycle::recovery::flush_coverage_lower_bound;
+    let v = CommitVersion::new;
+    for (snapshot, checkpoint, floor, expected) in [
+        // No floor: the checkpoint watermark alone.
+        (None, None, None, v(0)),
+        (Some(1), Some(v(5)), None, v(5)),
+        // The floor raises the bound to just below it; the floor's own
+        // version still needs a row.
+        (None, None, Some(v(6)), v(5)),
+        (Some(1), Some(v(3)), Some(v(6)), v(5)),
+        (Some(1), Some(v(5)), Some(v(6)), v(5)),
+        // A checkpoint at or above the floor keeps its own bound.
+        (Some(1), Some(v(6)), Some(v(6)), v(6)),
+        (Some(1), Some(v(9)), Some(v(6)), v(9)),
+        // A floor at the first version or a zero floor exempts nothing.
+        (None, None, Some(v(1)), v(0)),
+        (None, None, Some(v(0)), v(0)),
+        // A lost snapshot: the floor exempts nothing.
+        (Some(1), None, Some(v(6)), v(0)),
+        (Some(1), None, None, v(0)),
+    ] {
+        assert_eq!(
+            flush_coverage_lower_bound(snapshot, checkpoint, floor),
+            expected,
+            "snapshot={snapshot:?} checkpoint={checkpoint:?} floor={floor:?}"
+        );
+    }
+}
+
 /// The replay filter over a log offered in order: with an orphan the visit
 /// starts at zero, the orphan's records apply only along the dense prefix
 /// from version 1, other branches' records skip at or below `replay_start`.
