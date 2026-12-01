@@ -11,7 +11,7 @@
 > **Maintenance**: Update when the *architecture* changes, not when code is refactored.
 > If a new compaction strategy is added, add invariants for it. If a function is renamed, do nothing.
 >
-> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (20) = 94 entries, 93 active
+> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (21) = 95 entries, 94 active
 >
 > **2026-08-19 V1 refresh**: a four-way audit of every entry against the post-promotion codebase
 > re-anchored the pre-V1 families (LSM/CMP/COW/MVCC/ACID/ARCH/SCALE) to V1 mechanisms, retired
@@ -169,7 +169,12 @@ the floor and the pruned outputs install in one manifest, and the install keeps 
 the live and proof floors (#3801). A lost snapshot (a lossy open) leaves the floor out, since
 rows below it may have lived only in that snapshot. The cost is detection: below the floor the
 release check no longer notices a table missing from the manifest. Telling a prune from a loss
-there would need a durable record of what each prune removed.
+there would need a durable record of what each prune removed. The flush-watermark publish proof
+applies the same bound (`coverage_lower_bound_above_floor`, `lifecycle/checkpoint.rs`, #3829).
+Without it, a prune of flushed versions above the watermark stopped the watermark until the next
+checkpoint. The floor and the pruned outputs land in one durable manifest, but in memory the
+floor rises first and can stay ahead when that manifest's publish fails or defers. So the proof
+exempts only below the lower of the live floor and its own manifest's floor (DUR-021).
 
 When the floor is 0, all versions pass through unchanged. Every pruning run is additionally
 gated by the full safety proof (ARCH-005).
@@ -178,8 +183,13 @@ gated by the full safety proof (ARCH-005).
 (`branch/pruning.rs`). Verify the rules above, including floor==0 pass-through, exactly-at-floor
 kept, only-tombstone-below-floor kept, and the `row_is_below_floors` version+timestamp combine.
 Verify that `table_manifest_covers_flush_watermark` passes the `flush_coverage_lower_bound`
-result to both `branch_durable_ranges_cover_interval` and `branch_durable_rows_cover_interval`.
-The regression test is `test_a_crash_after_pruning_flushed_history_reopens`.
+result to both `branch_durable_ranges_cover_interval` and `branch_durable_rows_cover_interval`,
+and that `LifecycleTableManifestBranchCoverage::validate_extends_checkpoint` raises its bound
+with `coverage_lower_bound_above_floor` over the floor both proof builders record
+(`from_branch_manifest_with_floor`, `from_durable_snapshot`; DUR-021). The regression tests are
+`test_a_crash_after_pruning_flushed_history_reopens`, `test_pruning_does_not_stall_the_flush_watermark`
+(both scheduling paths, then a crash and reopen) and
+`table_manifest_flush_proof_needs_no_row_below_the_retained_floor`.
 
 ### CMP-003: Grandparent overlap control
 
@@ -1100,7 +1110,9 @@ governs its own domain; cross-domain reads are limited to DECLARED coupling poin
 the load-bearing one is `flushed_through_commit_id`: recovery reads it to detect an orphaned
 delta and to run the checkpoint/manifest COMBINE (DUR-010). It also bounds the replay start
 once the recovered table manifest covers it. That coverage check reads the manifest's
-retained-history floor, because a version below the floor needs no row (#3804). Undeclared cross-authority reads
+retained-history floor, because a version below the floor needs no row (#3804). The publish
+proof exempts no more than that floor does, so the open accepts every watermark it publishes
+(DUR-021, #3829). Undeclared cross-authority reads
 are the regression this entry guards against. The `DatabaseManifest` is additionally the
 FIRST durable publish of a new store (only lock and temporary objects legally precede it),
 and its replace is atomic — so a store holding any WAL/meta/table/snapshot/quarantine object
@@ -2736,6 +2748,49 @@ volume lane: `flushed_commits_stay_on_a_single_branch_timeline_across_a_crash`,
 `a_fork_child_reads_inherited_history_by_time_after_a_crash`,
 `a_fork_child_reads_its_own_copy_of_history_its_parent_lost` and
 `a_fork_child_of_a_deleted_parent_reads_inherited_history_after_a_reopen`.
+
+### DUR-021: A published flush watermark is one recovery accepts
+
+Publishing a flush watermark moves recovery's replay start up to it and lets the WAL below the
+retention watermark go. So after a crash, the open check (`validate_flush_watermark_is_recoverable`)
+must accept every watermark the publish proof accepted. The publish proof
+(`LifecycleTableManifestFlushCoverageProof`) is pinned to the current table manifest's sequence
+and bounded by that manifest's `covered_max`. It refuses while the memtable holds a row at or
+below the candidate, and it needs a row for every version above the retention watermark and at
+or above its floor. The open check covers every version above the trusted checkpoint watermark
+and at or above the recovered table manifest's floor (CMP-002, #3804). In release it checks that
+the tables' commit ranges cover that interval, and the debug oracle checks each version. One
+exception: when a recorded snapshot is lost (a lossy open), the open drops the floor, since rows
+below it may have lived only in that snapshot. A watermark that relied on the floor is then
+rejected, and the lossy fallback replays the log from the start.
+
+The publish floor is therefore never above the floor of any manifest recovery could load. It is
+the lower of the branch's live floor and the floor its own manifest records, and there is none
+when either is absent (`publish_proof_retained_floor`, #3829). The live floor can run ahead of
+the durable one: a compaction raises it in memory before its manifest publishes, and a failed
+publish (manifest debt) or a busy publish slot leaves it there. A version below the live floor
+with no row on the branch would then be exempt at publish and demanded at open, and the open
+would fail. Pruned commits are not the only such versions: versions are database-global, so a
+deleted branch's commit or a burned version leaves one too. Within a process, a manifest floor
+with no live floor can only be the `max_commit_version` fallback, which no prune backs, so it
+exempts nothing. After a reopen, recovery restores the manifest's floor as the live floor.
+
+The proof reads its rows from the branch's in-memory layout, not the manifest's tables. That
+relies on each manifest being built from the whole layout and on the manifest's `covered_max`
+bounding the candidate.
+
+**Audit**: Find every builder of `LifecycleTableManifestFlushCoverageProof`
+(`from_branch_manifest_with_floor`, `from_durable_snapshot` in `lifecycle/checkpoint.rs`) and
+confirm the floor it records comes from `publish_proof_retained_floor` over the live floor and
+the proof's own manifest. The off-lock path captures the live floor under the lock with the
+layout (`capture_flush_watermark_coverage_inputs`). Confirm that `table_manifest_covers_flush_watermark`
+(`lifecycle/recovery.rs`) exempts only below the recovered manifest's floor. Tests:
+`test_flush_watermark_exempts_only_what_the_durable_floor_exempts` (a deleted fork's version
+under a live floor the manifest does not record, on both scheduling paths, then a crash and
+reopen), `test_flush_watermark_advances_past_a_deleted_branchs_version_below_the_floor` (the
+same kind of version below a floor both sides record),
+`test_pruning_does_not_stall_the_flush_watermark`, `publish_proof_retained_floor_truth_table`
+and `table_manifest_flush_proof_needs_no_row_below_the_retained_floor`.
 
 ## How to Use This Catalog
 

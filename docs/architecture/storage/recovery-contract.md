@@ -65,7 +65,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork | R3, R6 | #3795, #3801, #3806 |
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
-| Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage, which a version below the floor needs no row for (#3804) | R1, R2 | Fixed: #3804. Open: the publish proof counts pruned versions as a gap (#3829) |
+| Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage at publish and at open, which a version below the floor needs no row for (#3804, #3829) | R1, R2 | Fixed: #3804, #3829 |
 | Table objects | Manifests and the release ledger | Mark, sweep, purge | R4 | #3805 |
 
 ## The three root mechanisms
@@ -229,8 +229,13 @@ comes back with a durable design that every recovery path respects (R4).
   missing from the manifest, which used to fail the open. The durable state
   does not record which versions a prune removed, so telling a prune from a
   loss there needs a format change. A lost snapshot leaves the floor out. The
-  flush-watermark publish proof still counts a pruned version as a gap, which
-  holds WAL until the next checkpoint (#3829).
+  flush-watermark publish proof applies the same rule (#3829, done). Before
+  the fix, a prune of flushed versions above the watermark stopped the
+  watermark until the next checkpoint, so WAL piled up. The proof exempts only
+  below the lower of the live floor and its own manifest's floor, never more
+  than the open will (DUR-021). The live floor can run ahead of the manifest's
+  when a compaction's manifest publish fails or defers, and a deleted branch's
+  version below it has no row.
 - **Replay versus pruning (R4).** A replayed commit whose rows are all absent
   and below both floors, each with a surviving newer version, settles as
   already applied. That extends #3797's `Partial` rule to `Absent` (#3800,
