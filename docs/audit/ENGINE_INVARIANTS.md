@@ -157,6 +157,10 @@ but tombstone cleanup for dead keys may be a separate code path — verify both.
 - Respect the `max_versions` cap
 - Combine the version floor with the timestamp floor (`row_is_below_floors`)
 
+Recovery relies on this exact shape: a replayed commit or a checkpoint-delta row below both
+floors whose every value has such a survivor is one the pruner dropped, and it stays dropped
+(ACID-005, #3797, #3800). A policy whose survivor can sit elsewhere needs its own rule there.
+
 When the floor is 0, all versions pass through unchanged. Every pruning run is additionally
 gated by the full safety proof (ARCH-005).
 
@@ -736,7 +740,7 @@ target state and maps each record to Absent → apply, byte-identical Exact → 
 replayed internal key are corruption, never resolved by overwrite. One Partial is expected,
 not damage: a commit a pruning compaction dropped part of after it was flushed. A commit's rows
 reach the durable tables together (a flush seals whole commits; compaction only rewrites and
-prunes them), so its installed rows prove it was flushed, and `settle_partial_replay` takes it
+prunes them), so its installed rows prove it was flushed, and `settle_pruned_replay` takes it
 as AlreadyApplied, re-applying nothing, exactly when the pruner could have dropped the rest
 (CMP-002): the commit is below the branch's restored version floor AND below the timestamp
 floor its `CompleteSince` coverage records, and every missing row is a value with a newer value
@@ -744,16 +748,37 @@ of its key below both floors (`missing_rows_superseded`) — the survivor `DropO
 keeps before dropping older values; it never drops tombstones, so a missing tombstone is damage.
 Anything else, at or above a floor, without that survivor, or a missing tombstone, still fails
 closed (#3797 — it failed the open after a crash under
-version retention). A fully pruned commit still classifies Absent and is re-applied below the
-floor, where reads refuse and the survivor shadows it, until the next prune (#3800).
+version retention). A fully pruned commit classifies Absent, and settles by the same rule:
+below both floors with a survivor for every row, it is AlreadyApplied rather than re-applied,
+so a prune stays durable across a crash (recovery contract R4, #3800). An Absent commit that
+fails the rule replays: it may never have been flushed. One that meets it was flushed: its
+survivors are in the tables, and flushes seal commits in version order. The rule matches
+`DropOlderVersions`, the only policy production prunes with; a policy whose survivor can sit
+at or above the floor (`DropExpired`) would need its own. The checkpoint delta holds the same hazard (rows still volatile when
+the checkpoint was taken, pruned from the tables since), and both delta install points drop a
+row under the same rule against the manifest-recovered state (`drop_pruned_checkpoint_rows`,
+`lifecycle/recovery.rs`: the seeded branch's checkpoint-and-manifest combine and the non-seeded
+combine arm in `install_non_seeded_checkpoint_rows`). The rule's two halves are shared:
+`below_retained_floors` and `pruned_row_has_survivor` (`commit/replay.rs`). One route back
+remains: the fork rebuild re-adds a copy-mode child's pruned versions from its source on
+every reopen (`rebuild_fork_snapshot_rows`, #3824).
 
-**Audit**: Find `classify_replay_rows` / `ReplayDuplicateState` / `settle_partial_replay`
+**Audit**: Find `classify_replay_rows` / `ReplayDuplicateState` / `settle_pruned_replay`
 (`commit/replay.rs`). Verify all four arms, that the fail-closed arms are reachable from the
-recovery path, and that only a Partial strictly below both of the view's floors with a
-survivor for every missing row settles. Tests: `commit/tests/replay.rs`
-(`replay_takes_a_partly_pruned_commit_below_the_floor_as_applied` with its at-floor control),
-`settle_partial_replay_truth_table` (`commit/replay.rs`), and
-`test_a_crash_after_pruning_part_of_a_commit_reopens` (`api/tests/maintenance.rs`).
+recovery path, and that only a Partial or Absent commit strictly below both of the view's
+floors with a survivor for every missing row settles. Verify every checkpoint-delta install
+into a branch that has a floor passes through `drop_pruned_checkpoint_rows`; a branch recovered
+empty (the snapshot-install path) has no floor and no survivor, so it needs none. Tests:
+`commit/tests/replay.rs` (`replay_takes_a_partly_pruned_commit_below_the_floor_as_applied`
+with its at-floor control, `replay_takes_a_fully_pruned_commit_below_the_floor_as_applied`
+with its no-survivor control), `settle_pruned_replay_truth_table` and
+`below_retained_floors_truth_table` (`commit/replay.rs`),
+`test_checkpoint_rows_go_only_when_the_pruner_could_have_dropped_them` and
+`test_a_survivor_is_a_newer_value_below_both_floors`
+(`lifecycle/tests/branch_lifecycle/pruned_checkpoint.rs`),
+`test_a_crash_after_pruning_part_of_a_commit_reopens` and
+`test_a_crash_after_pruning_does_not_bring_pruned_versions_back` (`api/tests/maintenance.rs`,
+the seeded and a created branch).
 
 ### ACID-006: Always mode is fsync-before-visible
 
@@ -1983,7 +2008,10 @@ dedups the checkpoint's rows against its manifest-recovered owned levels by inte
 key (byte-identical duplicates drop; divergent bytes fail closed), and appends only the
 uncovered remainder — Recovery Protocol rule 9 extended beyond the seeded branch. A
 leftover row is always strictly newer than any manifest row at its physical key (the
-flush covered a superset of the snapshot's rows), so active-first newest-wins holds.
+flush covered a superset of the snapshot's rows), so active-first newest-wins holds. With
+version retention a later prune can drop a delta row and keep a newer survivor in the
+manifest; `drop_pruned_checkpoint_rows` removes such rows first, so the claim still holds
+(#3800, ACID-005).
 
 Before any install, checkpoint rows are generation-fenced exactly like WAL records
 (#2826/#2833): NO branch — parentless or fork child — installs a row at
@@ -2106,7 +2134,7 @@ current timeline source: it observes each commit's stamp at the single apply fun
 `retained_timeline().observe(...)` in `append_committed_rows_atomically` /
 `append_committed_row` (`branch/state/append.rs`), with the batch path observing only after
 full-batch success so a rollback leaves no trace. The one other observer is WAL replay of a
-commit whose rows are already durable (`AlreadyApplied` in `commit/replay.rs`, through
+commit whose rows are already durable, or were pruned since (#3797, #3800) (`AlreadyApplied` in `commit/replay.rs`, through
 `CommitBranchApplyTarget::observe_already_applied_commit`, #3792): a flush seals them, so the
 funnel never runs, and a commit the last checkpoint's group predates would otherwise drop out
 of an index that still claims to be complete — an as-of read inside that run answered from the

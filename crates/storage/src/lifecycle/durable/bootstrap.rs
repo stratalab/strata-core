@@ -3827,6 +3827,10 @@ fn install_non_seeded_checkpoint_rows(
             snapshot_states.push(staged);
             snapshot_rows.extend(branch_rows);
         } else {
+            // #3800 (R4): an occupied branch's manifest carries its floor;
+            // rows it has pruned since the checkpoint stay pruned.
+            let branch_rows =
+                crate::lifecycle::recovery::drop_pruned_checkpoint_rows(&staged, branch_rows)?;
             let mut combined = staged;
             combine_non_seeded_checkpoint_rows(&mut combined, branch_rows)?;
             let descriptor = branch_catalog.lookup(*id)?;
@@ -3864,7 +3868,9 @@ fn install_non_seeded_checkpoint_rows(
 /// active memtable. A leftover row is always strictly newer than any
 /// manifest row at its physical key — the flush that published the manifest
 /// covered every memtable row of its time, a superset of the snapshot's —
-/// so active-first newest-wins reads stay correct. Divergent bytes at the
+/// so active-first newest-wins reads stay correct. (A row a later prune
+/// dropped is older than its survivor in the manifest; the caller removes
+/// those first, `drop_pruned_checkpoint_rows`, #3800.) Divergent bytes at the
 /// same internal key fail closed, matching
 /// `preflight_table_manifest_with_checkpoint`.
 pub(crate) fn combine_non_seeded_checkpoint_rows(

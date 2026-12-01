@@ -6478,6 +6478,105 @@ fn api_reopen_reconcile_sweeps_leftover_empty_timeline_dirs() {
     drop(reopened);
 }
 
+/// #3800: versions a pruning compaction removed stay removed after a crash
+/// (recovery contract R4). `v1` is still in the last checkpoint's delta and
+/// `v2`..`v3` are still in the WAL above it; the compaction dropped all three
+/// from the tables. Recovery used to reinstall the delta row and replay the
+/// two commits, so the key's history listed them again until the next prune.
+/// Both delta paths: the seeded branch's checkpoint-and-manifest combine, and
+/// a created branch's (non-seeded) combine.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_after_pruning_does_not_bring_pruned_versions_back() {
+    let options = pruning_options()
+        .with_maintenance_scheduling_policy(StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue);
+    for seeded in [true, false] {
+        let (backend, mut runtime) = open_durable_runtime_with_backend(
+            if seeded {
+                "prune-crash-stays-pruned-seeded"
+            } else {
+                "prune-crash-stays-pruned-created"
+            },
+            options,
+        );
+        let target = if seeded {
+            branch()
+        } else {
+            let created = BranchId::from_bytes([0x3E; 16]);
+            runtime
+                .branch(&BranchRequest::new(
+                    created,
+                    BranchAction::Create,
+                    Some(BranchGeneration::new(1)),
+                ))
+                .expect("create a second branch");
+            created
+        };
+        let history = |runtime: &StorageRuntime<'_>| -> Vec<Vec<u8>> {
+            runtime
+                .read_history(&HistoryReadRequest::new(
+                    target,
+                    engine_space(),
+                    api_key(b"k"),
+                ))
+                .expect("history")
+                .rows()
+                .iter()
+                .filter_map(|row| row.value().map(|value| value.as_bytes().to_vec()))
+                .collect()
+        };
+        runtime
+            .commit(&put_batch_for(target, b"k", b"v1"))
+            .expect("v1");
+        runtime
+            .maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Checkpoint,
+                MaintenanceScope::Global,
+            ))
+            .expect("checkpoint with v1 in its delta");
+        for value in [b"v2", b"v3", b"v4", b"v5", b"v6"] {
+            runtime
+                .commit(&put_batch_for(target, b"k", value))
+                .expect("commit");
+        }
+        runtime
+            .maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Flush,
+                MaintenanceScope::Branch(target),
+            ))
+            .expect("flush");
+        runtime
+            .force_branch_compaction_for_test(target)
+            .expect("pruning compaction");
+        let pruned = history(&runtime);
+        assert!(
+            !pruned.contains(&b"v1".to_vec()),
+            "seeded={seeded}: the compaction pruned v1: {pruned:?}"
+        );
+        let floor = runtime
+            .retained_history_floor_for_test(target)
+            .expect("floor");
+        drop(runtime);
+
+        let runtime = reopen_after_drop(|| StorageRuntime::open_with_backend(options, backend))
+            .expect("reopen after a crash")
+            .into_runtime();
+
+        assert_eq!(
+            history(&runtime),
+            pruned,
+            "seeded={seeded}: no pruned version comes back"
+        );
+        assert_eq!(
+            runtime
+                .retained_history_floor_for_test(target)
+                .expect("floor after reopen"),
+            floor,
+            "seeded={seeded}"
+        );
+    }
+}
+
 /// #3797: with version retention, a crash after a pruning compaction left a
 /// commit the WAL still holds pruned in part, and the next open failed
 /// (`replay rows are only partially installed`). Replay takes it as already
