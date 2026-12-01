@@ -65,7 +65,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork | R3, R6 | #3795, #3801, #3806 |
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
-| Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage | R1, R2 | #3804 |
+| Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage, which a version below the floor needs no row for (#3804) | R1, R2 | Fixed: #3804. Open: the publish proof counts pruned versions as a gap (#3829) |
 | Table objects | Manifests and the release ledger | Mark, sweep, purge | R4 | #3805 |
 
 ## The three root mechanisms
@@ -223,8 +223,14 @@ comes back with a durable design that every recovery path respects (R4).
   proof's floor is lower, by the rule the background publish already used). A
   pruning publish may not record a floor above history the WAL has not synced
   (DUR-004; #3806 checks whether this already holds).
-  The contiguity debug check at open accounts for versions below the floor
-  (#3804).
+  The flush-watermark coverage check at open needs no row for a version below
+  the floor, in both its release range check and its debug per-version check
+  (#3804, done). The cost: below the floor the check no longer notices a table
+  missing from the manifest, which used to fail the open. The durable state
+  does not record which versions a prune removed, so telling a prune from a
+  loss there needs a format change. A lost snapshot leaves the floor out. The
+  flush-watermark publish proof still counts a pruned version as a gap, which
+  holds WAL until the next checkpoint (#3829).
 - **Replay versus pruning (R4).** A replayed commit whose rows are all absent
   and below both floors, each with a surviving newer version, settles as
   already applied. That extends #3797's `Partial` rule to `Absent` (#3800,

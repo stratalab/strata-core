@@ -1309,7 +1309,9 @@ pub(crate) fn branch_checkpoint_flush_boundary(
 
 // BS4.5b: recovery's flush-watermark coverage check trusts the manifest's O(1) max-version fact in
 // release and verifies this exact per-version contiguity only under the debug oracle, so this scan
-// (O(dataset) when unbounded by a checkpoint) is compiled out of release open.
+// (O(dataset) when unbounded by a checkpoint) is compiled out of release open. Recovery passes
+// `flush_coverage_lower_bound` as the lower bound: the retained-history floor can raise it above the
+// checkpoint watermark, since a prune leaves no row for some versions below the floor (#3804).
 #[cfg(debug_assertions)]
 pub(crate) fn branch_durable_rows_cover_interval(
     owned_levels: &[Vec<BranchOwnedTable>],
@@ -1344,7 +1346,9 @@ pub(crate) fn branch_durable_rows_cover_interval(
 /// range), but it catches an inter-table version gap — the orphaned/partial-durable-state shape where the
 /// flush watermark claims coverage the tables do not back — so fast open keeps a release guard against
 /// silently trusting such a watermark. Per-version contiguity implies interval coverage, so a correctly
-/// flushed branch always passes (no false positives).
+/// flushed branch always passes (no false positives). Recovery passes `flush_coverage_lower_bound` as
+/// the lower bound, which the retained-history floor can raise (#3804): below the floor a prune can
+/// leave a gap, so this guard says nothing about versions there.
 pub(crate) fn branch_durable_ranges_cover_interval(
     owned_levels: &[Vec<BranchOwnedTable>],
     inherited_layers: &[BranchInheritedLayer],

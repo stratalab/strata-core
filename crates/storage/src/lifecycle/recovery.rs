@@ -1577,7 +1577,7 @@ fn validate_flush_watermark_is_recoverable(
         }
         if table_manifest_covers_flush_watermark(
             flush_watermark,
-            checkpoint.trusted_watermark(),
+            checkpoint,
             tables,
             staged_table_manifest_branch,
         ) {
@@ -1609,7 +1609,7 @@ fn validate_flush_watermark_is_recoverable(
 
 fn table_manifest_covers_flush_watermark(
     flush_watermark: CommitVersion,
-    checkpoint_watermark: Option<CommitVersion>,
+    checkpoint: &LifecycleRecoveredCheckpoint,
     tables: &LifecycleRecoveredTables,
     staged_branch: Option<&crate::branch::state::BranchLocalState>,
 ) -> bool {
@@ -1625,16 +1625,20 @@ fn table_manifest_covers_flush_watermark(
     let Some(branch) = staged_branch else {
         return false;
     };
-    let checkpoint_watermark = checkpoint_watermark.unwrap_or(CommitVersion::ZERO);
+    let covered_from = flush_coverage_lower_bound(
+        checkpoint.snapshot_id(),
+        checkpoint.trusted_watermark(),
+        branch.retained_history_floor(),
+    );
     // BS4.5b: O(tables) release fail-safe — the durable tables' commit-range intervals must union-cover
-    // (checkpoint_wm, flush_wm], catching an inter-table version gap (orphaned/partial durable state)
+    // (covered_from, flush_wm], catching an inter-table version gap (orphaned/partial durable state)
     // without a row scan. The exact per-version contiguity is additionally cross-checked under the debug
     // oracle, which also catches an intra-table gap the interval union cannot see. The old per-version
     // scan was O(dataset) at open when no checkpoint bounded the window.
     let ranges_cover = branch_durable_ranges_cover_interval(
         branch.owned_levels(),
         branch.inherited_layers(),
-        checkpoint_watermark,
+        covered_from,
         flush_watermark,
     );
     #[cfg(debug_assertions)]
@@ -1643,13 +1647,41 @@ fn table_manifest_covers_flush_watermark(
             branch_durable_rows_cover_interval(
                 branch.owned_levels(),
                 branch.inherited_layers(),
-                checkpoint_watermark,
+                covered_from,
                 flush_watermark,
             ),
             "durable rows have an intra-table gap in the flush watermark interval despite range coverage",
         );
     }
     ranges_cover
+}
+
+/// #3804: the exclusive lower bound of the versions the flush-watermark
+/// coverage check needs a durable row for. The interval starts above the
+/// trusted checkpoint watermark, which the checkpoint covers. Pruning
+/// (CMP-002) can drop every row of a commit below the retained-history floor
+/// and never drops a row at or above it, so a version below the floor needs
+/// no row either: the bound rises to just below the floor. The timestamp half
+/// of the pruning rule cannot be checked for a row that is gone, so the
+/// version floor alone decides.
+///
+/// A recorded snapshot without a trusted watermark was lost (a lossy open).
+/// Rows at or below its watermark may have lived only in that snapshot, so a
+/// version missing from the tables is no proof of a prune. The floor then
+/// exempts nothing, and when the tables fall short the lossy fallback replays
+/// the log from the start.
+pub(crate) fn flush_coverage_lower_bound(
+    recorded_snapshot: Option<u64>,
+    trusted_checkpoint_watermark: Option<CommitVersion>,
+    retained_history_floor: Option<CommitVersion>,
+) -> CommitVersion {
+    let checkpoint_watermark = trusted_checkpoint_watermark.unwrap_or(CommitVersion::ZERO);
+    if recorded_snapshot.is_some() && trusted_checkpoint_watermark.is_none() {
+        return checkpoint_watermark;
+    }
+    retained_history_floor.map_or(checkpoint_watermark, |floor| {
+        checkpoint_watermark.max(CommitVersion::new(floor.as_u64().saturating_sub(1)))
+    })
 }
 
 fn manifest_snapshot_watermark(

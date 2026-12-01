@@ -6670,3 +6670,167 @@ fn test_a_crash_after_pruning_part_of_a_commit_reopens() {
         "k2's only version survives at the floor"
     );
 }
+
+#[cfg(feature = "localfs")]
+fn history_of_k(runtime: &StorageRuntime<'_>) -> Vec<Vec<u8>> {
+    runtime
+        .read_history(&HistoryReadRequest::new(
+            branch(),
+            engine_space(),
+            api_key(b"k"),
+        ))
+        .expect("history")
+        .rows()
+        .iter()
+        .filter_map(|row| row.value().map(|value| value.as_bytes().to_vec()))
+        .collect()
+}
+
+/// Builds the #3804 store and drops it without closing (a crash). One key `k`
+/// is rewritten at every version. The flush watermark reaches v4, a pruning
+/// compaction moves the floor to v4, a second flush takes the watermark to v6,
+/// and a second compaction moves the floor to v6, dropping versions the
+/// watermark covers. `checkpoint` takes a checkpoint at v2 first, so a trusted
+/// checkpoint watermark sits below the floor. Returns the backend and `k`'s
+/// history before the crash.
+#[cfg(feature = "localfs")]
+fn prune_flushed_history_then_crash(
+    name: &str,
+    options: StorageOpenOptions,
+    anchor: bool,
+    checkpoint: bool,
+) -> (&'static StorageBackend, Vec<Vec<u8>>) {
+    let (backend, mut runtime) = open_durable_runtime_with_backend(name, options);
+    let flush = MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch()));
+    let mut written = 0u8;
+    let mut write_k = |runtime: &mut StorageRuntime<'static>, count: u8| {
+        for _ in 0..count {
+            written += 1;
+            runtime
+                .commit(&put_batch(b"k", &[written]))
+                .expect("commit k");
+        }
+    };
+    let flush_watermark = |runtime: &StorageRuntime<'_>| {
+        runtime
+            .diagnostics(DiagnosticsRequest::new(DiagnosticsScope::Global))
+            .expect("diagnostics")
+            .checkpoint()
+            .flush_watermark()
+    };
+    if anchor {
+        runtime
+            .commit(&put_batch(b"anchor", b"a"))
+            .expect("commit the anchor");
+    }
+    write_k(&mut runtime, if anchor { 1 } else { 2 });
+    if checkpoint {
+        runtime
+            .maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Checkpoint,
+                MaintenanceScope::Global,
+            ))
+            .expect("checkpoint at v2");
+    }
+    write_k(&mut runtime, 2);
+    runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+    runtime.drain_maintenance().expect("drain");
+    assert_eq!(flush_watermark(&runtime), Some(CommitVersion::new(4)));
+    write_k(&mut runtime, 2);
+    runtime
+        .force_branch_compaction_for_test(branch())
+        .expect("first pruning compaction");
+    runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+    runtime.drain_maintenance().expect("drain");
+    write_k(&mut runtime, 2);
+    runtime
+        .force_branch_compaction_for_test(branch())
+        .expect("second pruning compaction");
+    assert_eq!(
+        runtime
+            .retained_history_floor_for_test(branch())
+            .expect("floor"),
+        Some(CommitVersion::new(6)),
+        "anchor={anchor} checkpoint={checkpoint}"
+    );
+    assert_eq!(
+        flush_watermark(&runtime),
+        Some(CommitVersion::new(6)),
+        "anchor={anchor} checkpoint={checkpoint}: the flush watermark covers versions the second compaction pruned"
+    );
+    let pruned = history_of_k(&runtime);
+    // The survivor below the floor (v5), then v6..v8.
+    let kept: Vec<Vec<u8>> = (written - 3..=written)
+        .rev()
+        .map(|value| vec![value])
+        .collect();
+    assert_eq!(pruned, kept, "anchor={anchor} checkpoint={checkpoint}");
+    drop(runtime);
+    (backend, pruned)
+}
+
+/// #3804: a pruning compaction can drop every row of a commit that the flush
+/// watermark already covers. Opening after a crash checked that every version
+/// up to the flush watermark has a durable row, so it counted those versions as
+/// a gap. When they began the interval, the tables' commit ranges stopped
+/// covering it and the open failed (`manifest flush watermark requires
+/// recovered flushed table state`). When they sat inside one table's range, the
+/// debug per-version check panicked. A version below the retained-history floor
+/// needs no row. `anchor` writes a second key once at v1, which keeps the
+/// compaction output's range starting at v1 and puts the gap inside it.
+/// `checkpoint` puts a trusted checkpoint watermark below the floor.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_crash_after_pruning_flushed_history_reopens() {
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+        .with_version_retention_window(Some(2))
+        .with_maintenance_scheduling_policy(
+            StorageMaintenanceSchedulingPolicy::DeterministicInline,
+        );
+    for (name, anchor, checkpoint) in [
+        ("prune-flushed-crash-below-every-range", false, false),
+        ("prune-flushed-crash-inside-a-range", true, false),
+        ("prune-flushed-crash-above-a-checkpoint", false, true),
+    ] {
+        let (backend, pruned) = prune_flushed_history_then_crash(name, options, anchor, checkpoint);
+        let runtime = reopen_after_drop(|| StorageRuntime::open_with_backend(options, backend))
+            .unwrap_or_else(|error| panic!("{name}: reopen after a crash: {error:?}"))
+            .into_runtime();
+        assert_eq!(history_of_k(&runtime), pruned, "{name}");
+        assert_eq!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("floor after reopen"),
+            Some(CommitVersion::new(6)),
+            "{name}"
+        );
+        let below_floor = runtime
+            .read_point(&PointReadRequest::new(
+                branch(),
+                engine_space(),
+                api_key(b"k"),
+                ReadBound::AtVersion(CommitVersion::new(2)),
+            ))
+            .expect_err("a read below the floor is refused");
+        assert_eq!(
+            below_floor.class(),
+            StorageApiErrorClass::HistoryUnavailable,
+            "{name}"
+        );
+        if anchor {
+            assert_eq!(
+                runtime
+                    .read_point(&PointReadRequest::new(
+                        branch(),
+                        engine_space(),
+                        api_key(b"anchor"),
+                        ReadBound::Latest,
+                    ))
+                    .expect("latest anchor")
+                    .row()
+                    .and_then(|row| row.value().map(|value| value.as_bytes().to_vec())),
+                Some(b"a".to_vec())
+            );
+        }
+    }
+}
