@@ -233,6 +233,9 @@ impl<'shell, 'backend, S> LifecycleRecoveryRuntime<'shell, 'backend, S> {
                     stage.staged_branch(),
                 )?;
                 let delta = checkpoint_delta_rows(&recovered_branch, stage.staged_branch())?;
+                // #3800 (R4): the manifest's floor is the authority on what
+                // pruning removed since the checkpoint captured the delta.
+                let delta = drop_pruned_checkpoint_rows(stage.staged_branch(), delta)?;
                 self.shell.apply_table_manifest_recovery(stage);
                 if !delta.is_empty() {
                     self.shell
@@ -1411,7 +1414,9 @@ fn install_checkpoint_rows(
 /// owned levels. Invariant (relied on for active-first newest-wins reads): every
 /// delta row's commit version is above the manifest flush watermark, so a delta
 /// row is strictly newer than any manifest-resident owned row at the same
-/// physical key.
+/// physical key. A delta row a later prune dropped breaks that (its survivor
+/// in the manifest is newer); `drop_pruned_checkpoint_rows` removes those
+/// before the install (#3800).
 fn checkpoint_delta_rows(
     checkpoint_branch: &BranchLocalState,
     staged_manifest_branch: &BranchLocalState,
@@ -1446,6 +1451,52 @@ fn checkpoint_delta_rows(
         })?;
     }
     Ok(delta)
+}
+
+/// #3800 (R4): checkpoint rows a pruning compaction has dropped since the
+/// checkpoint captured them. A checkpoint's delta holds rows that were not
+/// durable yet; once flushed, a later prune can drop them from the tables, and
+/// reinstalling them from the delta brought them back. A row goes when the
+/// pruner could have dropped it from `branch`, the manifest-recovered state:
+/// it is below both of the branch's floors and a newer value of its key, its
+/// survivor, is in that state below both floors too. A row whose survivor is
+/// only in the delta stays: nothing proves it was pruned.
+pub(crate) fn drop_pruned_checkpoint_rows(
+    branch: &BranchLocalState,
+    rows: Vec<StorageRow>,
+) -> Result<Vec<StorageRow>, LifecycleError> {
+    let version_floor = branch.retained_history_floor();
+    let timestamp_floor = branch.timestamp_coverage().retained_timestamp_floor();
+    // No floor, nothing pruned; an empty delta (every clean close) needs no
+    // read view.
+    let (Some(probe_version_floor), Some(probe_timestamp_floor)) = (version_floor, timestamp_floor)
+    else {
+        return Ok(rows);
+    };
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let view = branch.capture_read_view().map_err(branch_error)?;
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        if crate::commit::below_retained_floors(
+            row.commit_version(),
+            row.commit_timestamp(),
+            version_floor,
+            timestamp_floor,
+        ) && crate::commit::pruned_row_has_survivor(
+            &view,
+            &row,
+            probe_version_floor,
+            probe_timestamp_floor,
+        )
+        .map_err(super::durable::commit_error)?
+        {
+            continue;
+        }
+        kept.push(row);
+    }
+    Ok(kept)
 }
 
 /// BS4.4c: walk a durable table's rows through its cursor (ascending internal-key order), applying `f`

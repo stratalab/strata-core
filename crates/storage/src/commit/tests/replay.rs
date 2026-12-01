@@ -1,6 +1,8 @@
 use super::*;
 use crate::branch::config::BranchRuntimeConfig;
-use crate::branch::read::{BranchReadBound, BranchScanBounds, BranchTimestampCoverage};
+use crate::branch::read::{
+    BranchHistoryOptions, BranchReadBound, BranchScanBounds, BranchTimestampCoverage,
+};
 use crate::branch::state::BranchLocalState;
 use crate::row::StorageRow;
 use std::error::Error as _;
@@ -549,6 +551,85 @@ fn replay_takes_a_partly_pruned_commit_below_the_floor_as_applied() {
         survivor.commit_version(),
         "the pruned row is not brought back"
     );
+}
+
+/// #3800: a commit a prune dropped entirely, still in the WAL below both floors
+/// with a survivor for every row, is already applied: replay re-applies
+/// nothing and catches up as for any applied commit, so the pruned rows stay
+/// gone. The record carries no timeline rows, as commits are written since
+/// W3.1c. Control: with no survivors the same commit replays.
+#[test]
+fn replay_takes_a_fully_pruned_commit_below_the_floor_as_applied() {
+    let version = CommitVersion::new(PARTLY_PRUNED_VERSION);
+    let commit = || {
+        WalRecord::new(
+            version,
+            branch_id(PARTLY_PRUNED_BRANCH),
+            Timestamp::from_micros(12_000),
+            WalCommitPayload::new(vec![
+                pruned_case_value(b"kept", 12, 12_000),
+                pruned_case_value(b"pruned", 12, 12_000),
+            ])
+            .expect("payload"),
+        )
+        .expect("record")
+    };
+    let fixture_with = |seeds: Vec<StorageRow>| {
+        let mut fixture = ReplayFixture::new(branch_id(PARTLY_PRUNED_BRANCH));
+        if !seeds.is_empty() {
+            fixture
+                .state
+                .append_committed_rows_atomically(seeds)
+                .expect("seed what the prune left");
+        }
+        fixture
+            .state
+            .set_retained_history_floor(Some(CommitVersion::new(14)));
+        fixture
+            .state
+            .set_timestamp_coverage(BranchTimestampCoverage::complete_since(
+                Timestamp::from_micros(14_000),
+            ));
+        fixture
+    };
+
+    let mut fixture = fixture_with(vec![
+        pruned_case_value(b"kept", 13, 13_000),
+        pruned_case_value(b"pruned", 13, 13_000),
+    ]);
+    let report = fixture
+        .replay(commit(), CommitDurabilityClass::Standard)
+        .expect("a fully pruned commit below the floor replays");
+    assert_eq!(report.action(), CommitReplayAction::AlreadyApplied);
+    assert_eq!(report.rows_applied(), 0);
+    assert_eq!(fixture.visible.visible_version(), version);
+    assert_eq!(
+        fixture.allocator.version_allocator().last_allocated(),
+        version
+    );
+    assert_eq!(
+        fixture.allocator.timestamp_guard().last_allocated(),
+        Some(Timestamp::from_micros(12_000))
+    );
+    assert_eq!(fixture.durable_gate.unresolved().expect("gate"), None);
+    let view = fixture.state.capture_read_view().expect("read view");
+    assert_eq!(
+        view.history(
+            pruned_case_value(b"pruned", 12, 12_000).physical_key(),
+            BranchHistoryOptions::all()
+        )
+        .expect("history")
+        .len(),
+        1,
+        "the pruned row is not brought back"
+    );
+
+    let mut control = fixture_with(Vec::new());
+    let report = control
+        .replay(commit(), CommitDurabilityClass::Standard)
+        .expect("a commit with no survivors replays");
+    assert_eq!(report.action(), CommitReplayAction::Applied);
+    assert_eq!(report.rows_applied(), 2);
 }
 
 /// #3797: a partial commit the pruner would not have left is damage, and replay

@@ -128,7 +128,8 @@ pub(crate) use outcome::{
     reason = "commit scaffold exports define the local surface for later slices"
 )]
 pub(crate) use replay::{
-    CommitReplayAction, CommitReplayReport, CommitReplayRequest, CommitReplayRuntime,
+    below_retained_floors, pruned_row_has_survivor, CommitReplayAction, CommitReplayReport,
+    CommitReplayRequest, CommitReplayRuntime,
 };
 #[cfg_attr(
     not(test),

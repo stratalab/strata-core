@@ -58,7 +58,7 @@ Scope: durable local mode. Cache mode has no recovery.
 
 | Artifact | Durable source of truth | Recovered how today | Contract | Gaps |
 |---|---|---|---|---|
-| Data rows | Tables (manifests), checkpoint snapshot, WAL tail | Manifest install, snapshot install, replay | R1, R4 | #3793, #3800, #3809 |
+| Data rows | Tables (manifests), checkpoint snapshot, WAL tail | Manifest install, snapshot install, replay; rows pruned since the checkpoint stay dropped (#3800) | R1, R4 | Fixed: #3793 and #3809 (D3), #3800. Open: the fork rebuild re-adds a copy-mode child's pruned versions (#3824) |
 | Version clock | Rows, WAL, checkpoint, catalog anchors | Max of four terms (MVCC-008) | R5 | none |
 | Timestamp clock | Rows, WAL, checkpoint | Max of three terms (MVCC-007) | R5 | fixed by #3807 |
 | Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790 |
@@ -227,7 +227,10 @@ comes back with a durable design that every recovery path respects (R4).
   (#3804).
 - **Replay versus pruning (R4).** A replayed commit whose rows are all absent
   and below both floors, each with a surviving newer version, settles as
-  already applied. That extends #3797's `Partial` rule to `Absent` (#3800).
+  already applied. That extends #3797's `Partial` rule to `Absent` (#3800,
+  done). The checkpoint delta is the other route back for pruned rows, and its
+  install drops a row under the same rule against the manifest-recovered
+  state.
 - **Clocks (R5).** Already met (#3807).
 - **Reclaim (R4).** A branch deleted just before a clean close leaves no
   unreferenced table object without a recorded deferral (#3805).

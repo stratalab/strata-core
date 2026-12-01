@@ -17,6 +17,7 @@ mod catalog;
 mod delete;
 mod fork;
 mod isolation;
+mod pruned_checkpoint;
 
 fn catalog_with_branch(
     branch_id: BranchId,
