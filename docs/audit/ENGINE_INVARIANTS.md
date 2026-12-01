@@ -586,6 +586,14 @@ the fork, and so does an eagerly copied child (#3795): its copied rows are writt
 tables at the fork (`durable_eager_fork_child`), so the manifest can name them and carries the
 floor. An eager fork whose tables could not be written keeps its rows in memory, publishes no
 manifest, and is rebuilt from its source as before; so are children forked before #3795 (#3822).
+The floor never moves down (recovery contract R6). A pruning compaction whose proof floor is
+below the live floor (a wider retention window after a reopen, or a fully copied fork child
+pruning below the floor it inherited; either needs a timestamp tie at the boundary to pass the
+coverage check) drops only rows under the live floor, which reads already refuse. Its install
+sets the floor and the coverage start each to the later of the live value and the proof's
+(`install_branch_compaction_prepared_plan`, `branch/state/compaction.rs`,
+`raised_timestamp_coverage`, #3801). The floor rule is `retained_floor_not_regressed`
+(`branch/pruning.rs`), the same one the off-lock background publish defers on (#3526).
 
 **Audit**: Verify every caller of `before_timeline_error` (`api/runtime/data.rs`: the
 at-timestamp read, wall-clock resolution, and the `ForkAtTimestamp` arm in
@@ -594,7 +602,11 @@ lookup, since the scan fallback seeds the index on its way through. Verify the r
 (`api/runtime/data.rs`) and the fork path consults
 `require_fork_version_within_retained_floor` in BOTH the `ForkAtVersion` and `ForkAtTimestamp`
 arms (`api/runtime/mod.rs::branch`) — a fork arm that validates only
-`require_retained_version_watermark` / the timeline is the regression. The engine's
+`require_retained_version_watermark` / the timeline is the regression. Verify a pruning
+install updates the floor and the timestamp coverage only under
+`retained_floor_not_regressed` (`install_branch_compaction_prepared_plan`), and that every
+other writer of the floor (manifest recovery, fork inheritance) copies a floor rather than
+deriving a lower one (#3801). The engine's
 capability services (KV, JSON, event, vector, graph — single and batch `_at_version` /
 `_at` reads alike, #3485, #3581) enforce the floor one layer down, through that same storage
 `read_point` / scan check, surfaced by `map_storage_error` in `persistence/adapter.rs` as
@@ -616,7 +628,12 @@ which runs that same `resolve_read_bound`, called from `read_rows` in
 (`api/tests/maintenance.rs`, a real prune, then a current and a historical copy-on-write fork,
 after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_with_its_coverage`
 (`branch/state/fork.rs`), and `opt_in_retention_prunes_old_versions_end_to_end`
-(`tests/version_retention.rs`, through a real pruning compaction).
+(`tests/version_retention.rs`, through a real pruning compaction),
+`test_a_pruning_compaction_below_the_live_floor_keeps_the_floor` and its direction control
+`test_a_pruning_compaction_at_or_above_the_live_floor_raises_the_floor`
+(`branch/tests/row_pruning.rs`), and
+`test_a_foreground_prune_below_the_live_floor_keeps_reads_below_it_refused`
+(`api/tests/maintenance.rs`, #3801).
 
 ### MVCC-010: Paginated reads seek from version-independent key positions and re-seek past tombstones
 

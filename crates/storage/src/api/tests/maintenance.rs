@@ -548,6 +548,87 @@ fn api_opt_in_version_retention_prunes_old_versions() {
     );
 }
 
+/// R6 (#3801): a foreground pruning compaction never lowers the published
+/// floor. The branch carries floor `v5`, above what this window's proof
+/// derives (an earlier prune under a narrower window leaves it there before a
+/// reopen widens the window), with coverage reaching back to `v4`'s timestamp
+/// (a tie at the boundary lets the lower proof pass the coverage check). The
+/// forced compaction's proof floor is `visible - 1 = v4`, below the live
+/// floor, and it drops the oldest versions. The floor stays `v5`, so `v4`
+/// keeps refusing, and the manifest records it across a reopen; with the old
+/// install the floor fell to `v4` and `v4` read.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_foreground_prune_below_the_live_floor_keeps_reads_below_it_refused() {
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+        .with_version_retention_window(Some(1))
+        .with_maintenance_scheduling_policy(
+            StorageMaintenanceSchedulingPolicy::DeterministicInline,
+        );
+    let (backend, mut runtime) = open_durable_runtime_with_backend("prune-floor-stays", options);
+    let flush = MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch()));
+    let mut commits = Vec::new();
+    for index in 0..6u8 {
+        commits.push(
+            runtime
+                .commit(&put_batch(b"k", &[b'v', index]))
+                .expect("commit version"),
+        );
+        if index == 2 || index == 5 {
+            runtime.maintenance(&flush).expect("flush a table");
+        }
+    }
+    runtime
+        .set_retained_history_floor_for_test(branch(), commits[5].commit_version())
+        .expect("live floor v5");
+    runtime
+        .set_timestamp_coverage_for_test(
+            branch(),
+            crate::branch::read::BranchTimestampCoverage::complete_since(
+                commits[4].commit_timestamp(),
+            ),
+        )
+        .expect("coverage from v4");
+
+    runtime
+        .force_branch_compaction_for_test(branch())
+        .expect("force pruning compaction");
+
+    let assert_floor_holds = |runtime: &StorageRuntime<'_>, when: &str| {
+        assert_eq!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("floor"),
+            Some(commits[5].commit_version()),
+            "{when}"
+        );
+        let error = runtime
+            .read_point(&PointReadRequest::new(
+                branch(),
+                engine_space(),
+                api_key(b"k"),
+                ReadBound::AtVersion(commits[4].commit_version()),
+            ))
+            .expect_err("v4 is below the live floor");
+        assert_eq!(
+            error.class(),
+            StorageApiErrorClass::HistoryUnavailable,
+            "{when}"
+        );
+        assert_eq!(
+            error.code(),
+            "history_unavailable.storage_api.retained",
+            "{when}"
+        );
+    };
+    assert_floor_holds(&runtime, "after the compaction");
+    runtime.close().expect("close");
+    let runtime = StorageRuntime::open_with_backend(options, backend)
+        .expect("reopen")
+        .into_runtime();
+    assert_floor_holds(&runtime, "after a reopen");
+}
+
 /// #3502 Slice D control: the default `KeepAll` policy never prunes — the
 /// oldest version still reads exactly after a compaction.
 #[cfg(feature = "localfs")]
