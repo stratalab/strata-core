@@ -320,6 +320,17 @@ impl StorageBackend {
         self.inject_targeted_publish_fault(object, before_visibility);
     }
 
+    /// #3834: arm a publish fault on the branch catalog manifest, so the next branch
+    /// operation's catalog publish (a delete's tombstone) fails.
+    #[cfg(all(test, unix, feature = "localfs"))]
+    pub(crate) fn inject_branch_catalog_publish_fault(&self, before_visibility: bool) {
+        let object = ObjectLayout::branch_catalog_manifest()
+            .expect("branch catalog object name")
+            .as_str()
+            .to_owned();
+        self.inject_targeted_publish_fault(object, before_visibility);
+    }
+
     /// Arm a publish fault on the checkpoint snapshot object for `snapshot_id`. Used by the
     /// delta-checkpoint crash-consistency suite to fail the snapshot fsync during a checkpoint.
     #[cfg(all(test, unix, feature = "localfs"))]

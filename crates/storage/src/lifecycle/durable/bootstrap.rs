@@ -225,14 +225,15 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
         mut self,
         recovery: &LifecycleRecoveryOutcome,
     ) -> LifecycleResult<LifecycleDurableLocalRuntime<'a, S>> {
-        let (
+        let PreparedCatalogAndReplay {
             report,
             branch_catalog,
             branch_catalog_sequence,
             pending_releases_sequence,
             pending_releases,
             initial_branch_id,
-        ) = match self.prepare_catalog_and_replay(recovery) {
+            dead_manifests,
+        } = match self.prepare_catalog_and_replay(recovery) {
             Ok(values) => values,
             Err(error) => {
                 self.mark_recovery_bootstrap_failed();
@@ -406,6 +407,9 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
         if runtime.open_outcome.disposition()
             == crate::lifecycle::StorageOpenDisposition::OpenedExisting
         {
+            // #3834: before the reconcile marks, so the dead manifests no
+            // longer keep their tables.
+            runtime.remove_dead_table_manifests(&dead_manifests);
             let _ = runtime.enqueue_maintenance(
                 crate::lifecycle::MaintenanceTaskRequest::table_object_retention(
                     runtime.initial_branch_id,
@@ -536,14 +540,7 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
     fn prepare_catalog_and_replay(
         &mut self,
         recovery: &LifecycleRecoveryOutcome,
-    ) -> LifecycleResult<(
-        LifecycleRecoveryBootstrapReport,
-        LifecycleBranchCatalog,
-        u64,
-        u64,
-        Vec<crate::branch::facts::BranchReleasePlan>,
-        BranchId,
-    )> {
+    ) -> LifecycleResult<PreparedCatalogAndReplay> {
         let (durability, checkpoint_watermark) = self.replay_preconditions(recovery)?;
 
         // Build the catalog from the seeded branch's post-checkpoint state.
@@ -589,7 +586,10 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
         // (the seeded branch's was applied by the pre-catalog recovery phase),
         // then decide every non-seeded branch's recovery disposition from the
         // snapshot's durable-base record (space-reclamation contract §3.2).
-        let present_manifests = recover_per_branch_table_manifests(
+        let RecoveredBranchManifests {
+            present: present_manifests,
+            dead: dead_manifests,
+        } = recover_per_branch_table_manifests(
             &self.services,
             &mut self.table_catalog,
             &mut branch_catalog,
@@ -643,14 +643,15 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
         // #3524: with timelines complete and floors restored, re-establish
         // timestamp coverage so opt-in retention can prune after a reopen.
         reestablish_recovered_timestamp_coverage(&mut branch_catalog, recovery.health())?;
-        Ok((
+        Ok(PreparedCatalogAndReplay {
             report,
             branch_catalog,
             branch_catalog_sequence,
             pending_releases_sequence,
             pending_releases,
             initial_branch_id,
-        ))
+            dead_manifests,
+        })
     }
 
     /// Test-only entry point that mirrors the production validation +
@@ -1662,6 +1663,10 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         // the branch's table manifest — drop its frontier sets or they would permanently
         // protect exactly the objects deletion frees.
         self.table_catalog.clear_branch_frontier(branch_id);
+        // #3834: its table manifest is dead for the same reason, but the reclaim mark counts
+        // every manifest on disk as live: left in place, it would keep the branch's tables
+        // forever. Removed before the retention below marks.
+        self.remove_deleted_branch_table_manifest(branch_id);
         // Table-object GC: the deleted branch's now-unreachable objects are reclaimed by the
         // retention → quarantine → purge cycle. Best-effort, coalescing.
         let _ = self.enqueue_maintenance(
@@ -1670,6 +1675,50 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         // BS2.3: the branch is tombstoned; drop its snapshot slot.
         self.remove_branch_snapshot(branch_id);
         Ok(outcome)
+    }
+
+    /// #3834: remove a deleted branch's table manifest once its tombstone is
+    /// durable, so the reclaim mark stops counting the branch's tables as live.
+    /// The branch's publish slot is held across the removal: a background
+    /// persist already in flight holds it until it records its manifest, so it
+    /// cannot write the manifest back after the removal, and a deleted branch
+    /// starts no new publish. A busy slot or a failed removal leaves the
+    /// manifest to the next open (`remove_dead_table_manifests`); until then
+    /// the tables are only kept, never lost. The seeded branch's manifest
+    /// stays: recovery reads it before the branch catalog loads, whatever the
+    /// branch's status.
+    fn remove_deleted_branch_table_manifest(&mut self, branch_id: BranchId) {
+        if branch_id == self.initial_branch_id {
+            return;
+        }
+        let Some(_publish_guard) = self.try_acquire_branch_publish_guard(branch_id) else {
+            return;
+        };
+        // Best-effort, as above: the next open removes a manifest left here.
+        let _ = self.services.table_manifest().remove_manifest(branch_id);
+    }
+
+    /// #3834: remove the table manifests manifest recovery skipped as dead (a
+    /// Deleted branch's, or a re-created branch's predecessor's, #2830), so the
+    /// reclaim mark, which counts every manifest on disk, stops keeping their
+    /// tables. Both verdicts rest on the branch catalog as recovery read it,
+    /// which is visible but not known durable (#3671's class: a catalog whose
+    /// directory sync failed reverts at a power loss, and the manifest would be
+    /// live again). So the catalog is re-published durably first, and nothing
+    /// is removed without that. An open whose recovery health stops
+    /// maintenance writes nothing here either. Best-effort: a manifest left
+    /// here is found dead again by the next open.
+    fn remove_dead_table_manifests(&mut self, dead: &[BranchId]) {
+        if dead.is_empty()
+            || !self.open_outcome.maintenance_ready()
+            || self.publish_branch_catalog().is_err()
+        {
+            return;
+        }
+        for &branch_id in dead {
+            // Best-effort, as above.
+            let _ = self.services.table_manifest().remove_manifest(branch_id);
+        }
     }
 
     /// Publish a fresh `BranchCatalogManifest` reflecting the current
@@ -3057,17 +3106,39 @@ fn manifest_max_commit_version(manifest: &crate::format::TableManifest) -> Optio
     owned.chain(inherited).max()
 }
 
-/// Returns the non-seeded branches whose table manifest was present and
-/// applied — the `manifest_present` input of the per-branch disposition.
+/// What `prepare_catalog_and_replay` hands the runtime it assembles.
+struct PreparedCatalogAndReplay {
+    report: LifecycleRecoveryBootstrapReport,
+    branch_catalog: LifecycleBranchCatalog,
+    branch_catalog_sequence: u64,
+    pending_releases_sequence: u64,
+    pending_releases: Vec<crate::branch::facts::BranchReleasePlan>,
+    initial_branch_id: BranchId,
+    /// #3834: the manifests recovery skipped as dead, for the open to remove.
+    dead_manifests: Vec<BranchId>,
+}
+
+/// The non-seeded table manifests recovery found on disk, by verdict.
+struct RecoveredBranchManifests {
+    /// Present and applied: the `manifest_present` input of the per-branch
+    /// disposition.
+    present: Vec<BranchId>,
+    /// Skipped as dead (#3834): a Deleted branch's manifest, or a re-created
+    /// branch's predecessor's (#2830). The open removes them once the branch
+    /// catalog is durable (`remove_dead_table_manifests`).
+    dead: Vec<BranchId>,
+}
+
 fn recover_per_branch_table_manifests(
     services: &LifecycleDurableLocalServices<'_>,
     table_catalog: &mut crate::lifecycle::LifecycleDurableTableCatalog,
     branch_catalog: &mut LifecycleBranchCatalog,
     initial_branch_id: BranchId,
     budget: Option<&StorageBudgetLedger>,
-) -> LifecycleResult<Vec<BranchId>> {
+) -> LifecycleResult<RecoveredBranchManifests> {
     use crate::lifecycle::LifecycleBranchStatus;
     let mut present = Vec::new();
+    let mut dead = Vec::new();
     let manifests = services
         .table_manifest()
         .load_all_current()
@@ -3090,10 +3161,16 @@ fn recover_per_branch_table_manifests(
                     reason: "persisted table manifest references an unknown branch",
                 })?;
         if descriptor.status() == LifecycleBranchStatus::Deleted {
+            // #3834: dead to recovery, but the reclaim mark counts every
+            // manifest on disk as live, so one the delete left behind (a
+            // refused removal, a busy publish slot, a crash before it, a
+            // delete from before #3834) would keep its tables forever.
+            dead.push(branch_id);
             continue;
         }
         // #2830: a manifest published by a dead predecessor generation of a
-        // re-created (parentless) branch survives the delete on disk; every
+        // re-created (parentless) branch can survive the delete on disk (since
+        // #3834, only when the delete could not remove it); every
         // version it covers is <= the current generation's creation point,
         // so it is skipped like a deleted branch's manifest (the #2553 rule
         // extended from status to generation). A table-free stale manifest
@@ -3106,6 +3183,9 @@ fn recover_per_branch_table_manifests(
                 if manifest_max_commit_version(&manifest)
                     .is_none_or(|max_version| max_version <= created)
                 {
+                    // #3834: and removed like one, or it keeps the dead
+                    // generation's tables until this one publishes.
+                    dead.push(branch_id);
                     continue;
                 }
             }
@@ -3126,7 +3206,7 @@ fn recover_per_branch_table_manifests(
         )?;
         present.push(branch_id);
     }
-    Ok(present)
+    Ok(RecoveredBranchManifests { present, dead })
 }
 
 /// Space-reclamation contract §3.2 (slice 12): every active non-seeded branch

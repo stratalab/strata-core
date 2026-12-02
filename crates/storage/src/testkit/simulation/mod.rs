@@ -403,7 +403,10 @@ mod tests {
         // superseded tail segment frees the rest (every other fact unchanged).
         // Re-pinned for #3643 slice 3: fork dedup shares identical tails, so
         // fewer duplicate segments are written and reclaimed.
-        assert_eq!(outcome.bytes_reclaimed(), 16658, "{outcome:?}");
+        // Re-pinned for #3834: a deleted branch's tables are now reclaimed
+        // (its manifest no longer keeps them live), so more bytes are freed
+        // (every other fact unchanged).
+        assert_eq!(outcome.bytes_reclaimed(), 18512, "{outcome:?}");
         assert_eq!(outcome.clean_closes(), 1, "{outcome:?}");
         assert_eq!(outcome.orphaned_snapshots_planted(), 1, "{outcome:?}");
     }

@@ -2184,7 +2184,10 @@ mod tests {
         // Re-pinned for slice 12: checkpoints no longer defer on a flushed
         // non-seeded branch, so more checkpoints complete and more reclaim
         // passes follow them.
-        assert_eq!(facts.reclaim_passes(), 18, "{facts:?}");
+        // Re-pinned for #3834: a deleted branch's tables are now reclaimed
+        // (its manifest no longer keeps them live), so the sweeps that free
+        // them add reclaim passes (every other fact unchanged).
+        assert_eq!(facts.reclaim_passes(), 21, "{facts:?}");
     }
 
     /// Pool ids and branch labels are stable identifiers.

@@ -292,11 +292,45 @@ become quarantine candidates. There is no "untracked = free to delete" class —
 either proven unreachable or it is retained. (The pre-V1 `SegmentRefRegistry`/refcount model
 is gone; its names are a forbidden-string guard in the retention tests.)
 
+**Dead manifests (#3834).** The union reads every table manifest on disk
+(`load_all_current`), so the set of manifests on disk must be the set recovery honours. A
+manifest recovery skips as dead would otherwise keep its tables live forever. Two kinds exist:
+a Deleted branch's manifest, and a re-created parentless branch's predecessor's manifest
+(#2830). Two sites remove them:
+- **At delete.** The delete removes the branch's manifest once its tombstone publish has
+  returned durable, holding the branch's publish slot so an in-flight persist cannot write it
+  back (`remove_deleted_branch_table_manifest`). The seeded branch is the exception: recovery
+  reads its manifest before the branch catalog loads, whatever its status, so it stays.
+- **At every open.** Manifest recovery collects the dead manifests
+  (`recover_per_branch_table_manifests`). The open removes them only after a durable re-publish
+  of the branch catalog, because both verdicts rest on the catalog, and a visible catalog may
+  not yet be durable (#3671's class). It also skips the removal when recovery health stops
+  maintenance (`remove_dead_table_manifests`).
+
+The open covers a refused removal, a busy slot (a background persist for the branch in flight
+at the delete: its tables are kept, never lost, for the rest of the session, #3837), a crash between
+the tombstone and the removal, and databases deleted before the fix.
+
+A live branch names whatever it shares with a deleted one in its own manifest's inherited
+layers (COW-005, DUR-008's layered exemption), and within a session the in-memory pins cover a
+reference not yet published. Across a reopen, a copy-on-write child whose fork-time manifest
+publish failed has no such record. That loss predates #3834 and is tracked as #3835.
+
 **Audit**: Find `LifecycleTableObjectRetentionOutcome::new`
 (`lifecycle/table_reachability.rs`) and the all-branch pin collection
-(`lifecycle/durable/maintenance.rs`). Verify the union covers owned + inherited + pinned
-across every branch including deleted-but-surviving descriptors, and that the only physical
-delete path is the quarantine sweep over proven-unreachable objects.
+(`lifecycle/durable/maintenance.rs`). Verify the union covers owned + inherited + pinned across
+every live branch, and that the only physical delete path is the quarantine sweep over
+proven-unreachable objects. Verify that every manifest recovery skips as dead is collected for
+removal, and that both #3834 removal sites run only on a durable catalog. Tests:
+`test_a_branch_deleted_just_before_a_clean_close_leaves_none_of_its_tables`,
+`test_a_reopen_reclaims_the_tables_of_a_branch_whose_delete_left_its_manifest`,
+`test_a_delete_whose_tombstone_never_published_keeps_the_branchs_manifest`,
+`test_deleting_the_seeded_branch_keeps_its_manifest_for_recovery`,
+`test_a_view_held_across_a_branch_delete_keeps_its_tables` and the control
+`test_deleting_a_fork_source_keeps_the_tables_its_child_inherits` (`api/tests/maintenance.rs`);
+`recreate_after_flush_does_not_resurrect_predecessor_tables` (`api/tests/branch.rs`) for the
+#2830 kind. The tests of the defenses against a dead generation's manifest put it back after
+the delete (`delete_leaving_the_manifest`), since the delete no longer leaves it.
 
 **Reader leg (#3047, #3048).** Off-lock readers range-read table objects by name through a
 published `BranchReadView`, so the mark also pins every object a CURRENT published view
@@ -2507,7 +2541,11 @@ never from `manifest().load_*` directly.
 - **Open** (reopened databases only): bootstrap queues the table-object mark, a
   `ReconcileToAttested` snapshot prune (every snapshot but the attested one), and
   a quarantine purge whenever the recovered quarantine inventory is non-empty
-  (#3626). `open` arms ONE reclaim-only wake and runs nothing inline (DUR-018).
+  (#3626). `open` arms ONE reclaim-only wake and runs no reclaim inline (DUR-018).
+  It does remove the table manifests recovery skipped as dead, after a durable
+  branch-catalog re-publish, before it queues the mark (#3834, COW-001). That is
+  a manifest removal, not a table-object delete: the objects still go through
+  mark, sweep and purge.
   The wake admits only the reclaim tier until the first commit.
 - **Operation**: every completed checkpoint chains a `Superseded` snapshot prune
   (never an id at or above the live one) and its WAL truncation. The low tier is
