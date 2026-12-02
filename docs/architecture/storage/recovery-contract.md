@@ -46,7 +46,9 @@ Scope: durable local mode. Cache mode has no recovery.
   and D3 removed it (#3793).
 - **R5. Clocks resume above the lineage.** Versions resume above every surviving
   durable reference (MVCC-008); commit timestamps above every surviving row
-  (MVCC-007, #3803).
+  (MVCC-007, #3803). A retained-history floor only bounds reads, so the next
+  commit may take the floor version itself, and its timestamp may equal the
+  floor's (#3806).
 - **R6. Floors never move down within a lineage.** A retained-history floor,
   once durable, is restored, inherited and compacted without being lowered.
   Only a lossy crash that sheds the floor's own publish may lower it.
@@ -59,10 +61,10 @@ Scope: durable local mode. Cache mode has no recovery.
 | Artifact | Durable source of truth | Recovered how today | Contract | Gaps |
 |---|---|---|---|---|
 | Data rows | Tables (manifests), checkpoint snapshot, WAL tail | Manifest install, snapshot install, replay; rows pruned since the checkpoint stay dropped (#3800) | R1, R4 | Fixed: #3793 and #3809 (D3), #3800. Open: the fork rebuild re-adds a copy-mode child's pruned versions (#3824) |
-| Version clock | Rows, WAL, checkpoint, catalog anchors | Max of four terms (MVCC-008) | R5 | none |
-| Timestamp clock | Rows, WAL, checkpoint | Max of three terms (MVCC-007) | R5 | fixed by #3807 |
+| Version clock | Rows, WAL, checkpoint, catalog anchors, floors | Max of four terms; the restored-state term is raised to one below each branch's floor (MVCC-008) | R5 | Fixed: #3806 |
+| Timestamp clock | Rows, WAL, checkpoint, timestamp floors | Max of three terms; the restored-state term counts each branch's timestamp floor (MVCC-007) | R5 | Fixed: #3807, #3806 |
 | Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790 |
-| Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork | R3, R6 | #3795, #3801, #3806 |
+| Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork. The next commit after a reopen lands at or above every floor (#3806) | R3, R5, R6 | Fixed: #3795, #3801, #3806. Open: #3822 |
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
 | Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage at publish and at open, which a version below the floor needs no row for (#3804, #3829) | R1, R2 | Fixed: #3804, #3829 |
@@ -221,8 +223,18 @@ comes back with a durable design that every recovery path respects (R4).
 - **Floors (R6).** Compaction install takes the max of the current and the
   proof floor (#3801, done: install keeps the live floor and coverage when the
   proof's floor is lower, by the rule the background publish already used). A
-  pruning publish may not record a floor above history the WAL has not synced
-  (DUR-004; #3806 checks whether this already holds).
+  pruning publish can record a floor above history the WAL has not synced:
+  the compaction takes its floor from the in-memory clock, and under
+  `Standard` nothing syncs the WAL before its manifest publishes. A power loss
+  can then shed every commit at or above a durable floor. DUR-004 tolerates
+  this dependency. Recovery raises the version clock to at least one below
+  each restored floor, and the timestamp clock to at least each floor's
+  timestamp (MVCC-007, MVCC-008; #3806, done). Every later commit then lands at
+  or above every floor. One below rather than at: a commit can then fill the
+  floor version, which the flush-watermark proof needs a row at (DUR-021).
+  Catalog anchors are folded the same way, except that the version clock
+  resumes strictly above an anchor (#2850). That needs no fsync under the lock,
+  and it repairs a database that already holds such a floor.
   The flush-watermark coverage check at open needs no row for a version below
   the floor, in both its release range check and its debug per-version check
   (#3804, done). The cost: below the floor the check no longer notices a table
@@ -288,7 +300,7 @@ In order of risk to users:
 3. **D3-A**, remove clear: closes #3793 and #3809. That slice also removes the
    simulation's clear grammar (`with_clears`) and the two clear pins, instead of
    promoting them.
-4. The floor and replay rules: #3801, #3800, #3804, and #3806 if it reproduces.
+4. The floor and replay rules: #3801, #3800, #3804, #3829, and #3806 (it reproduced).
 5. #3805, close-time reclaim.
 
 Each slice promotes its issue's pin in
