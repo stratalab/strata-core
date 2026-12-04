@@ -68,7 +68,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
 | Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage at publish and at open, which a version below the floor needs no row for (#3804, #3829) | R1, R2 | Fixed: #3804, #3829 |
-| Table objects | Manifests and the release ledger | Mark, sweep, purge | R4 | #3805 |
+| Table objects | Manifests and the release ledger | Mark, sweep, purge. A manifest recovery skips as dead is removed at the delete and at every open, so the mark stops counting its tables as live (#3834) | R4 | Fixed: #3834, #3805. Open: #3835 |
 
 ## The three root mechanisms
 
@@ -255,8 +255,32 @@ comes back with a durable design that every recovery path respects (R4).
   install drops a row under the same rule against the manifest-recovered
   state.
 - **Clocks (R5).** Already met (#3807).
-- **Reclaim (R4).** A branch deleted just before a clean close leaves no
-  unreferenced table object without a recorded deferral (#3805).
+- **Reclaim (R4).** A deleted branch's tables are reclaimed (#3834, done).
+  Recovery already skipped a Deleted branch's manifest, but the reclaim mark
+  counted every manifest on disk as live, so the tables were never freed and
+  the audit could not see them. Now the manifests on disk are the ones recovery
+  honours:
+  - the delete removes the branch's table manifest once the tombstone is
+    durable;
+  - every open removes the manifests recovery skipped as dead, after a durable
+    re-publish of the branch catalog. Those are a Deleted branch's, and a
+    re-created branch's predecessor's (#2830).
+
+  The seeded branch's manifest stays, because recovery reads it whatever the
+  branch's status. A branch deleted just before a clean close leaves none of its
+  table objects unless something defers that, and each such case is recorded or
+  temporary:
+  - a held reader or the close's reclaim budget, either of which records a
+    deferral;
+  - a background publish for the branch in flight at the delete, which leaves
+    the manifest for the next open (#3837).
+
+  That settles #3805.
+
+  A live branch names whatever it shares with the deleted one in its own
+  manifest (inherited layers), so the removal frees nothing a live branch can
+  recover. The exception, a copy-on-write child whose fork-time manifest
+  publish failed, predates this and is #3835.
 
 ## Recovery order
 
@@ -301,7 +325,7 @@ In order of risk to users:
    simulation's clear grammar (`with_clears`) and the two clear pins, instead of
    promoting them.
 4. The floor and replay rules: #3801, #3800, #3804, #3829, and #3806 (it reproduced).
-5. #3805, close-time reclaim.
+5. #3805, close-time reclaim. Its direct test found #3834 (done).
 
 Each slice promotes its issue's pin in
 `testkit/simulation/whole_db/recovery_pins.rs`, and adds or amends an invariant

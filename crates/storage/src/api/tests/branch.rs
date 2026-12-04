@@ -2104,9 +2104,11 @@ fn recreate_after_checkpoint_does_not_resurrect_predecessor_rows() {
 }
 
 /// #2830 (table-manifest door): generation 1's rows are FLUSHED to owned
-/// tables (durable table manifest) before the delete; the recreate leaves
-/// the stale manifest on disk; recovery must not attach the dead
-/// generation's tables to the fresh branch.
+/// tables (durable table manifest) before the delete; the delete leaves the
+/// stale manifest on disk (since #3834 only when its removal fails, which
+/// `delete_leaving_the_manifest` stands in for); recovery must not attach the
+/// dead generation's tables to the fresh branch, and the open removes the
+/// manifest so the reclaim stops keeping them (#3834).
 #[cfg(feature = "localfs")]
 #[test]
 fn recreate_after_flush_does_not_resurrect_predecessor_tables() {
@@ -2136,9 +2138,7 @@ fn recreate_after_flush_does_not_resurrect_predecessor_tables() {
             ))
             .expect("enqueue flush");
         runtime.drain_maintenance().expect("drain flush");
-        runtime
-            .branch(&branch_request(victim, BranchAction::Delete))
-            .expect("delete victim generation 1");
+        delete_leaving_the_manifest(&mut runtime, &root, victim);
         runtime
             .branch(&BranchRequest::new(
                 victim,
@@ -2166,6 +2166,10 @@ fn recreate_after_flush_does_not_resurrect_predecessor_tables() {
         read_value(&runtime, victim, b"fresh"),
         Some(b"alive".to_vec()),
         "the new generation's own commit survives reopen"
+    );
+    assert!(
+        !table_manifest_path(&root, victim).exists(),
+        "the open removes the dead generation's manifest (#3834)"
     );
 }
 
@@ -2627,11 +2631,10 @@ fn eager_refork_over_deleted_name_recovers_current_lineage() {
             ))
             .expect("enqueue flush");
         runtime.drain_maintenance().expect("drain flush");
-        // delete leaf gen 1, re-fork the name from MID (source has inherited
-        // layers -> EAGER path, durable since #3795 -> gen 2's manifest).
-        runtime
-            .branch(&branch_request(leaf, BranchAction::Delete))
-            .expect("delete leaf gen 1");
+        // delete leaf gen 1, leaving its manifest (#3834), and re-fork the
+        // name from MID (source has inherited layers -> EAGER path, durable
+        // since #3795 -> gen 2's manifest).
+        delete_leaving_the_manifest(&mut runtime, &root, leaf);
         runtime
             .branch(&BranchRequest::new(
                 leaf,
@@ -2687,6 +2690,27 @@ fn eager_refork_over_deleted_name_recovers_current_lineage() {
 #[cfg(feature = "localfs")]
 fn table_manifest_path(root: &std::path::Path, branch_id: BranchId) -> std::path::PathBuf {
     root.join(format!("tables/{branch_id}/manifest.object@"))
+}
+
+/// #3834: delete `branch_id`, then put its table manifest back. Since #3834 a
+/// delete removes the manifest; it stays only when that removal fails or
+/// meets a busy publish slot, or when the delete predates #3834. The tests of
+/// the defenses against a dead generation's manifest need it on disk.
+#[cfg(feature = "localfs")]
+fn delete_leaving_the_manifest(
+    runtime: &mut StorageRuntime<'_>,
+    root: &std::path::Path,
+    branch_id: BranchId,
+) {
+    let manifest = table_manifest_path(root, branch_id);
+    let bytes = std::fs::read(&manifest).expect("the branch published a table manifest");
+    runtime
+        .branch(&branch_request(branch_id, BranchAction::Delete))
+        .expect("delete");
+    assert!(!manifest.exists(), "the delete removes the manifest");
+    std::fs::create_dir_all(manifest.parent().expect("manifest directory"))
+        .expect("the branch's table directory");
+    std::fs::write(&manifest, bytes).expect("put the dead generation's manifest back");
 }
 
 /// #2833 direction control: an eager fork onto a FRESH name (no predecessor,
@@ -3849,7 +3873,7 @@ fn refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest() {
     use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
 
     let root = temp_dir_for_api_test("refork-no-dead-manifest-adoption");
-    let backend = StorageBackend::local_fs(root);
+    let backend = StorageBackend::local_fs(root.clone());
     let victim = branch_with(0x89);
     let aux = branch_with(0x8a);
     let helper = branch_with(0x8b);
@@ -3879,9 +3903,7 @@ fn refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest() {
                 BranchAction::ForkCurrent { source: branch() },
             ))
             .expect("gen-1 COW fork over durable tables");
-        runtime
-            .branch(&branch_request(victim, BranchAction::Delete))
-            .expect("delete gen-1 victim");
+        delete_leaving_the_manifest(&mut runtime, &root, victim);
         // A volatile source for gen-2: an eager child of an unflushed branch.
         runtime
             .branch(&create_request(aux))
@@ -3992,7 +4014,7 @@ fn test_a_fork_into_a_recreated_name_never_recovers_the_dead_generation() {
     for copy_on_write in [false, true] {
         let root = temp_dir_for_api_test("fork-into-recreated-name");
         let backend: &'static StorageBackend =
-            crate::testkit::leak_static(StorageBackend::local_fs(root));
+            crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
         let open = || {
             StorageRuntime::open_with_backend(
                 StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
@@ -4019,9 +4041,7 @@ fn test_a_fork_into_a_recreated_name_never_recovers_the_dead_generation() {
             put_at(&mut runtime, name, b"k", b"dead", 10);
             put_at(&mut runtime, name, b"ghost", b"dead", 11);
             flush(&mut runtime, name);
-            runtime
-                .branch(&branch_request(name, BranchAction::Delete))
-                .expect("delete; its manifest stays on disk");
+            delete_leaving_the_manifest(&mut runtime, &root, name);
             put_at(&mut runtime, branch(), b"k", b"forked", 20);
             if copy_on_write {
                 flush(&mut runtime, branch());

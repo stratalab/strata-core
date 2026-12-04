@@ -7302,3 +7302,418 @@ fn test_a_floor_below_the_surviving_rows_leaves_the_reopened_clocks_alone() {
         "the clock resumes above v9's timestamp, the newest surviving row"
     );
 }
+
+/// #3834: every file under a branch's own `tables/<branch>/` directory, its
+/// table manifest and its data objects.
+#[cfg(feature = "localfs")]
+fn branch_table_files(
+    root: &std::path::Path,
+    branch_id: BranchId,
+) -> std::collections::BTreeSet<String> {
+    fn walk(dir: &std::path::Path, files: &mut std::collections::BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else {
+                files.insert(path.display().to_string());
+            }
+        }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    walk(&root.join("tables").join(branch_id.to_string()), &mut files);
+    files
+}
+
+/// #3834: the on-disk path of a branch's table manifest.
+#[cfg(feature = "localfs")]
+fn table_manifest_file(root: &std::path::Path, branch_id: BranchId) -> std::path::PathBuf {
+    root.join(format!("tables/{branch_id}/manifest.object@"))
+}
+
+/// #3834: the data objects under a branch's own `tables/<branch>/` directory.
+#[cfg(feature = "localfs")]
+fn branch_data_objects(
+    root: &std::path::Path,
+    branch_id: BranchId,
+) -> std::collections::BTreeSet<String> {
+    let prefix = root.join("tables").join(branch_id.to_string());
+    table_data_object_files(root)
+        .into_iter()
+        .filter(|object| std::path::Path::new(object).starts_with(&prefix))
+        .collect()
+}
+
+#[cfg(feature = "localfs")]
+fn deterministic_durable_options() -> StorageOpenOptions {
+    StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+        .with_maintenance_scheduling_policy(StorageMaintenanceSchedulingPolicy::DeterministicInline)
+}
+
+#[cfg(feature = "localfs")]
+fn branch_request(branch_id: BranchId, action: BranchAction) -> BranchRequest {
+    BranchRequest::new(branch_id, action, Some(BranchGeneration::new(1)))
+}
+
+/// #3834: one row committed to `branch_id`, then flushed to a table of its own.
+#[cfg(feature = "localfs")]
+fn commit_and_flush(runtime: &mut StorageRuntime<'_>, branch_id: BranchId, key: &[u8]) {
+    runtime
+        .commit(&put_batch_for(branch_id, key, b"v"))
+        .expect("commit");
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch_id),
+        ))
+        .expect("flush");
+}
+
+#[cfg(feature = "localfs")]
+fn latest_value(runtime: &StorageRuntime<'_>, branch_id: BranchId, key: &[u8]) -> Option<Vec<u8>> {
+    runtime
+        .read_point(&PointReadRequest::new(
+            branch_id,
+            engine_space(),
+            api_key(key),
+            ReadBound::Latest,
+        ))
+        .expect("read")
+        .row()
+        .map(|row| row.value().expect("put row").as_bytes().to_vec())
+}
+
+/// #3834, and the direct test #3805 asked for: a branch deleted just before a
+/// clean close leaves none of its table files. The delete removes the branch's
+/// table manifest, so the reclaim no longer counts its tables as live, and the
+/// close-time reclaim takes them.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_branch_deleted_just_before_a_clean_close_leaves_none_of_its_tables() {
+    let root = temp_dir_for_api_test("deleted-branch-close-reclaim");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    commit_and_flush(&mut runtime, branch(), b"kept");
+    let doomed = branch_with(0x3b);
+    runtime
+        .branch(&branch_request(doomed, BranchAction::Create))
+        .expect("create");
+    commit_and_flush(&mut runtime, doomed, b"doomed");
+    let kept_objects = branch_data_objects(&root, branch());
+    assert!(
+        !kept_objects.is_empty(),
+        "the default branch flushed a table"
+    );
+    assert!(
+        !branch_data_objects(&root, doomed).is_empty(),
+        "the doomed branch flushed a table of its own"
+    );
+
+    runtime
+        .branch(&branch_request(doomed, BranchAction::Delete))
+        .expect("delete");
+    runtime.close().expect("close");
+
+    assert_eq!(
+        branch_table_files(&root, doomed),
+        std::collections::BTreeSet::new(),
+        "the close leaves neither the deleted branch's manifest nor its tables"
+    );
+    assert!(
+        quarantine_object_files(&root).is_empty(),
+        "the close purged what it staged"
+    );
+    assert_eq!(branch_data_objects(&root, branch()), kept_objects);
+
+    let reopened = StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            ),
+        backend,
+    )
+    .expect("reopen")
+    .into_runtime();
+    let audit = reopened
+        .diagnostics(
+            DiagnosticsRequest::new(DiagnosticsScope::Global).with_detail(DiagnosticsDetail::Audit),
+        )
+        .expect("audit");
+    assert_eq!(audit.footprint().unreferenced_objects(), Some(0));
+    assert_eq!(audit.quarantine().quarantined_objects(), Some(0));
+    assert_eq!(
+        latest_value(&reopened, branch(), b"kept"),
+        Some(b"v".to_vec())
+    );
+}
+
+/// #3834: a delete that could not remove the branch's table manifest (here the
+/// backend refuses every delete for the session) still succeeds, and the next
+/// open removes the leftover manifest and reclaims the tables. The same repair
+/// covers databases that leaked before the fix, and a crash between the
+/// delete's tombstone and the removal. The open removes it only after a
+/// durable re-publish of the branch catalog: an open whose re-publish fails
+/// leaves it for the next.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_reopen_reclaims_the_tables_of_a_branch_whose_delete_left_its_manifest() {
+    use crate::testkit::{BackendOperation, FaultKind, FaultMode, FaultRule, FaultScript};
+    let root = temp_dir_for_api_test("deleted-branch-leftover-manifest");
+    let faulting = crate::testkit::leak_static(StorageBackend::faulting_local_fs(
+        root.clone(),
+        FaultScript::new([FaultRule::with_mode(
+            BackendOperation::DeleteObject,
+            std::num::NonZeroU64::new(1).expect("nonzero"),
+            FaultKind::Unavailable,
+            FaultMode::Continuously,
+        )]),
+    ));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), faulting)
+        .expect("open")
+        .into_runtime();
+    commit_and_flush(&mut runtime, branch(), b"kept");
+    let doomed = branch_with(0x3b);
+    runtime
+        .branch(&branch_request(doomed, BranchAction::Create))
+        .expect("create");
+    commit_and_flush(&mut runtime, doomed, b"doomed");
+    let doomed_objects = branch_data_objects(&root, doomed);
+    assert!(!doomed_objects.is_empty());
+    runtime
+        .branch(&branch_request(doomed, BranchAction::Delete))
+        .expect("a refused manifest removal never fails the delete");
+    runtime.close().expect("close");
+    assert!(
+        table_manifest_file(&root, doomed).exists(),
+        "the refused removal left the manifest"
+    );
+    assert_eq!(branch_data_objects(&root, doomed), doomed_objects);
+
+    let healthy = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    healthy.inject_branch_catalog_publish_fault(true);
+    let mut unconfirmed = reopen_and_drain(healthy);
+    assert!(
+        table_manifest_file(&root, doomed).exists(),
+        "no removal without a durable catalog"
+    );
+    assert_eq!(branch_data_objects(&root, doomed), doomed_objects);
+    unconfirmed.close().expect("close");
+
+    let reopened = reopen_and_drain(healthy);
+    assert_eq!(
+        branch_table_files(&root, doomed),
+        std::collections::BTreeSet::new(),
+        "the reopen removed the leftover manifest and reclaimed the tables"
+    );
+    assert!(quarantine_object_files(&root).is_empty());
+    assert_eq!(
+        latest_value(&reopened, branch(), b"kept"),
+        Some(b"v".to_vec())
+    );
+}
+
+/// #3834, the control: deleting a fork source removes only the source's own
+/// manifest. Its child names the inherited tables in its own manifest, so they
+/// stay on disk and readable through reclaim, close and reopen.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_deleting_a_fork_source_keeps_the_tables_its_child_inherits() {
+    let root = temp_dir_for_api_test("deleted-fork-source-keeps-inherited");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let source = branch_with(0x3c);
+    let child = branch_with(0x3d);
+    runtime
+        .branch(&branch_request(source, BranchAction::Create))
+        .expect("create the source");
+    commit_and_flush(&mut runtime, source, b"inherited");
+    let inherited = branch_data_objects(&root, source);
+    assert!(!inherited.is_empty(), "the source flushed a table");
+    runtime
+        .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
+        .expect("fork the child");
+    runtime
+        .branch(&branch_request(source, BranchAction::Delete))
+        .expect("a copy-on-write child does not block its source's delete");
+    drain_maintenance_to_idle(&mut runtime);
+    assert_eq!(
+        latest_value(&runtime, child, b"inherited"),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(branch_data_objects(&root, source), inherited);
+    runtime.close().expect("close");
+
+    let reopened = reopen_and_drain(backend);
+    assert_eq!(
+        latest_value(&reopened, child, b"inherited"),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(
+        branch_table_files(&root, source),
+        inherited,
+        "only the deleted source's manifest is gone; the tables its child inherits stay"
+    );
+}
+
+/// #3834: the delete removes a branch's manifest only once its tombstone is
+/// durable. A delete whose catalog publish fails keeps the manifest, so a
+/// crash recovers the branch, still active, from it. A checkpoint has already
+/// let the WAL go, so the manifest is the only record of the flushed row.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_delete_whose_tombstone_never_published_keeps_the_branchs_manifest() {
+    let root = temp_dir_for_api_test("deleted-branch-unpublished-tombstone");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let kept = branch_with(0x3e);
+    runtime
+        .branch(&branch_request(kept, BranchAction::Create))
+        .expect("create");
+    commit_and_flush(&mut runtime, kept, b"only-in-the-manifest");
+    checkpoint_now(&mut runtime);
+    backend.inject_branch_catalog_publish_fault(true);
+    runtime
+        .branch(&branch_request(kept, BranchAction::Delete))
+        .expect_err("the tombstone publish fails");
+    assert!(table_manifest_file(&root, kept).exists());
+    drop(runtime);
+
+    let reopened = reopen_after_drop(|| {
+        StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+    })
+    .expect("reopen")
+    .into_runtime();
+    assert_eq!(
+        latest_value(&reopened, kept, b"only-in-the-manifest"),
+        Some(b"v".to_vec())
+    );
+}
+
+/// #3834: deleting the seeded branch (the storage API allows it; the engine
+/// never does) leaves its table manifest. Recovery reads that manifest before
+/// the branch catalog loads, whatever the branch's status, and proves the
+/// flush watermark against it, so without it the reopen fails.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_deleting_the_seeded_branch_keeps_its_manifest_for_recovery() {
+    let root = temp_dir_for_api_test("deleted-seeded-branch-manifest");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    runtime.commit(&put_batch(b"seeded", b"1")).expect("commit");
+    runtime
+        .enqueue_maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        ))
+        .expect("enqueue flush");
+    drain_maintenance_to_idle(&mut runtime);
+    assert!(
+        runtime
+            .diagnostics(DiagnosticsRequest::new(DiagnosticsScope::Global))
+            .expect("diagnostics")
+            .checkpoint()
+            .flush_watermark()
+            .is_some(),
+        "the flush watermark rests on the seeded branch's manifest"
+    );
+    let other = branch_with(0x3f);
+    runtime
+        .branch(&branch_request(other, BranchAction::Create))
+        .expect("create");
+    runtime
+        .branch(&branch_request(branch(), BranchAction::Delete))
+        .expect("delete the seeded branch");
+    assert!(table_manifest_file(&root, branch()).exists());
+    drop(runtime);
+
+    reopen_after_drop(|| {
+        StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+    })
+    .expect("the reopen proves the flush watermark from the seeded manifest");
+}
+
+/// #3834: a reader that loaded a branch's view before the branch's delete
+/// keeps the tables it reads. The delete retires the view, and the sweep
+/// defers while it is held; once it is dropped, the tables are reclaimed.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_view_held_across_a_branch_delete_keeps_its_tables() {
+    let root = temp_dir_for_api_test("deleted-branch-held-view");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let doomed = branch_with(0x3b);
+    runtime
+        .branch(&branch_request(doomed, BranchAction::Create))
+        .expect("create");
+    commit_and_flush(&mut runtime, doomed, b"held");
+    let objects = branch_data_objects(&root, doomed);
+    assert!(!objects.is_empty());
+    let held = runtime
+        .load_snapshot_for_test(doomed)
+        .expect("published view");
+    runtime
+        .branch(&branch_request(doomed, BranchAction::Delete))
+        .expect("delete");
+    drain_maintenance_to_idle(&mut runtime);
+    assert_eq!(
+        branch_data_objects(&root, doomed),
+        objects,
+        "the held view keeps the tables it reads"
+    );
+
+    drop(held);
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Reclaim,
+            MaintenanceScope::Branch(branch()),
+        ))
+        .expect("reclaim");
+    drain_maintenance_to_idle(&mut runtime);
+    assert_eq!(
+        branch_data_objects(&root, doomed),
+        std::collections::BTreeSet::new(),
+        "dropped, the view no longer keeps them"
+    );
+}
+
+/// #3834: an open that finds no dead table manifest writes nothing to the
+/// branch catalog. The durable catalog re-publish that gates the removal runs
+/// only when there is something to remove.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_an_open_with_no_dead_manifest_leaves_the_branch_catalog_untouched() {
+    let root = temp_dir_for_api_test("open-no-dead-manifest-catalog");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let other = branch_with(0x3c);
+    runtime
+        .branch(&branch_request(other, BranchAction::Create))
+        .expect("create");
+    commit_and_flush(&mut runtime, other, b"live");
+    runtime.close().expect("close");
+    let catalog = root.join("manifest/branch-catalog.object@");
+    let before = std::fs::read(&catalog).expect("the branch catalog");
+
+    let mut reopened = reopen_and_drain(backend);
+    assert_eq!(
+        std::fs::read(&catalog).expect("the branch catalog"),
+        before,
+        "nothing dead, nothing re-published"
+    );
+    reopened.close().expect("close");
+}

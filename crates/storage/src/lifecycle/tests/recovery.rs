@@ -3501,7 +3501,14 @@ fn a_branch_re_created_after_the_snapshot_is_not_an_orphan_of_the_recorded_gener
             crate::lifecycle::LifecycleCheckpointStatus::Completed
         );
         // Delete and re-create the recorded branch at the snapshot watermark
-        // (v4): the recorded base belongs to the dead generation.
+        // (v4): the recorded base belongs to the dead generation. #3834: the
+        // delete removes the dead generation's manifest; put it back, as a
+        // refused removal leaves it, so the reopen meets it.
+        let manifest = crate::layout::ObjectLayout::branch_table_manifest(&extra.to_string())
+            .expect("manifest object name");
+        let dead_manifest = backend
+            .object_bytes(&manifest)
+            .expect("the dead generation published a table manifest");
         runtime
             .delete_branch(
                 extra,
@@ -3511,6 +3518,12 @@ fn a_branch_re_created_after_the_snapshot_is_not_an_orphan_of_the_recorded_gener
                 Some(CommitVersion::new(4)),
             )
             .expect("delete extra");
+        assert_eq!(
+            backend.object_bytes(&manifest),
+            None,
+            "the delete removes it"
+        );
+        backend.write_raw(manifest, dead_manifest);
         runtime
             .create_branch(
                 extra,
