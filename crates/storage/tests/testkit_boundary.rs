@@ -257,6 +257,7 @@ fn probe_cases<'a>() -> Vec<ProbeCase<'a>> {
 fn run_probe(case: &ProbeCase<'_>, shared_target_dir: &Path) -> Output {
     let temp = tempfile::tempdir().expect("probe package dir");
     write_probe_manifest(temp.path(), case.default_features, case.features);
+    write_probe_lockfile(temp.path());
     write_probe_source(temp.path(), case.source);
 
     run_cargo_check(temp.path(), shared_target_dir)
@@ -304,6 +305,16 @@ strata-storage = {{ path = "{storage_path}", default-features = {default_feature
     );
 
     fs::write(path.join("Cargo.toml"), manifest).expect("write probe manifest");
+}
+
+/// #3843: the probe resolves offline, so without a lockfile its dependency
+/// versions would depend on the registry's yank state. A fresh resolution never
+/// selects a yanked version, and offline nothing newer may be cached. The
+/// workspace lock pins exactly the versions the workspace builds with, yanked
+/// or not.
+fn write_probe_lockfile(path: &Path) {
+    let workspace_lock = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    fs::copy(workspace_lock, path.join("Cargo.lock")).expect("copy the workspace lockfile");
 }
 
 fn write_probe_source(path: &Path, source: &str) {
