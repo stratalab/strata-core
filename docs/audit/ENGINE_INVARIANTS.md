@@ -2269,6 +2269,15 @@ drifted derives a DISTINCT id instead of adopting a stale orphan. Proof freshnes
 (epochs, state fingerprint, coverage, attestations) stay out: they never change a kept
 row, and keeping them out preserves retry dedupe.
 
+Fork tables (the hybrid fork's unsealed-rows table, #2527, and an eager child's chunks,
+#3795) are also published under content-derived ids and adopted on a retry. The id names
+the child's GENERATION as well as its rows (#3845): `fork-{child}-g{generation}-…`.
+Without it, a fork into a re-created branch id derived its dead predecessor's id and
+adopted that object while the sweep reclaimed it, because since #3834 a deleted branch's
+tables are reclaimed. The new child's first read then failed `NotFound`. A same-generation
+retry still adopts its own earlier output. The fork path does not yet run the
+adopted-output race checks above (#3823).
+
 **Audit**: Flush — `adopted_output_swept` (`lifecycle/flush.rs`) guards the reader-open,
 warm, and row-verify arms of both prepare paths, and `publish_or_load_existing` returns
 the adoption marker. Rewrite — `adopted_read_failure_error`
