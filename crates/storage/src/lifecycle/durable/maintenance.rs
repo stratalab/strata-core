@@ -4281,6 +4281,13 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         &self.inflight_outputs
     }
 
+    /// #3823 test seam: the names a held sweep stage is deleting, so tests can
+    /// check a stage's premise before racing it.
+    #[cfg(test)]
+    pub(crate) fn sweep_staged_table_outputs(&self) -> &super::inflight::InFlightTableOutputs {
+        &self.sweep_staged_names
+    }
+
     pub(crate) fn run_quarantine_maintenance_task(
         &mut self,
         task_id: MaintenanceTaskId,

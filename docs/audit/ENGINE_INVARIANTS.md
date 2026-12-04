@@ -2353,8 +2353,21 @@ the child's GENERATION as well as its rows (#3845): `fork-{child}-g{generation}-
 Without it, a fork into a re-created branch id derived its dead predecessor's id and
 adopted that object while the sweep reclaimed it, because since #3834 a deleted branch's
 tables are reclaimed. The new child's first read then failed `NotFound`. A same-generation
-retry still adopts its own earlier output. The fork path does not yet run the
-adopted-output race checks above (#3823).
+retry still adopts its own earlier output, so a fork checks the sweep too (#3823). Before
+it builds or publishes a fork table, it refuses a name the sweep has staged for deletion.
+Adopting the object would let it vanish under the child's manifest. Publishing it afresh,
+after the stage has deleted it but before the stage folds back, would have the fold-back
+forget it from the table catalog (#3619), and the catalog is what pins a held table in
+memory. The staged names are the whole check, with no existence probe and no build-phase
+leg, because the whole fork runs under the runtime lock: a stage reserves its names under
+that lock and keeps them until it folds back, so a name that is not staged cannot be
+staged, or deleted, before the child holds it. That rests on one ordering: the fold-back
+releases the stage's names in the same lock hold as `forget_swept_table_objects`, so no
+fork can pass the check between them. The refusal is a transient state rather than the
+deferred race, because a fork is a foreground call: the hybrid fork refuses with
+`BranchNotWritable` and leaves nothing on disk, and the caller's retry after the fold-back
+publishes fresh bytes. An eager fork keeps its rows in memory instead, as it does for any
+chunk it cannot write (#3795).
 
 **Audit**: Flush — `adopted_output_swept` (`lifecycle/flush.rs`) guards the reader-open,
 warm, and row-verify arms of both prepare paths, and `publish_or_load_existing` returns
@@ -2377,7 +2390,13 @@ directions `fresh_flush_output_vanishing_mid_build_still_fails_closed`,
 `rewrite_output_identity_salt_truth_table`, the call sites
 `pruned_retry_of_keep_all_candidate_derives_distinct_output_identity` and
 `retried_rewrite_with_changed_codec_publishes_distinct_output_instead_of_failing`, and
-the dedupe direction `durable_compaction_output_identities_are_retry_stable`.
+the dedupe direction `durable_compaction_output_identities_are_retry_stable`. Fork —
+`require_fork_table_not_swept` (`lifecycle/durable/bootstrap.rs`) runs before every fork
+table build and publish in `build_and_publish_fork_table`; the fold-back ordering is the
+`finish_quarantine_sweep` then `forget_swept_table_objects` pair in
+`api/runtime/maintenance.rs` and `lifecycle/durable/maintenance.rs`. Tests:
+`test_a_retried_fork_waits_out_a_sweep_deleting_its_table` and
+`test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`.
 
 **The fresh-output pin is an ORDERING (#3720).** Builds reserve an output name before
 publishing its bytes, but off the runtime lock — concurrently with a mark. The pin holds

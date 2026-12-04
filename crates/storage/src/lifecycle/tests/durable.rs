@@ -5774,6 +5774,286 @@ fn adopted_rewrite_output_defers_while_its_object_is_sweep_staged() {
     shell.complete_recovery(&recovery).expect("reopen runtime");
 }
 
+/// #3823 scaffolding: run `fork` once, then put back every object it wrote
+/// except its fork tables, as a crash between the fork's table publish and its
+/// catalog publish leaves them. Returns the orphaned fork tables' names.
+fn orphan_the_tables_of_a_crashed_fork(
+    backend: &'static DurableTestBackend,
+    branch: BranchId,
+    fork: &dyn Fn(
+        &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
+    ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome>,
+) -> Vec<ObjectName> {
+    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+    let before_fork = backend.objects.lock().expect("objects").clone();
+    fork(&mut runtime).expect("first fork");
+    drop(runtime);
+    let fork_tables: Vec<(ObjectName, Vec<u8>)> = backend
+        .objects
+        .lock()
+        .expect("objects")
+        .iter()
+        .filter(|(name, _)| !before_fork.contains_key(*name) && name.as_str().contains("/fork-"))
+        .map(|(name, bytes)| (name.clone(), bytes.clone()))
+        .collect();
+    *backend.objects.lock().expect("objects") = before_fork;
+    for (name, bytes) in &fork_tables {
+        backend.write_raw(name.clone(), bytes.clone());
+    }
+    fork_tables.into_iter().map(|(name, _)| name).collect()
+}
+
+/// #3823 scaffolding: a hybrid fork source, one flushed row and one unsealed
+/// row, left for a reopen to recover the unsealed row from the WAL.
+fn seed_a_hybrid_fork_source(backend: &'static DurableTestBackend, branch: BranchId) {
+    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+    runtime
+        .execute_durable_commit(
+            durable_put_batch(branch, b"sealed-row", b"sealed"),
+            generation_guard(),
+        )
+        .expect("sealed commit");
+    runtime
+        .rotate_active_for_maintenance()
+        .expect("rotate active");
+    let flush = runtime
+        .flush_frozen(&flush_request(branch, "adopt-seal"))
+        .expect("flush sealed rows");
+    assert!(flush.completed());
+    runtime
+        .execute_durable_commit(
+            durable_put_batch(branch, b"unsealed-row", b"unsealed"),
+            generation_guard(),
+        )
+        .expect("unsealed commit");
+}
+
+/// #3823 scaffolding: run the table-object mark, which queues a sweep of
+/// whatever it finds unreferenced.
+fn mark_table_objects(
+    runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
+    branch: BranchId,
+) {
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::table_object_retention(branch))
+        .expect("enqueue retention");
+    runtime
+        .run_next_retention_maintenance()
+        .expect("run retention")
+        .expect("retention outcome");
+}
+
+/// #3823: a retried fork must not take a fork table a sweep stage is deleting.
+/// A crash between a fork's table publish and its catalog publish leaves the
+/// table an orphan under the content-derived name the retry derives again, and
+/// the reopen's mark stages it for deletion off-lock. Adopting it would let the
+/// child's manifest name an object the stage deletes; publishing it afresh
+/// once the stage has deleted it, but before the stage folds back, would have
+/// the fold-back forget the child's table from the table catalog. Either way
+/// the fork refuses as a transient state, and a retry after the fold-back
+/// publishes fresh bytes.
+#[test]
+fn test_a_retried_fork_waits_out_a_sweep_deleting_its_table() {
+    let backend: &'static DurableTestBackend =
+        crate::testkit::leak_static(DurableTestBackend::new());
+    let branch = branch_id(0x7e);
+    let child = branch_id(0x7f);
+    let generation = CommitBranchGeneration::new(1).expect("generation");
+    let fork =
+        |runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>| {
+            let fork_version = runtime.visible_version();
+            runtime.fork_at_retained_version(
+                branch,
+                child,
+                generation,
+                fork_version,
+                CommitVersion::ZERO,
+                None,
+            )
+        };
+    let child_row = physical_key(child, b"unsealed-row");
+
+    seed_a_hybrid_fork_source(backend, branch);
+
+    let fork_table = match orphan_the_tables_of_a_crashed_fork(backend, branch, &fork).as_slice() {
+        [table] => table.clone(),
+        tables => panic!("a hybrid fork writes one table: {tables:?}"),
+    };
+
+    // The reopen's mark finds the table unreferenced and stages it for
+    // deletion; the stage's deletes, which run off-lock, are held.
+    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+    mark_table_objects(&mut runtime, branch);
+    let held_stage = match runtime
+        .start_next_background_quarantine_sweep()
+        .expect("start sweep")
+        .expect("sweep step")
+    {
+        DurableBackgroundMaintenanceStep::SweepStage(inputs) => *inputs,
+        _ => panic!("expected a sweep stage step"),
+    };
+    assert!(
+        runtime
+            .sweep_staged_table_outputs()
+            .snapshot()
+            .contains(&fork_table),
+        "the held stage is deleting the orphaned fork table",
+    );
+
+    // The retry derives the same name, and the object is still there. Both
+    // fork entry points that build a table refuse to adopt it.
+    let error = fork(&mut runtime).expect_err("a fork must not adopt a table being deleted");
+    assert_eq!(error.code(), "failed_precondition.lifecycle.branch");
+    assert!(
+        matches!(error, LifecycleError::BranchNotWritable { branch_id, .. } if branch_id == child)
+    );
+    let fork_timestamp = runtime
+        .read_latest_point_or_tombstone_for_branch(branch, &physical_key(branch, b"unsealed-row"))
+        .expect("source read")
+        .expect("the source's unsealed row")
+        .row()
+        .commit_timestamp();
+    let error = runtime
+        .fork_at_retained_timestamp(
+            branch,
+            child,
+            generation,
+            fork_timestamp,
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect_err("a fork at a timestamp must not adopt a table being deleted");
+    assert_eq!(error.code(), "failed_precondition.lifecycle.branch");
+    assert!(
+        matches!(
+            runtime.read_latest_point_or_tombstone_for_branch(child, &child_row),
+            Err(LifecycleError::BranchNotFound { .. })
+        ),
+        "a refused fork creates no child",
+    );
+
+    // The stage deletes the table but has not folded back: the fork must
+    // not publish the name afresh either, and leaves nothing on disk.
+    let staged = held_stage.stage();
+    assert!(backend.object_metadata(&fork_table).is_err());
+    let error = fork(&mut runtime).expect_err("a fork must wait for the sweep to fold back");
+    assert_eq!(error.code(), "failed_precondition.lifecycle.branch");
+    assert!(
+        backend.object_metadata(&fork_table).is_err(),
+        "a refused fork publishes no table",
+    );
+
+    let swept = runtime
+        .finish_quarantine_sweep(staged)
+        .expect("finish held sweep");
+    runtime.forget_swept_table_objects(&swept);
+
+    // Once the sweep has folded back, the retry publishes fresh bytes and
+    // the child serves its rows, before and after a reopen.
+    let outcome = fork(&mut runtime).expect("retried fork");
+    assert_eq!(outcome.inherited_layer_count(), 1, "still the hybrid fork");
+    assert!(
+        backend.object_metadata(&fork_table).is_ok(),
+        "the retry published its table afresh",
+    );
+    for reopen in [false, true] {
+        if reopen {
+            drop(runtime);
+            runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+        }
+        let row = runtime
+            .read_latest_point_or_tombstone_for_branch(child, &child_row)
+            .expect("child read")
+            .expect("the child serves its unsealed row");
+        assert_eq!(row.row().value(), b"unsealed");
+    }
+}
+
+/// #3823: an eager fork whose chunk a sweep stage is deleting keeps its rows
+/// in memory instead, as it does for any chunk it cannot write (#3795), so
+/// the fork still succeeds and its child never names the deleted chunk.
+#[test]
+fn test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk() {
+    let backend: &'static DurableTestBackend =
+        crate::testkit::leak_static(DurableTestBackend::new());
+    let branch = branch_id(0x7c);
+    let child = branch_id(0x7d);
+    let generation = CommitBranchGeneration::new(1).expect("generation");
+    let fork =
+        |runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>| {
+            let fork_version = runtime.visible_version();
+            runtime.fork_at_retained_version(
+                branch,
+                child,
+                generation,
+                fork_version,
+                CommitVersion::ZERO,
+                None,
+            )
+        };
+    let child_row = physical_key(child, b"eager-row");
+
+    // A source whose only row is unsealed forks eagerly: one chunk.
+    {
+        let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+        runtime
+            .execute_durable_commit(
+                durable_put_batch(branch, b"eager-row", b"eager"),
+                generation_guard(),
+            )
+            .expect("unsealed commit");
+    }
+    let chunk = match orphan_the_tables_of_a_crashed_fork(backend, branch, &fork).as_slice() {
+        [chunk] => chunk.clone(),
+        chunks => panic!("an eager fork of one row writes one chunk: {chunks:?}"),
+    };
+
+    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+    mark_table_objects(&mut runtime, branch);
+    let held_stage = match runtime
+        .start_next_background_quarantine_sweep()
+        .expect("start sweep")
+        .expect("sweep step")
+    {
+        DurableBackgroundMaintenanceStep::SweepStage(inputs) => *inputs,
+        _ => panic!("expected a sweep stage step"),
+    };
+    assert!(
+        runtime
+            .sweep_staged_table_outputs()
+            .snapshot()
+            .contains(&chunk),
+        "the held stage is deleting the orphaned chunk",
+    );
+
+    let outcome = fork(&mut runtime).expect("the eager fork falls back to memory");
+    assert_eq!(outcome.inherited_layer_count(), 0, "the eager fork");
+    let child_manifest =
+        ObjectLayout::branch_table_manifest(&child.to_string()).expect("manifest layout");
+    assert!(
+        backend.object_metadata(&child_manifest).is_err(),
+        "the child keeps its rows in memory: it publishes no manifest naming the chunk",
+    );
+
+    // The stage deletes the chunk and folds back; the child never named it.
+    let swept = runtime
+        .finish_quarantine_sweep(held_stage.stage())
+        .expect("finish held sweep");
+    runtime.forget_swept_table_objects(&swept);
+    assert!(backend.object_metadata(&chunk).is_err());
+    for reopen in [false, true] {
+        if reopen {
+            drop(runtime);
+            runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+        }
+        let row = runtime
+            .read_latest_point_or_tombstone_for_branch(child, &child_row)
+            .expect("child read")
+            .expect("the child serves its row");
+        assert_eq!(row.row().value(), b"eager");
+    }
+}
+
 /// Foreground kill for the enqueue/delete race (#2859 family F): drive the two
 /// foreground maintenance lanes DIRECTLY (no background controller exists on the
 /// lifecycle runtime), so the deleted-scope cancel arms — and specifically their
