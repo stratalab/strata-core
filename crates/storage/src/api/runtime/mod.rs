@@ -604,6 +604,21 @@ impl StorageRuntime<'static> {
         held: std::sync::mpsc::Sender<()>,
         proceed: std::sync::mpsc::Receiver<InFlightPublishEnd>,
     ) -> Option<Box<dyn FnOnce() -> bool + Send>> {
+        self.flush_publish_in_flight_worker_for_branch_for_test(
+            Self::default_branch_id_for_test(),
+            held,
+            proceed,
+        )
+    }
+
+    /// #3836: [`Self::flush_publish_in_flight_worker_for_test`] for any branch.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn flush_publish_in_flight_worker_for_branch_for_test(
+        &self,
+        branch_id: BranchId,
+        held: std::sync::mpsc::Sender<()>,
+        proceed: std::sync::mpsc::Receiver<InFlightPublishEnd>,
+    ) -> Option<Box<dyn FnOnce() -> bool + Send>> {
         let StorageRuntimeInner::DurableOwned(slot) = &self.inner else {
             return None;
         };
@@ -611,9 +626,8 @@ impl StorageRuntime<'static> {
         Some(Box::new(move || {
             let pending = {
                 let mut runtime = runtime.lock();
-                let branch_id = Self::default_branch_id_for_test();
                 runtime
-                    .rotate_active_for_maintenance()
+                    .rotate_active_for_branch_for_maintenance(branch_id)
                     .expect("rotate the active table");
                 runtime
                     .enqueue_maintenance(LifecycleMaintenanceTaskRequest::flush(branch_id))

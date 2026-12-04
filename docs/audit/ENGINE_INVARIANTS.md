@@ -2695,12 +2695,39 @@ of any reclaim family must fail the ratchet or the simulation, never only a unit
 The close's slot wait (#3747) relies on two rules. Every publish-slot claim happens
 under the runtime lock, which is what lets slots found free under that lock stay free
 for the whole close. And every holder except the off-lock manifest persist releases
-its slot within the same lock hold. Audit every `try_acquire_branch_publish_guard`
-call site (`lifecycle/durable/maintenance.rs`, `lifecycle/durable/close.rs`): it must
-run on the locked runtime, and its guard must drop before the lock is released, save
-the one span from `begin_off_lock_publish` to `finish_publish_phase`. A claim made off
-the lock would let a publish start while the close holds it; a holder that kept a slot
-across any other off-lock step would make every close wait out the 30 s safety net.
+its slot within the same lock hold. A third rule (#3836) keeps manifests from
+overwriting each other: every writer or remover of a branch's table manifest holds
+that branch's slot. The off-lock persist writes by branch id, so an unslotted writer
+can land under it, or the persist over it.
+- A fork claims the destination's slot before it changes anything, and holds it
+  through the stale-manifest removal and the child's manifest publish
+  (`claim_fork_destination_publish_slot`). A deleted generation's persist still in
+  flight for the reused id would otherwise land over the new child's manifest. Recovery
+  would then serve the dead generation's tables as the child's, because fork children
+  are exempt from the #2830 fence. While the slot is held, the fork refuses as a
+  transient state (`BranchNotWritable`).
+- A delete holds the slot for its manifest removal (#3834), and a source delete holds
+  each child's slot for that child's publish (#3835).
+- Exceptions:
+  - The open's removal of dead manifests (`remove_dead_table_manifests`) is exclusive by
+    construction: the open builds a fresh slot set before any worker exists.
+  - The testkit-only rewrite hooks (`compact_branch_tables`, `materialize_inherited_layer`)
+    publish without it.
+  - The slot-holding test seam (`hold_branch_publish_slot_for_test`) returns its guard
+    out of the lock hold.
+  - The close drain's flush of the seeded branch (`close.rs`) publishes without it. It
+    relies on the close's wait for held slots, and past that wait's deadline an older
+    persist can still land last (#3848).
+
+Audit every `try_acquire_branch_publish_guard` call site
+(`lifecycle/durable/maintenance.rs`, `lifecycle/durable/close.rs`,
+`lifecycle/durable/bootstrap.rs`): it must run on the locked runtime, and its guard
+must drop before the lock is released, save the one span from `begin_off_lock_publish`
+to `finish_publish_phase`. Check that no table-manifest write or remove happens without
+its branch's slot, outside the exceptions above. A claim made off the lock would let a publish start while the close
+holds it; a holder that kept a slot across any other off-lock step would make every
+close wait out the 30 s safety net. Test: `test_a_refork_waits_out_a_dead_generations_manifest_publish`
+(`api/tests/branch.rs`).
 
 ### DUR-020: A recovered timeline is complete only from sources that cover its rows
 

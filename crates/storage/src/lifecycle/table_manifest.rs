@@ -227,8 +227,10 @@ impl LifecycleDurableTableCatalog {
     /// it reuses. The dead generation's entry outlives its delete when the
     /// delete could not finish (`clear_branch_frontier` runs only after its
     /// publishes), and would make the new child look durably recorded. Pending
-    /// publications stay: a dead generation's persist still in flight (#3836)
-    /// may yet write the objects they name.
+    /// publications stay: one whose persist ended uncertain may have made its
+    /// manifest durable, so the objects it names are kept, at worst too long.
+    /// (No persist is still in flight here: the fork holds the id's publish
+    /// slot, #3836.)
     pub(crate) fn forget_confirmed_manifest(&mut self, branch_id: BranchId) {
         self.confirmed_frontiers.remove(branch_id.as_bytes());
     }
