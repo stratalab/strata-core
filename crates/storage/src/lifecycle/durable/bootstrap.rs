@@ -1641,7 +1641,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         branch_id: BranchId,
         generation_guard: CommitBranchGenerationGuard,
         deleted_at: Option<CommitVersion>,
-    ) -> LifecycleResult<crate::lifecycle::LifecycleBranchDeleteOutcome> {
+    ) -> Result<crate::lifecycle::LifecycleBranchDeleteOutcome, LifecycleError> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
         // #2820: the durable live-delete refuses while a fork child's
@@ -1653,14 +1653,20 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         let outcome = self
             .branch_catalog
             .delete_branch(branch_id, generation_guard, deleted_at)?;
+        // #3831: a protected table is not a fault. This plan is built without a
+        // runtime registry, so every protection is `StillReachable`: another
+        // live branch (or a test-only reachability pin) still names the table,
+        // as a copy-on-write parent does for every table it has not rewritten
+        // since the fork. Reclaim keeps such tables by reachability (COW-001),
+        // and readers by the view pins and the sweep's reader deferral.
+        // Recording health debt here turned version pruning off for the rest
+        // of the session.
         let plan = outcome.release_plan().clone();
-        if !plan.protected_tables().is_empty() {
-            if let Ok(health) =
-                crate::lifecycle::telemetry_health_debt("pinned view blocks delete release")
-            {
-                self.record_recovery_health(Some(&health));
-            }
-        }
+        debug_assert!(
+            plan.protected_tables().iter().all(|table| table.reason()
+                == crate::branch::facts::BranchProtectionReason::StillReachable),
+            "a delete's release plan has no runtime registry, so only reachability protects"
+        );
         self.pending_releases.push(plan);
         self.publish_branch_catalog()?;
         self.publish_pending_releases()?;

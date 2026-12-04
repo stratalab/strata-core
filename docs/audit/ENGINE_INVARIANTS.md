@@ -1131,6 +1131,15 @@ monotonically). Below-floor deletion still happens only under gates validated at
 of install, under the lock — so ARCH-005 holds for the off-lock path too, with the
 authoritative gate at publish rather than build.
 
+The recovery-health gate refuses on ANY degraded health, telemetry debt included, so a
+routine operation must not record health debt. A branch delete records none for the tables
+its release plan protects (#3831). That plan is built without a runtime registry, so every
+protection is `StillReachable`: another live branch (or a test-only reachability pin) still
+names the table, as a copy-on-write parent does for every table it has not rewritten since
+the fork. Reclaim keeps such tables by reachability (COW-001). The debt it used to record
+turned version pruning off until the next reopen. Test:
+`test_deleting_a_fork_keeps_health_and_version_pruning` (`api/tests/maintenance.rs`).
+
 **Audit**: Find `BranchCompactionPruningProof::{validate_static, validate_for_branch}`
 (`branch/pruning.rs`) and the call site before policy execution
 (`branch/state/compaction.rs`). Verify a proof missing ANY gate is rejected and the
@@ -1142,7 +1151,12 @@ install. Reopen-coverage pins: `test_retention_optin_on_reopened_db_prunes_after
 `recovered_timestamp_coverage` truth table (`lifecycle/durable/bootstrap.rs`); the
 `covers_timestamp_floor` / `validate_timestamp_floor` truth tables (`branch/pruning.rs`)
 pin the coverage-vs-floor rule; the prune-when-covered direction stays pinned by
-`api_opt_in_version_retention_prunes_old_versions`. Off-lock pins
+`api_opt_in_version_retention_prunes_old_versions`. Routine operations record no health
+debt (#3831): verify durable `delete_branch` records none for its release plan's protected
+tables, and that the plan is built with no runtime registry
+(`release_plan_after_removing`, `lifecycle/branch_lifecycle.rs`), so every protection is
+`StillReachable` (debug-asserted). Pinned by
+`test_deleting_a_fork_keeps_health_and_version_pruning`. Off-lock pins
 (`lifecycle/tests/durable.rs`): `test_background_compaction_prunes_under_retention` (prunes),
 `test_background_prune_defers_when_fork_shares_tables_mid_window` (Hazard A → defer),
 `test_background_prune_publishes_despite_concurrent_above_floor_commit` (Hazard B → still

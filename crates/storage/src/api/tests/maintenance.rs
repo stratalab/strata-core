@@ -7041,9 +7041,7 @@ fn test_flush_watermark_exempts_only_what_the_durable_floor_exempts() {
 /// #3829: when the live floor and the table manifest's floor agree, a version
 /// below them needs no row even when no prune removed it. A deleted branch's
 /// commit at v5 sits below the floor of 9 next to the pruned v6 and v7, so the
-/// watermark advances past all three, and the reopen accepts it. The branch is
-/// created empty, not forked: deleting a fork degrades health and turns
-/// pruning off (#3831).
+/// watermark advances past all three, and the reopen accepts it.
 #[cfg(feature = "localfs")]
 #[test]
 fn test_flush_watermark_advances_past_a_deleted_branchs_version_below_the_floor() {
@@ -7716,4 +7714,113 @@ fn test_an_open_with_no_dead_manifest_leaves_the_branch_catalog_untouched() {
         "nothing dead, nothing re-published"
     );
     reopened.close().expect("close");
+}
+
+/// #3831: deleting a copy-on-write fork leaves its parent holding every table
+/// the two shared, which the delete's release plan protects as still
+/// reachable. That is the normal outcome of deleting a fork, not a fault:
+/// recovery health stays healthy and version pruning keeps working for the
+/// rest of the session. The control deletes a created branch.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_deleting_a_fork_keeps_health_and_version_pruning() {
+    for fork in [false, true] {
+        let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+            .with_version_retention_window(Some(2))
+            .with_maintenance_scheduling_policy(
+                StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            );
+        let (backend, mut runtime) = open_durable_runtime_with_backend(
+            &format!("fork-delete-keeps-pruning-{fork}"),
+            options,
+        );
+        let flush =
+            MaintenanceRequest::new(MaintenanceTask::Flush, MaintenanceScope::Branch(branch()));
+        let write_k = |runtime: &mut StorageRuntime<'static>,
+                       values: std::ops::RangeInclusive<u8>| {
+            for value in values {
+                runtime
+                    .commit(&put_batch(b"k", &[value]))
+                    .expect("commit k");
+            }
+        };
+        write_k(&mut runtime, 1..=4);
+        runtime.enqueue_maintenance(&flush).expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain");
+        let other = branch_with(0x3d);
+        if fork {
+            fork_branch(&mut runtime, other);
+        } else {
+            runtime
+                .branch(&branch_request(other, BranchAction::Create))
+                .expect("create");
+        }
+        runtime
+            .commit(&put_batch_for(other, b"other", b"5"))
+            .expect("commit v5 on the other branch");
+        let deleted = runtime
+            .branch(&branch_request(other, BranchAction::Delete))
+            .expect("delete the other branch");
+        let protected = deleted.cleanup().expect("cleanup").protected_tables();
+        assert_eq!(
+            protected > 0,
+            fork,
+            "fork={fork}: only a fork shares tables its delete must keep ({protected})"
+        );
+        assert_eq!(
+            runtime
+                .diagnostics(DiagnosticsRequest::new(DiagnosticsScope::Global))
+                .expect("diagnostics")
+                .recovery()
+                .health(),
+            Some(RecoveryHealthSummary::Healthy),
+            "fork={fork}"
+        );
+
+        write_k(&mut runtime, 6..=11);
+        runtime.maintenance(&flush).expect("foreground flush");
+        runtime
+            .force_branch_compaction_for_test(branch())
+            .expect("compact");
+        assert_eq!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("floor"),
+            Some(CommitVersion::new(9)),
+            "fork={fork}: the window of 2 below v11 prunes to v9"
+        );
+        let read_k = |runtime: &StorageRuntime<'_>, version: u64| {
+            runtime.read_point(&PointReadRequest::new(
+                branch(),
+                engine_space(),
+                api_key(b"k"),
+                ReadBound::AtVersion(CommitVersion::new(version)),
+            ))
+        };
+        let assert_pruned_history = |runtime: &StorageRuntime<'_>, when: &str| {
+            for version in [11_u8, 9] {
+                let value = read_k(runtime, u64::from(version))
+                    .expect("at or above the floor")
+                    .row()
+                    .expect("k has a row")
+                    .value()
+                    .expect("put row")
+                    .as_bytes()
+                    .to_vec();
+                assert_eq!(value, vec![version], "fork={fork} {when}: v{version}");
+            }
+            let error = read_k(runtime, 8).expect_err("v8 is below the floor");
+            assert_eq!(
+                error.code(),
+                "history_unavailable.storage_api.retained",
+                "fork={fork} {when}"
+            );
+        };
+        assert_pruned_history(&runtime, "after the prune");
+        runtime.close().expect("close");
+        let reopened = StorageRuntime::open_with_backend(options, backend)
+            .expect("reopen")
+            .into_runtime();
+        assert_pruned_history(&reopened, "after a reopen");
+    }
 }
