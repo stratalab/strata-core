@@ -4520,3 +4520,87 @@ fn test_a_refork_of_a_deleted_name_writes_its_own_fork_table() {
         Some(b"v".to_vec())
     );
 }
+
+/// #3836: a deleted generation's background manifest publish, still in flight
+/// when its branch id is re-forked, must never land over the new child's
+/// manifest. The off-lock persist writes by branch id, so the fork waits it
+/// out: while the id's publish slot is held the fork refuses as a transient
+/// state, and once the persist has landed the fork removes the dead manifest
+/// and publishes its own. After the reopen the child serves only its own
+/// lineage. Both API fork actions, current and at a version (each forks through
+/// the lifecycle's `fork_at_retained_version`).
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_refork_waits_out_a_dead_generations_manifest_publish() {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+
+    for at_version in [false, true] {
+        let root = temp_dir_for_api_test("refork-under-in-flight-publish");
+        let backend: &'static StorageBackend =
+            crate::testkit::leak_static(StorageBackend::local_fs(root));
+        let mut runtime = open_deterministic(backend);
+        let name = branch_with(0x76);
+        let alive = put_at(&mut runtime, branch(), b"alive", b"v", 10);
+        runtime
+            .enqueue_maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Flush,
+                MaintenanceScope::Branch(branch()),
+            ))
+            .expect("enqueue flush");
+        runtime.drain_maintenance().expect("drain flush");
+        runtime.branch(&create_request(name)).expect("create");
+        put_at(&mut runtime, name, b"dead", b"gone", 20);
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(
+            runtime
+                .flush_publish_in_flight_worker_for_branch_for_test(name, held_tx, proceed_rx)
+                .expect("a durable runtime"),
+        );
+        held_rx
+            .recv()
+            .expect("generation 1's flush publish is in flight off-lock");
+        runtime
+            .branch(&branch_request(name, BranchAction::Delete))
+            .expect("delete generation 1");
+        let action = if at_version {
+            BranchAction::ForkAtVersion {
+                source: branch(),
+                version: alive.commit_version(),
+            }
+        } else {
+            BranchAction::ForkCurrent { source: branch() }
+        };
+        let refork = BranchRequest::new(name, action, Some(BranchGeneration::new(2)));
+        let error = runtime
+            .branch(&refork)
+            .expect_err("the dead generation's publish still holds the id's slot");
+        assert_eq!(
+            error.code(),
+            "failed_precondition.storage_api.state",
+            "at_version={at_version}"
+        );
+
+        proceed_tx
+            .send(crate::api::runtime::InFlightPublishEnd::Persist)
+            .expect("the worker waits to persist");
+        assert!(worker.join().expect("worker thread"));
+        runtime
+            .branch(&refork)
+            .expect("the slot is free; the fork replaces the dead manifest");
+        runtime.close().expect("close");
+
+        let reopened = open_deterministic(backend);
+        assert_eq!(
+            read_value(&reopened, name, b"dead"),
+            None,
+            "at_version={at_version}: the dead generation's row stays dead"
+        );
+        assert_eq!(
+            read_value(&reopened, name, b"alive"),
+            Some(b"v".to_vec()),
+            "at_version={at_version}"
+        );
+    }
+}

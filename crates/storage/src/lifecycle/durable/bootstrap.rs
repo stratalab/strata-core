@@ -1398,6 +1398,26 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         }
     }
 
+    /// #3836: claim the fork destination's publish slot before the fork
+    /// changes anything, and hold it until the child's manifest is published.
+    /// Manifests are written by branch id, and an off-lock persist of a deleted
+    /// predecessor generation may still hold the id's slot: it would land over
+    /// this child's manifest and recovery would serve the dead generation's
+    /// tables as the child's. While the slot is held the fork refuses as a
+    /// transient state; a retry once that persist has recorded removes its
+    /// manifest as stale.
+    fn claim_fork_destination_publish_slot(
+        &mut self,
+        destination: BranchId,
+    ) -> Result<BranchPublishGuard, LifecycleError> {
+        self.try_acquire_branch_publish_guard(destination).ok_or(
+            LifecycleError::BranchNotWritable {
+                branch_id: destination,
+                state: "a table manifest publish for this branch id is in flight",
+            },
+        )
+    }
+
     pub(crate) fn fork_current(
         &mut self,
         source: BranchId,
@@ -1407,6 +1427,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
+        let _publish_guard = self.claim_fork_destination_publish_slot(destination)?;
         let outcome = self.branch_catalog.fork_current(
             source,
             destination,
@@ -1435,6 +1456,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
+        let _publish_guard = self.claim_fork_destination_publish_slot(destination)?;
         let mut published_tables = Vec::new();
         let outcome = {
             let services = &self.services;
@@ -1494,6 +1516,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
+        let _publish_guard = self.claim_fork_destination_publish_slot(destination)?;
         let mut published_tables = Vec::new();
         let outcome = {
             let services = &self.services;
