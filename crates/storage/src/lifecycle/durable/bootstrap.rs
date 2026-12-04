@@ -1461,6 +1461,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         let outcome = {
             let services = &self.services;
             let budget = &self.budget;
+            let sweep_staged = &self.sweep_staged_names;
             let data_block_bytes = self.open_plan.lifecycle_config().data_block_bytes();
             let compression = self.open_plan.lifecycle_config().table_compression();
             let published_tables = &mut published_tables;
@@ -1472,6 +1473,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     budget,
                     data_block_bytes,
                     compression,
+                    sweep_staged,
                     child,
                     destination_generation,
                     fork_version,
@@ -1521,6 +1523,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         let outcome = {
             let services = &self.services;
             let budget = &self.budget;
+            let sweep_staged = &self.sweep_staged_names;
             let data_block_bytes = self.open_plan.lifecycle_config().data_block_bytes();
             let compression = self.open_plan.lifecycle_config().table_compression();
             let published_tables = &mut published_tables;
@@ -1532,6 +1535,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     budget,
                     data_block_bytes,
                     compression,
+                    sweep_staged,
                     child,
                     destination_generation,
                     fork_version,
@@ -4100,7 +4104,8 @@ pub(crate) fn combine_non_seeded_checkpoint_rows(
 /// published-but-unreferenced object mid-fork; if the fork fails after the
 /// publish, the object is unreachable and the sweep reclaims it. The
 /// identity is content-derived: a replayed fork with identical rows
-/// idempotently loads the existing object. It also names the child's
+/// idempotently loads the existing object, unless a sweep is deleting it
+/// (`require_fork_table_not_swept`, #3823). It also names the child's
 /// generation (#3845): a fork into a re-created branch id must never adopt
 /// the dead generation's object, which the sweep may be reclaiming.
 fn build_and_publish_fork_table(
@@ -4108,6 +4113,7 @@ fn build_and_publish_fork_table(
     budget: &crate::lifecycle::StorageBudgetLedger,
     data_block_bytes: Option<u32>,
     compression: crate::format::TableCompression,
+    sweep_staged: &super::inflight::InFlightTableOutputs,
     child: BranchId,
     generation: CommitBranchGeneration,
     fork_version: CommitVersion,
@@ -4131,6 +4137,8 @@ fn build_and_publish_fork_table(
         fork_rows_span_digest(rows),
     ))
     .map_err(crate::lifecycle::flush::table_error)?;
+    let branch_component = child.to_string();
+    require_fork_table_not_swept(sweep_staged, child, &branch_component, &identity)?;
     let artifact = crate::table::ImmutableTableBuilder::new(
         crate::lifecycle::compaction::lifecycle_table_builder_config(
             data_block_bytes,
@@ -4145,11 +4153,9 @@ fn build_and_publish_fork_table(
         artifact.byte_count(),
         "fork unsealed slice exceeds generated artifact budget",
     )?;
-    let branch_component = child.to_string();
     // The adoption marker drives the maintenance dispatcher's benign-race
-    // deferral (#3382); this fork publish surfaces failures to the fork
-    // caller directly, which retries at its own level, so the marker is
-    // unused here.
+    // deferral (#3382). The sweep check above runs before the publish, for
+    // an adopted and a fresh object alike, so the marker is unused here.
     let (object_facts, _adopted) = publish_or_load_existing(
         services.table_object(),
         &branch_component,
@@ -4172,6 +4178,41 @@ fn build_and_publish_fork_table(
     let table = branch_owned_table(child, identity.clone(), reader, extras)?;
     published.push((identity, object_facts));
     Ok(Some(table))
+}
+
+/// #3823: a fork table's name is content-derived, so a retried fork can derive
+/// the name of an earlier attempt's orphan, which a table-object sweep may be
+/// deleting off-lock. The fork refuses a name the sweep has staged (#2553,
+/// DUR-016) before it builds or publishes anything. Adopting the object would
+/// let it vanish under the child's manifest. Publishing it afresh, after the
+/// stage has deleted it but before the stage folds back, would have the
+/// fold-back forget it from the table catalog (#3619). The refusal is a
+/// transient state and leaves nothing on disk: a retry after the fold-back
+/// publishes fresh bytes. The staged names are the whole check, with no
+/// existence probe, because the fork holds the runtime lock: a stage reserves
+/// its names under that lock and keeps them until it folds back, so a name that
+/// is not staged cannot be staged, or deleted, before the child holds it.
+fn require_fork_table_not_swept(
+    sweep_staged: &super::inflight::InFlightTableOutputs,
+    child: BranchId,
+    branch_component: &str,
+    identity: &crate::table::TableIdentity,
+) -> Result<(), LifecycleError> {
+    let object = crate::layout::ObjectLayout::table_object(branch_component, 0, identity.as_str())
+        .map_err(|source| {
+            LifecycleError::lower_layer_with(
+                crate::lifecycle::LifecycleLowerLayer::Layout,
+                "layout failed",
+                source,
+            )
+        })?;
+    if sweep_staged.snapshot().contains(&object) {
+        return Err(LifecycleError::BranchNotWritable {
+            branch_id: child,
+            state: "a table-object sweep is deleting this fork's table",
+        });
+    }
+    Ok(())
 }
 
 /// FNV-1a over every fork row: its internal key, commit timestamp, expiry,
