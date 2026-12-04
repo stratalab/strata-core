@@ -65,10 +65,10 @@ Scope: durable local mode. Cache mode has no recovery.
 | Timestamp clock | Rows, WAL, checkpoint, timestamp floors | Max of three terms; the restored-state term counts each branch's timestamp floor (MVCC-007) | R5 | Fixed: #3807, #3806 |
 | Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790 |
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork. The next commit after a reopen lands at or above every floor (#3806) | R3, R5, R6 | Fixed: #3795, #3801, #3806. Open: #3822 |
-| Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest. Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809 |
+| Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest; a child whose fork-time publish failed is published by its source's delete (#3835). Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809, #3835 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
 | Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage at publish and at open, which a version below the floor needs no row for (#3804, #3829) | R1, R2 | Fixed: #3804, #3829 |
-| Table objects | Manifests and the release ledger | Mark, sweep, purge. A manifest recovery skips as dead is removed at the delete and at every open, so the mark stops counting its tables as live (#3834) | R4 | Fixed: #3834, #3805. Open: #3835 |
+| Table objects | Manifests and the release ledger | Mark, sweep, purge. A manifest recovery skips as dead is removed at the delete and at every open, so the mark stops counting its tables as live (#3834) | R4 | Fixed: #3834, #3805, #3835 |
 
 ## The three root mechanisms
 
@@ -279,8 +279,9 @@ comes back with a durable design that every recovery path respects (R4).
 
   A live branch names whatever it shares with the deleted one in its own
   manifest (inherited layers), so the removal frees nothing a live branch can
-  recover. The exception, a copy-on-write child whose fork-time manifest
-  publish failed, predates this and is #3835.
+  recover. A copy-on-write child whose fork-time manifest publish failed gets
+  its manifest published by the source's delete, or the delete fails (#3835,
+  done).
 
 ## Recovery order
 

@@ -1737,6 +1737,233 @@ fn branch_delete_of_layered_fork_source_stays_allowed() {
     );
 }
 
+/// #3835: whether a fork child's fork-time table manifest publish succeeds.
+#[cfg(all(unix, feature = "localfs"))]
+#[derive(Clone, Copy)]
+enum ChildManifest {
+    Published,
+    Failed,
+}
+
+/// #3835: a durable runtime with a flushed `parent` and a copy-on-write
+/// `child` forked from it. With `ChildManifest::Failed` the child's fork-time
+/// manifest publish fails, so only memory records its inherited layers.
+#[cfg(all(unix, feature = "localfs"))]
+fn fork_a_flushed_parent(
+    backend: &StorageBackend,
+    parent: BranchId,
+    child: BranchId,
+    manifest: ChildManifest,
+) -> StorageRuntime<'_> {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+
+    let mut runtime = open_deterministic(backend);
+    runtime
+        .branch(&create_request(parent))
+        .expect("create parent");
+    put_at(&mut runtime, parent, b"inherited", b"one", 10);
+    runtime
+        .enqueue_maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(parent),
+        ))
+        .expect("enqueue flush");
+    runtime.drain_maintenance().expect("drain flush");
+    if matches!(manifest, ChildManifest::Failed) {
+        backend.inject_manifest_publish_fault(child, true);
+    }
+    runtime
+        .branch(&branch_request(
+            child,
+            BranchAction::ForkCurrent { source: parent },
+        ))
+        .expect("a failed child manifest publish does not fail the fork");
+    runtime
+}
+
+#[cfg(all(unix, feature = "localfs"))]
+fn open_deterministic(backend: &StorageBackend) -> StorageRuntime<'_> {
+    StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            ),
+        backend,
+    )
+    .expect("durable open")
+    .into_runtime()
+}
+
+/// #3835: a copy-on-write child whose fork-time manifest publish failed holds
+/// its inherited layers only in memory, so it would recover by rebuilding from
+/// its source, which recovery skips once the source is deleted. Deleting the
+/// source first publishes the child's manifest; the child then keeps what it
+/// inherited across a clean close and across a crash.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_deleting_a_source_first_publishes_a_child_manifest_its_fork_could_not() {
+    for crash in [false, true] {
+        let root = temp_dir_for_api_test("branch-unpublished-child-source-delete");
+        let backend = StorageBackend::local_fs(root.clone());
+        let parent = branch_with(0x6a);
+        let child = branch_with(0x6b);
+        let mut runtime = fork_a_flushed_parent(&backend, parent, child, ChildManifest::Failed);
+        assert!(
+            !table_manifest_path(&root, child).exists(),
+            "the child's layers are recorded nowhere durable"
+        );
+        runtime
+            .branch(&branch_request(parent, BranchAction::Delete))
+            .expect("the delete publishes the child's manifest, then proceeds");
+        assert!(table_manifest_path(&root, child).exists());
+        if crash {
+            drop(runtime);
+        } else {
+            runtime.close().expect("close");
+        }
+
+        let reopened = reopen_after_drop(|| {
+            StorageRuntime::open_with_backend(
+                StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard),
+                &backend,
+            )
+        })
+        .expect("reopen")
+        .into_runtime();
+        assert_eq!(
+            read_value(&reopened, child, b"inherited"),
+            Some(b"one".to_vec()),
+            "crash={crash}: the child keeps what it inherited across the reopen"
+        );
+    }
+}
+
+/// #3835: when the child's manifest still cannot be published, the source's
+/// delete fails with the publish's own error, and the child keeps rebuilding
+/// from its live source.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_source_delete_fails_while_a_child_manifest_still_cannot_publish() {
+    let root = temp_dir_for_api_test("branch-unpublished-child-delete-refused");
+    let backend = StorageBackend::local_fs(root.clone());
+    let parent = branch_with(0x6c);
+    let child = branch_with(0x6d);
+    let mut runtime = fork_a_flushed_parent(&backend, parent, child, ChildManifest::Failed);
+    backend.inject_manifest_publish_fault(child, true);
+    let error = runtime
+        .branch(&branch_request(parent, BranchAction::Delete))
+        .expect_err("the child still depends on its source");
+    assert_ne!(
+        error.code(),
+        "failed_precondition.storage_api.branch_dependent_children",
+        "a failed publish is not a DAG constraint"
+    );
+    assert!(!table_manifest_path(&root, child).exists());
+    runtime.close().expect("close");
+
+    let reopened = open_deterministic(&backend);
+    assert_eq!(
+        read_value(&reopened, child, b"inherited"),
+        Some(b"one".to_vec())
+    );
+}
+
+/// #3835: a publish of the child in flight holds its slot, so the source's
+/// delete refuses as a transient state; once the slot is free the delete
+/// publishes the child's manifest and proceeds.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_source_delete_waits_out_a_child_manifest_publish_in_flight() {
+    let root = temp_dir_for_api_test("branch-unpublished-child-slot-busy");
+    let backend = StorageBackend::local_fs(root.clone());
+    let parent = branch_with(0x72);
+    let child = branch_with(0x73);
+    let runtime = fork_a_flushed_parent(&backend, parent, child, ChildManifest::Failed);
+    let held = runtime
+        .hold_branch_publish_slot_for_test(child)
+        .expect("the child's publish slot is free");
+    let error = runtime
+        .branch(&branch_request(parent, BranchAction::Delete))
+        .expect_err("a publish of the child is in flight");
+    assert_eq!(error.code(), "failed_precondition.storage_api.state");
+    assert!(!table_manifest_path(&root, child).exists());
+
+    drop(held);
+    runtime
+        .branch(&branch_request(parent, BranchAction::Delete))
+        .expect("the slot is free again");
+    assert!(table_manifest_path(&root, child).exists());
+}
+
+/// #3835: a re-fork under the id of a generation whose delete could not
+/// finish (its tombstone publish failed) must not inherit that generation's
+/// confirmed manifest. The fork removed the dead manifest, so the new child's
+/// layers are recorded only once its own publish succeeds.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_refork_over_an_unfinished_delete_does_not_look_recorded() {
+    let root = temp_dir_for_api_test("branch-refork-unfinished-delete");
+    let backend = StorageBackend::local_fs(root.clone());
+    let parent = branch_with(0x70);
+    let child = branch_with(0x71);
+    let mut runtime = fork_a_flushed_parent(&backend, parent, child, ChildManifest::Published);
+    assert!(table_manifest_path(&root, child).exists());
+    backend.inject_branch_catalog_publish_fault(true);
+    runtime
+        .branch(&branch_request(child, BranchAction::Delete))
+        .expect_err("the tombstone publish fails");
+    backend.inject_manifest_publish_fault(child, true);
+    runtime
+        .branch(&BranchRequest::new(
+            child,
+            BranchAction::ForkCurrent { source: parent },
+            Some(BranchGeneration::new(2)),
+        ))
+        .expect("re-fork the name");
+    assert!(!table_manifest_path(&root, child).exists());
+    runtime
+        .branch(&branch_request(parent, BranchAction::Delete))
+        .expect("the delete publishes the new child's manifest first");
+    assert!(table_manifest_path(&root, child).exists());
+    runtime.close().expect("close");
+
+    let reopened = open_deterministic(&backend);
+    assert_eq!(
+        read_value(&reopened, child, b"inherited"),
+        Some(b"one".to_vec())
+    );
+}
+
+/// #3835, the control: a child whose fork-time manifest published is not
+/// published again, so even a publish that would fail now leaves its source
+/// deletable, and the child's manifest is untouched.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_child_with_a_durable_manifest_never_blocks_its_source_delete() {
+    let root = temp_dir_for_api_test("branch-published-child-source-delete");
+    let backend = StorageBackend::local_fs(root.clone());
+    let parent = branch_with(0x6e);
+    let child = branch_with(0x6f);
+    let mut runtime = fork_a_flushed_parent(&backend, parent, child, ChildManifest::Published);
+    let manifest = std::fs::read(table_manifest_path(&root, child)).expect("the child's manifest");
+    backend.inject_manifest_publish_fault(child, true);
+    runtime
+        .branch(&branch_request(parent, BranchAction::Delete))
+        .expect("a durably recorded child keeps its source deletable");
+    assert_eq!(
+        std::fs::read(table_manifest_path(&root, child)).expect("the child's manifest"),
+        manifest,
+        "the delete did not publish the child's manifest again"
+    );
+    runtime.close().expect("close");
+
+    let reopened = open_deterministic(&backend);
+    assert_eq!(
+        read_value(&reopened, child, b"inherited"),
+        Some(b"one".to_vec())
+    );
+}
+
 #[cfg(feature = "localfs")]
 #[test]
 fn fork_parent_deletion_cannot_brick_recovery() {

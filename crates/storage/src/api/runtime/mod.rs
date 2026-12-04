@@ -3711,6 +3711,22 @@ impl<'a> StorageRuntime<'a> {
         }
     }
 
+    /// #3835: hold a branch's table-manifest publish slot, as a background
+    /// persist in flight does, until the returned guard drops. `None` outside a
+    /// durable runtime, or when the slot is already held.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn hold_branch_publish_slot_for_test(
+        &self,
+        branch_id: BranchId,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        match &self.inner {
+            StorageRuntimeInner::DurableOwned(slot) => {
+                slot.lock().hold_branch_publish_slot_for_test(branch_id)
+            }
+            StorageRuntimeInner::Cache(_) | StorageRuntimeInner::Closed => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn flush_default_branch_for_test(&mut self) -> StorageApiResult<()> {
         self.flush_branch_for_test(DEFAULT_BRANCH_ID)

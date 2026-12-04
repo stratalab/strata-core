@@ -216,6 +216,23 @@ impl LifecycleDurableTableCatalog {
             .collect()
     }
 
+    /// #3835: whether a manifest of the branch has been durably confirmed, in
+    /// this session or by the recovery that opened it.
+    pub(crate) fn has_confirmed_manifest(&self, branch_id: BranchId) -> bool {
+        self.confirmed_frontiers.contains_key(branch_id.as_bytes())
+    }
+
+    /// #3835: forgets the branch's confirmed manifest once that manifest is
+    /// durably gone: a fork removing a dead generation's manifest under the id
+    /// it reuses. The dead generation's entry outlives its delete when the
+    /// delete could not finish (`clear_branch_frontier` runs only after its
+    /// publishes), and would make the new child look durably recorded. Pending
+    /// publications stay: a dead generation's persist still in flight (#3836)
+    /// may yet write the objects they name.
+    pub(crate) fn forget_confirmed_manifest(&mut self, branch_id: BranchId) {
+        self.confirmed_frontiers.remove(branch_id.as_bytes());
+    }
+
     /// Drops both frontier sets for a deleted branch. Safe only once the branch tombstone is
     /// durable: recovery then ignores the branch's table manifest, so nothing recovery-relevant
     /// references the objects and normal reachability governs their reclaim.
