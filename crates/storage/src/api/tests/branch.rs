@@ -4203,3 +4203,73 @@ fn test_an_eager_fork_over_the_artifact_budget_falls_back_without_degrading() {
         );
     }
 }
+
+/// #3845: the fork-table objects under a branch's own level-0 directory.
+#[cfg(feature = "localfs")]
+fn fork_table_objects(
+    root: &std::path::Path,
+    branch_id: BranchId,
+) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(root.join(format!("tables/{branch_id}/l0000")))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("fork-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #3845: a fork table is named by its child's generation, so a fork into a
+/// re-created branch id writes its own object instead of adopting the dead
+/// generation's, which the table-object sweep may be reclaiming.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_refork_of_a_deleted_name_writes_its_own_fork_table() {
+    let root = temp_dir_for_api_test("refork-own-fork-table");
+    let backend = StorageBackend::local_fs(root.clone());
+    let child = branch_with(0x75);
+    let mut runtime = StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            ),
+        &backend,
+    )
+    .expect("durable open")
+    .into_runtime();
+    put_at(&mut runtime, branch(), b"unsealed", b"v", 10);
+    runtime
+        .branch(&branch_request(
+            child,
+            BranchAction::ForkCurrent { source: branch() },
+        ))
+        .expect("fork generation 1");
+    let first = fork_table_objects(&root, child);
+    assert_eq!(
+        first.len(),
+        1,
+        "the fork wrote its unsealed rows: {first:?}"
+    );
+    runtime
+        .branch(&branch_request(child, BranchAction::Delete))
+        .expect("delete generation 1");
+    runtime
+        .branch(&BranchRequest::new(
+            child,
+            BranchAction::ForkCurrent { source: branch() },
+            Some(BranchGeneration::new(2)),
+        ))
+        .expect("fork generation 2");
+    let second = fork_table_objects(&root, child);
+    assert_eq!(
+        second.difference(&first).count(),
+        1,
+        "generation 2 wrote its own fork table: {first:?} then {second:?}"
+    );
+    assert_eq!(
+        read_value(&runtime, child, b"unsealed"),
+        Some(b"v".to_vec())
+    );
+}

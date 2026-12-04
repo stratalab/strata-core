@@ -1450,6 +1450,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     data_block_bytes,
                     compression,
                     child,
+                    destination_generation,
                     fork_version,
                     &rows,
                     published_tables,
@@ -1508,6 +1509,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                     data_block_bytes,
                     compression,
                     child,
+                    destination_generation,
                     fork_version,
                     &rows,
                     published_tables,
@@ -3924,28 +3926,32 @@ pub(crate) fn combine_non_seeded_checkpoint_rows(
 /// published-but-unreferenced object mid-fork; if the fork fails after the
 /// publish, the object is unreachable and the sweep reclaims it. The
 /// identity is content-derived: a replayed fork with identical rows
-/// idempotently loads the existing object.
+/// idempotently loads the existing object. It also names the child's
+/// generation (#3845): a fork into a re-created branch id must never adopt
+/// the dead generation's object, which the sweep may be reclaiming.
 fn build_and_publish_fork_table(
     services: &crate::lifecycle::LifecycleDurableLocalServices<'_>,
     budget: &crate::lifecycle::StorageBudgetLedger,
     data_block_bytes: Option<u32>,
     compression: crate::format::TableCompression,
     child: BranchId,
+    generation: CommitBranchGeneration,
     fork_version: CommitVersion,
     rows: &[crate::row::StorageRow],
     published: &mut Vec<(
         crate::table::TableIdentity,
         crate::service::TableObjectFacts,
     )>,
-) -> LifecycleResult<Option<crate::branch::read::BranchOwnedTable>> {
+) -> Result<Option<crate::branch::read::BranchOwnedTable>, LifecycleError> {
     use crate::lifecycle::flush::{branch_owned_table, publish_or_load_existing};
 
     if rows.is_empty() {
         return Ok(None);
     }
     let identity = crate::table::TableIdentity::new(format!(
-        "fork-{}-{}-{}-{:016x}",
+        "fork-{}-g{}-{}-{}-{:016x}",
         child,
+        generation.get(),
         fork_version.as_u64(),
         rows.len(),
         fork_rows_span_digest(rows),
