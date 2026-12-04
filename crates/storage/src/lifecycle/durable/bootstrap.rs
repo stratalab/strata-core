@@ -1629,6 +1629,10 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             ) {
                 self.record_recovery_health(Some(&health));
             }
+        } else {
+            // #3835: whatever the id's confirmed manifest was, it is gone now,
+            // and the new child's layers are recorded only by its own publish.
+            self.table_catalog.forget_confirmed_manifest(child);
         }
     }
 
@@ -1645,6 +1649,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         // consult this — see the helper's doc).
         self.branch_catalog
             .require_no_recovery_dependent_children(branch_id)?;
+        self.record_unrecorded_child_layers(branch_id)?;
         let outcome = self
             .branch_catalog
             .delete_branch(branch_id, generation_guard, deleted_at)?;
@@ -1719,6 +1724,66 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             // Best-effort, as above.
             let _ = self.services.table_manifest().remove_manifest(branch_id);
         }
+    }
+
+    /// #3835: a copy-on-write child of `source` whose inherited layers no
+    /// durable manifest records (its fork-time manifest publish failed) would
+    /// recover by rebuilding from `source`, and recovery skips a Deleted
+    /// source, so deleting it would lose every row the child inherited. Before
+    /// the delete, publish each such child's manifest, holding the child's
+    /// publish slot (DUR-008). A busy slot, a publish of the child in flight,
+    /// refuses the delete as a transient state; a failed publish fails it with
+    /// its own error. Either way a retry may succeed, and deleting or
+    /// materializing the child also clears the dependency.
+    fn record_unrecorded_child_layers(&mut self, source: BranchId) -> Result<(), LifecycleError> {
+        let unrecorded: Vec<BranchId> = self
+            .branch_catalog
+            .list_branches(false)
+            .into_iter()
+            .filter(|child| {
+                child
+                    .parent()
+                    .is_some_and(|parent| parent.source_branch_id() == source)
+            })
+            .map(crate::lifecycle::LifecycleBranchDescriptor::branch_id)
+            .filter(|&child| {
+                !self.table_catalog.has_confirmed_manifest(child)
+                    && self
+                        .branch_catalog
+                        .branch_state(child)
+                        .is_ok_and(|state| !state.inherited_layers().is_empty())
+            })
+            .collect();
+        for child in unrecorded {
+            let Some(_publish_guard) = self.try_acquire_branch_publish_guard(child) else {
+                return Err(LifecycleError::BranchNotWritable {
+                    branch_id: source,
+                    state: "a fork child's table manifest publish is in flight",
+                });
+            };
+            let state = self
+                .branch_catalog
+                .branch_state(child)
+                .map_err(branch_error)?;
+            crate::lifecycle::table_manifest::publish_table_manifest_for_branch_with_budget(
+                state,
+                self.services.table_manifest(),
+                &mut self.table_catalog,
+                Some(&self.budget),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// #3835 test seam: claim `branch_id`'s publish slot, as a background
+    /// persist in flight holds it, until the returned guard drops.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn hold_branch_publish_slot_for_test(
+        &mut self,
+        branch_id: BranchId,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        self.try_acquire_branch_publish_guard(branch_id)
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send>)
     }
 
     /// Publish a fresh `BranchCatalogManifest` reflecting the current
@@ -4142,8 +4207,9 @@ fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> Li
             }
             // #2820: a deleted source proves no live child depended on it —
             // `delete_branch` refuses while any layer-less child has
-            // non-empty fork-visible rows, so reaching a Deleted source here
-            // means this child re-materializes nothing. Skipping is the
+            // non-empty fork-visible rows, and (#3835) first publishes the
+            // manifest of a layered child that has none, so reaching a
+            // Deleted source here means this child re-materializes nothing. Skipping is the
             // recovery-side half of that invariant; dereferencing (the old
             // behavior) permanently bricked the reopen.
             if branch_catalog

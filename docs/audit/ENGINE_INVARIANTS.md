@@ -313,8 +313,9 @@ the tombstone and the removal, and databases deleted before the fix.
 
 A live branch names whatever it shares with a deleted one in its own manifest's inherited
 layers (COW-005, DUR-008's layered exemption), and within a session the in-memory pins cover a
-reference not yet published. Across a reopen, a copy-on-write child whose fork-time manifest
-publish failed has no such record. That loss predates #3834 and is tracked as #3835.
+reference not yet published. A copy-on-write child whose fork-time manifest publish failed
+has no such record until its source's delete publishes it (#3835, DUR-008), and the delete
+fails rather than proceed without it.
 
 **Audit**: Find `LifecycleTableObjectRetentionOutcome::new`
 (`lifecycle/table_reachability.rs`) and the all-branch pin collection
@@ -392,7 +393,9 @@ manifest is NOT proof a layer-less child's rows are covered: the rebuild's rows 
 memtable, unlogged and fenced out of checkpoints, and a manifest published before they flush
 omits them, so the rebuild must not be skipped for a child that has one. A Deleted source is skipped
 by the rebuild — sound ONLY because DUR-008 refuses deleting a source while a layer-less
-child depends on it (this is a hard invariant pair, not a warning-with-data-loss).
+child depends on it (this is a hard invariant pair, not a warning-with-data-loss), and
+because the delete first records the manifest of a layered child whose fork-time manifest
+publish failed, which would otherwise recover layer-less (#3835).
 
 **Audit**: Find `recover_per_branch_table_manifests` and the rebuild loop
 (`lifecycle/durable/bootstrap.rs`). Verify manifest recovery completes before any rebuild,
@@ -1999,12 +2002,32 @@ inherited-layer manifests) and empty forks keep their parent deletable. Cache mo
 recovery) and WAL replay (history re-application) are exempt. The recovery rebuild skips
 Deleted sources — sound only because of this refusal.
 
+A layered child's layers are durable only once a manifest records them (#3835). A
+copy-on-write child whose fork-time manifest publish failed holds its layers in memory only,
+recovers through the rebuild, and so depends on its source like a layer-less child, although
+its in-memory state looks layered. Before the durable delete, every live child of the source
+that has inherited layers but no durably confirmed manifest (`has_confirmed_manifest`, the table
+catalog's confirmed frontier, set by a confirmed publish or by recovery) gets its manifest
+published, holding the child's publish slot (`record_unrecorded_child_layers`).
+- A busy slot (a publish of the child in flight) refuses the delete as a transient state
+  (`BranchNotWritable`).
+- A failed publish fails the delete with its own error.
+
+Neither is the permanent DAG constraint `BranchHasRecoveryDependentChildren` names: a retry
+may succeed. The signal is exact only for the id's current generation, so a fork that removes
+a dead generation's manifest also forgets that generation's confirmed entry
+(`forget_confirmed_manifest`). Otherwise a delete that could not finish would leave an entry
+that makes the re-forked child look recorded.
+
 The layered exemption's premise — a layered child IS durably manifest-covered — is
-enforced at fork time (#2855): the durable runtime's COW eligibility requires every
+enforced in two places:
+- **At fork time (#2855)**, for the tables: the durable runtime's COW eligibility requires every
 in-fork sealed table to be durably cataloged (`ForkSealedTableDurability`), so a child
 layer never references a volatile table (whose manifest publish is guaranteed to fail
 best-effort, leaving a child that LOOKS layered without durable coverage). Volatile
 sources take the eager path, whose layer-less child this refusal protects.
+- **At the source's delete (#3835, above)**, for the manifest: the fork-time manifest publish
+  is itself best-effort.
 
 #3795 (D1): an eager child is durable from the fork. Its copied rows are written as cataloged
 tables and its manifest is published after the catalog names it. Every fork first removes any
@@ -2037,6 +2060,13 @@ child's tables fails on the duplicate (drain error or failure-ring entry).
 durable delete only; `branch_delete_refused_while_layerless_fork_children_live`,
 `branch_delete_of_layered_fork_source_stays_allowed`,
 `fork_parent_deletion_cannot_brick_recovery` (api tests) pin all three directions;
+`record_unrecorded_child_layers` (called from the durable delete) and
+`forget_confirmed_manifest` (the fork's stale-manifest removal) implement #3835, pinned by
+`test_deleting_a_source_first_publishes_a_child_manifest_its_fork_could_not`,
+`test_a_source_delete_fails_while_a_child_manifest_still_cannot_publish`,
+`test_a_source_delete_waits_out_a_child_manifest_publish_in_flight`,
+`test_a_refork_over_an_unfinished_delete_does_not_look_recorded` and the control
+`test_a_child_with_a_durable_manifest_never_blocks_its_source_delete` (api tests);
 `branch_dag_model` (engine, cache) pins the cache exemption. The durability gate:
 `in_fork_sealed_durable` in `fork_at_retained_version_with_unsealed_builder` with the
 table-catalog predicate passed by both durable fork wrappers (`bootstrap.rs`);
