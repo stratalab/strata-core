@@ -135,7 +135,14 @@ A probe mismatch is a finding, not an abort: the trajectory continues, and
 the finding's signature names the probe, the branch's origin and the refusal
 code. `whole_db/recovery_pins.rs` holds:
 - the ignored sweep (`recovery_smoke_sweep`, knobs `STRATA_SMOKE_*`;
-  `STRATA_SIM_TRACE` prints every action);
+  `STRATA_SIM_TRACE` prints every action). By default it is a bug hunt that
+  only prints. With `STRATA_SMOKE_GATE` set it is the nightly gate (#3857,
+  `storage-soak-lanes` in `nightly.yml`). The gate fails on any finding class
+  or aborted trajectory not on `KNOWN_GAPS`, or a profile whose probes never
+  passed. A known gap names a profile, a finding class or a typed abort class
+  (`SimAbort`; a panic is never one) and its open issue. It holds the
+  trajectory of a gate-7 pin, so the fix that flips the pin also removes the
+  entry. A failure prints the command that replays its first seed;
 - two clean-seed controls;
 - one `pin_<issue>_*` per open recovery issue, asserting its signature class
   at one seed.
