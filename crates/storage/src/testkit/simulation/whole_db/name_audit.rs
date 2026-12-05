@@ -35,6 +35,8 @@ pub(crate) enum NameAuditFinding {
     SizeMismatch,
     /// A table manifest remains for a branch the catalog marks deleted.
     DeletedBranchManifest,
+    /// A live manifest names an object the sweep has staged for deletion.
+    StagedNameReferenced,
     /// After a clean close, a table object that no live manifest names.
     LeakedObject,
     /// A build adopted an existing object whose bytes differ from the bytes
@@ -46,11 +48,16 @@ pub(crate) enum NameAuditFinding {
 pub(super) type NameAuditFailure = (NameAuditFinding, String);
 
 /// Audit the store at `root`; returns how many distinct table objects the
-/// live manifests name, for non-vacuity. With `leak_check`, every table
-/// object on disk must also be named by a live manifest: the clean-close
-/// direction, which holds only once reclaim has run to its fixed point with
-/// nothing deferred.
-pub(super) fn audit_names(root: &Path, leak_check: bool) -> Result<usize, NameAuditFailure> {
+/// live manifests name, for non-vacuity. `staged` is the runtime's sweep
+/// registry: no live manifest may name one of those (NAME-002). With
+/// `leak_check`, every table object on disk must also be named by a live
+/// manifest: the clean-close direction, which holds only once reclaim has run
+/// to its fixed point with nothing deferred.
+pub(super) fn audit_names(
+    root: &Path,
+    leak_check: bool,
+    staged: &[ObjectName],
+) -> Result<usize, NameAuditFailure> {
     let deleted = deleted_branches(root)?;
     let mut manifests = Vec::new();
     let mut data_objects = Vec::new();
@@ -104,6 +111,12 @@ pub(super) fn audit_names(root: &Path, leak_check: bool) -> Result<usize, NameAu
             }
             named.insert(object);
         }
+    }
+    if let Some(object) = staged.iter().find(|object| named.contains(*object)) {
+        return Err((
+            NameAuditFinding::StagedNameReferenced,
+            format!("a live manifest names {object}, which the sweep has staged (NAME-002)"),
+        ));
     }
     if leak_check {
         if let Some(leaked) = data_objects.iter().find(|object| !named.contains(*object)) {
@@ -254,10 +267,11 @@ mod tests {
     };
     use crate::layout::{ObjectLayout, TableObjectClassification};
     use crate::lifecycle::deleted_manifest_removal_seam;
+    use crate::object::ObjectName;
     use crate::testkit::recovery_oracle::workload::{generate_workload, to_commit_mutation};
 
     fn finding(root: &Path, leak_check: bool) -> Option<NameAuditFinding> {
-        audit_names(root, leak_check)
+        audit_names(root, leak_check, &[])
             .err()
             .map(|(finding, _)| finding)
     }
@@ -317,7 +331,7 @@ mod tests {
             .expect("open")
             .into_runtime();
         populate(&mut runtime, pool_branch(1));
-        let named = audit_names(dir.path(), false).expect("a live branch's manifest passes");
+        let named = audit_names(dir.path(), false, &[]).expect("a live branch's manifest passes");
         assert!(
             named > 0,
             "the flush published no table, so the audit judged nothing"
@@ -405,6 +419,45 @@ mod tests {
 
         std::fs::remove_file(&named_path).expect("remove");
         assert_eq!(finding(root, false), Some(NameAuditFinding::MissingObject));
+    }
+
+    /// NAME-002's check fires: a name a live manifest references, reported
+    /// as staged by the sweep registry, fails the audit; a staged name no
+    /// manifest references passes it.
+    #[test]
+    fn sabotage_staged_name_referenced_is_caught() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        {
+            let backend = StorageBackend::local_fs(root.to_path_buf());
+            let mut runtime = StorageRuntime::open_with_backend(inline_options(), &backend)
+                .expect("open")
+                .into_runtime();
+            populate(&mut runtime, pool_branch(1));
+        }
+        let named = table_files(root)
+            .expect("list")
+            .into_iter()
+            .find(|name| {
+                matches!(
+                    ObjectLayout::classify_table_object(name),
+                    Ok(Some(TableObjectClassification::Data { .. }))
+                )
+            })
+            .expect("a table object");
+        let unnamed = ObjectName::new("tables/stray/l0000/unnamed").expect("name");
+        assert_eq!(
+            audit_names(root, false, &[unnamed])
+                .err()
+                .map(|(finding, _)| finding),
+            None
+        );
+        assert_eq!(
+            audit_names(root, false, &[named])
+                .err()
+                .map(|(finding, _)| finding),
+            Some(NameAuditFinding::StagedNameReferenced)
+        );
     }
 
     /// The simulator runs the audit after every step: with the #3834

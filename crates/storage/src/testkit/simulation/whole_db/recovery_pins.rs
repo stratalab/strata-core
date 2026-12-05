@@ -14,7 +14,7 @@ use super::{run_whole_db_sim_with, SimProfile, WholeDbFacts};
 use crate::testkit::TestkitError;
 
 /// The probe profiles, by name: the sweep runs every one, and pins name theirs.
-const PROFILES: [(&str, SimProfile); 4] = [
+const PROFILES: [(&str, SimProfile); 6] = [
     ("classic+probes", SimProfile::CLASSIC.with_probes()),
     (
         "classic+probes+system",
@@ -25,6 +25,12 @@ const PROFILES: [(&str, SimProfile); 4] = [
         "pruning+system",
         SimProfile::pruning(2).with_system_branch(),
     ),
+    // #3856: sweeps held between their phases while other actions run.
+    (
+        "classic+probes+held",
+        SimProfile::CLASSIC.with_probes().with_held_sweeps(),
+    ),
+    ("pruning+held", SimProfile::pruning(2).with_held_sweeps()),
 ];
 
 fn profile(name: &str) -> SimProfile {
@@ -312,4 +318,21 @@ fn an_eager_fork_child_keeps_its_versions_across_a_reopen() {
 #[test]
 fn an_eager_fork_child_keeps_a_row_its_source_pruned() {
     assert_clean("pruning", 116);
+}
+
+/// Gate-7 pin (#3818, the same-creation-point case). `pool-b3` forks from
+/// `default` at v1, and `pool-b2` forks from `pool-b3`. `pool-b3` is then
+/// deleted and re-created as a fork of `default` at v4, with no commit in
+/// between, so both generations share a creation point and #3766's fence
+/// passes. After the crash, `pool-b2`'s parent link resolves to the new
+/// generation, and a read at v2, which only the new generation inherited,
+/// answers instead of refusing. Reached by the held-sweep grammar's
+/// `fork_retry` (#3856). The fix flips this pin.
+#[test]
+fn pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child() {
+    let facts = run("pruning+held", 104).expect("the trajectory completes");
+    assert_eq!(
+        classes(&facts),
+        BTreeSet::from(["version.answered_off_timeline[fork_current+reopened]".to_owned()])
+    );
 }

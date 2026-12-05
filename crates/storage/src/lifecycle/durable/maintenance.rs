@@ -4282,8 +4282,8 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
     }
 
     /// #3823 test seam: the names a held sweep stage is deleting, so tests can
-    /// check a stage's premise before racing it.
-    #[cfg(test)]
+    /// check a stage's premise before racing it (and #3856's simulator audit).
+    #[cfg(any(test, all(feature = "fault-injection", feature = "localfs")))]
     pub(crate) fn sweep_staged_table_outputs(&self) -> &super::inflight::InFlightTableOutputs {
         &self.sweep_staged_names
     }

@@ -42,6 +42,8 @@ mod outcome;
 mod read;
 mod result;
 mod runtime;
+#[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+pub(crate) use runtime::HeldSweepPhase;
 
 pub use atoms::{BranchGeneration, ReadLimit, ScanRange, StorageKey, StorageSpaceId, StorageValue};
 pub use backend::StorageBackend;

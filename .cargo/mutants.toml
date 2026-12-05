@@ -346,4 +346,13 @@ exclude_re = [
     # the same. `>` (skipping tables that do hold commits above the floor) is
     # killed by `branch_read_view_own_commit_timestamps_above_keep_only_commits_above_the_floor`.
     "replace <= with (<|==) in BranchReadView::own_commit_timestamps_above",
+    # #3856's held-sweep test seam (`api/runtime/held_sweep.rs`, compiled only
+    # under `test` or `fault-injection` with `localfs`). `StorageRuntime`
+    # derives `Debug`, so the held sweep it carries needs a `Debug` impl, and
+    # the stage payloads it wraps have none to derive from (they hold the
+    # quarantine service and the in-flight output guards). The impl only names
+    # the phase; no test or behavior reads a runtime's `Debug` output, so
+    # stubbing it is unobservable. The seam's behavior is checked by the
+    # held-sweep simulator tests (`held_sweeps_reach_a_fork_into_a_staged_id`).
+    "replace <impl std::fmt::Debug for HeldTableObjectSweep>::fmt -> std::fmt::Result with Ok\\(Default::default\\(\\)\\)",
 ]
