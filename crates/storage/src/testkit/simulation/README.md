@@ -140,6 +140,28 @@ code. `whole_db/recovery_pins.rs` holds:
 - one `pin_<issue>_*` per open recovery issue, asserting its signature class
   at one seed.
 
+## The durable-name audit (#3856)
+
+The footprint audit asks the runtime, and the runtime counts unreferenced
+table objects through the reclaim mark. When the mark keeps an object it
+should not, the footprint agrees: #3834 left every deleted branch's manifest
+on disk, and the footprint read zero. `whole_db/name_audit.rs` reads the
+store directory itself, decodes the branch catalog and every table manifest,
+and never calls the mark. After every step, every reopen and every clean
+close it checks the NAME rules of `docs/audit/ENGINE_INVARIANTS.md`:
+- no table manifest remains for a branch the catalog marks deleted (NAME-006);
+- every table object a live manifest names, owned or inherited, is on disk at
+  the size the manifest records (NAME-001, the loss side);
+- after a clean close with nothing deferred, every table object on disk is
+  named by a live manifest (the leak side).
+
+The adoption tripwire (`lifecycle::adoption_tripwire`) rides with it. The
+simulator arms it on its own thread; each adoption by
+`publish_or_load_existing` then reads the object back, and an adopted object
+whose bytes differ from the ones built aborts the trajectory. A failure is
+`SimAbort::NameAudit`. The sabotage twins plant #3834 and missing, resized and
+leaked objects; the #3834 twin also shows the footprint audit missing it.
+
 ## 4.12 — elle history checking
 
 **4.12a (landed): single-session lineage/temporal histories** — `history.rs`.

@@ -144,6 +144,8 @@ pub(crate) use config::{
     LifecycleConfig, LifecycleLossyRecoveryPolicy, LifecycleMaintenanceSchedulingPolicy,
     LifecycleWalGrowthPolicy, LifecycleWriteThrottlePolicy, StorageVersionRetentionPolicy,
 };
+#[cfg(all(test, feature = "localfs", not(target_arch = "wasm32")))]
+pub(crate) use durable::deleted_manifest_removal_seam;
 #[allow(
     unused_imports,
     reason = "durable lifecycle assembly exports define the local surface for recovery slices"
@@ -174,6 +176,15 @@ pub(crate) use facts::{
     ModeLifecyclePolicy, QuarantineStage, RecoveryStrictness, RetentionDecision, StorageMode,
     StorageOpenPlan,
 };
+#[cfg(any(
+    test,
+    all(
+        feature = "fault-injection",
+        feature = "localfs",
+        not(target_arch = "wasm32")
+    )
+))]
+pub(crate) use flush::adoption_tripwire;
 #[allow(
     unused_imports,
     reason = "flush maintenance exports define the local surface for later slices"
