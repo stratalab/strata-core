@@ -11,7 +11,7 @@
 > **Maintenance**: Update when the *architecture* changes, not when code is refactored.
 > If a new compaction strategy is added, add invariants for it. If a function is renamed, do nothing.
 >
-> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (21) = 95 entries, 94 active
+> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (21), NAME (6) = 101 entries, 100 active
 >
 > **2026-08-19 V1 refresh**: a four-way audit of every entry against the post-promotion codebase
 > re-anchored the pre-V1 families (LSM/CMP/COW/MVCC/ACID/ARCH/SCALE) to V1 mechanisms, retired
@@ -292,7 +292,7 @@ become quarantine candidates. There is no "untracked = free to delete" class —
 either proven unreachable or it is retained. (The pre-V1 `SegmentRefRegistry`/refcount model
 is gone; its names are a forbidden-string guard in the retention tests.)
 
-**Dead manifests (#3834).** The union reads every table manifest on disk
+**Dead manifests (#3834, NAME-006).** The union reads every table manifest on disk
 (`load_all_current`), so the set of manifests on disk must be the set recovery honours. A
 manifest recovery skips as dead would otherwise keep its tables live forever. Two kinds exist:
 a Deleted branch's manifest, and a re-created parentless branch's predecessor's manifest
@@ -2324,6 +2324,9 @@ Verify the pin still asserts exactly two and the fault-injection CI lane runs it
 
 ### DUR-016: An adopted publish output raced by the sweep defers, never fails
 
+This entry is the mechanism. The rules it serves, and where they do not yet hold, are
+NAME-001 to NAME-003.
+
 Flush and rewrite builds publish outputs under content-deterministic ids and ADOPT an
 existing id (idempotent-retry dedupe). An adopted object may be an orphan of an abandoned
 attempt — legitimate garbage a concurrent table-object sweep is entitled to delete at any
@@ -2337,8 +2340,10 @@ object (#3382 — exact-bytes, reader reopen, cache warm, row verify). Fail-clos
 for everything else: a FRESH output's read failure (its name is sweep-pinned by the
 in-flight registry, so it cannot legally vanish) and an adopted object that still EXISTS
 with conflicting bytes (a content conflict on a content-deterministic id is corruption).
-That last arm is sound only because rewrite output ids are CONTENT-COMPLETE (#3469):
-the id hash folds every input that decides the output's bytes — source table ids, the
+That last arm is sound only because compaction output ids are CONTENT-COMPLETE (#3469).
+Materialization output ids are positional (`{prefix}-layer-{i}-table-{n}`) and are not;
+whether two different contents can reach one materialization id is unchecked (NAME-001).
+For compaction, the id hash folds every input that decides the output's bytes — source table ids, the
 compaction and builder configs (split target, output bound, block size, rows per block,
 codec, filter frame), the grandparent cut hints, the row policy with the proof floors it
 reads (version/timestamp floor, TTL cutoff, max versions, proof branch), and the
@@ -2714,7 +2719,7 @@ of any reclaim family must fail the ratchet or the simulation, never only a unit
 The close's slot wait (#3747) relies on two rules. Every publish-slot claim happens
 under the runtime lock, which is what lets slots found free under that lock stay free
 for the whole close. And every holder except the off-lock manifest persist releases
-its slot within the same lock hold. A third rule (#3836) keeps manifests from
+its slot within the same lock hold. A third rule (#3836, NAME-005) keeps manifests from
 overwriting each other: every writer or remover of a branch's table manifest holds
 that branch's slot. The off-lock persist writes by branch id, so an unslotted writer
 can land under it, or the persist over it.
@@ -2962,11 +2967,231 @@ same kind of version below a floor both sides record),
 `test_pruning_does_not_stall_the_flush_watermark`, `publish_proof_retained_floor_truth_table`
 and `table_manifest_flush_proof_needs_no_row_below_the_retained_floor`.
 
+---
+
+## NAME — Durable Name Invariants
+
+A durable name must be claimed by one writer. Two kinds of name are durable:
+
+- **Table object names** (`tables/<branch>/<level>/<table_id>`). Objects are immutable once
+  published (LSM-007), but the NAME can be produced again by a retry, by an orphan of an
+  abandoned attempt, or by a deleted generation of the same branch id.
+- **Per-branch records**, which are mutable and keyed by branch id. A branch id outlives its
+  generations: a delete followed by a create, or a fork into the same id, reuses the key.
+
+This family was added in 2026-12 (#3855) after ten bugs shared that cause: #3805, #3818,
+#3823, #3834, #3836, #3837, #3845, #3848, #3851, #3852. Each was fixed at one call site, and
+the next review found another site without the check. These entries state the rules once, so
+an audit checks each rule everywhere instead of the site that last broke it. Each entry says
+whether it holds today and, if not, which open issue breaks it.
+
+NAME-001 to NAME-003 become true by construction once every table object is named per
+attempt (#3858): no two attempts then share a name, so nothing is adopted. For the table
+manifest, NAME-004 to NAME-006 hold once manifests record their generation and the publish
+phase checks it (closing #3837), and every manifest writer claims the publish slot (#3848).
+The parent link stays open (#3818, partly #3860). The mechanisms in use until then are
+DUR-016 (adoption and the sweep), DUR-019 (publish slots) and COW-001 (dead manifests).
+
+### NAME-001: A table object name always holds the same bytes
+
+Two attempts that produce one table object name must produce the same bytes. An attempt that
+finds its name already taken may adopt the existing object only if that object's bytes equal
+the bytes it built. Facts derived from the new build must never be attached to someone else's
+bytes.
+
+**Status: VIOLATED for flush and fork (#3852).**
+- **Compaction and materialization: holds.** They adopt through
+  `publish_or_load_rewrite_output`, which compares the existing object with the built bytes
+  (`require_exact_bytes`) and fails closed on a mismatch.
+  - Compaction ids are content-complete (DUR-016, #3469).
+  - Materialization ids are positional (`{prefix}-layer-{i}-table-{n}`), and the prefix names
+    no generation of the child. A mismatch there fails closed rather than adopting. Whether
+    two different contents can reach one materialization name is unchecked.
+- **Flush and fork: violated.** They adopt through `publish_or_load_existing` on
+  `PreconditionFailed` with no byte check, and take the object's facts from the new build
+  (`TableObjectService::facts_for_table`). Their ids omit the builder config (block size,
+  compression). So a retry after a reopen with a different block size adopts bytes that do
+  not match its facts. The reader's fact check usually catches the mismatch: a flush or a
+  hybrid fork then fails closed, and keeps failing until the sweep reclaims the orphan. An
+  eager fork keeps its rows in memory instead.
+
+**Audit**: Find every production caller of the table object service's `publish_create` and
+`publish_create_prevalidated` (today: `publish_or_load_existing` in `lifecycle/flush.rs` and
+`publish_or_load_rewrite_output` in `lifecycle/rewrite_publication.rs`). In each
+`PreconditionFailed` arm, verify that one of these holds:
+- the existing bytes are compared with the built bytes before any build-derived fact is
+  attached to the object; or
+- the name folds in every input that decides the bytes.
+
+Tests: `adopted_rewrite_output_with_conflicting_bytes_still_fails_closed` and
+`compaction_output_identity_covers_every_byte_affecting_compactor_input`. No test covers
+flush or fork (#3852).
+
+### NAME-002: A name the sweep has staged is untouchable until the sweep forgets it
+
+The sweep stages a table object name for deletion, deletes it, and then forgets it
+(`forget_swept_table_objects`). Over that whole span, nothing may publish the name, adopt it,
+or install a reference to it. Two things go wrong otherwise:
+- the sweep deletes an object that a manifest or the table catalog names (#3823, #3845);
+- the fold-back forgets an object that was just published again (#3619).
+
+A name this attempt reserved before any mark staged it is safe: DUR-016's in-flight pin keeps
+every later mark from staging it. The danger is a name that existed before the attempt, such
+as an orphan the sweep has already staged. The attempt can then go wrong in two ways:
+- it adopts the object while the stage is deleting it;
+- the stage has already deleted it, and the attempt publishes the name afresh just before the
+  fold-back forgets it.
+
+**Status: VIOLATED for foreground flushes (#3851).** Two sites check `sweep_staged_names`:
+- `verify_output_objects_not_swept`, at the install of background flush and rewrite outputs
+  (#2553);
+- `require_fork_table_not_swept`, before every fork table build and publish (#3823).
+
+`adopted_output_swept` (#3382) is not a staged-name check. After a read of an adopted object
+fails, it probes whether the object is gone, and turns that into the deferred race.
+
+The foreground flush paths have no staged-name check, only that probe. That is
+`flush_durable_branch_with_budget` as reached from `flush_frozen_unadmitted`,
+`DurableFlushMaintenanceRunner` and the close drain. A foreground flush can adopt a staged
+orphan that is still present and install it. The open's replay drain is also a foreground
+flush; no sweep runs during an open. DUR-016 holds the lock-ordering these checks rest on.
+
+**Audit**: List every path that publishes or adopts a table object (NAME-003) and every path
+that installs a reference to one: a table manifest, the table catalog, or branch state. For
+each, find one of these:
+- a check against `sweep_staged_names`, made under the runtime lock in the same hold as the
+  install; or
+- a proof that no stage held the name when the attempt reserved it in the in-flight
+  registry, so no later mark can stage it (DUR-016).
+
+Tests: `background_build_sweep_race_defers_instead_of_recording_failure`,
+`adopted_flush_output_vanishing_mid_build_is_a_sweep_race_not_a_failure`,
+`test_a_retried_fork_waits_out_a_sweep_deleting_its_table` and
+`test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`.
+
+### NAME-003: One function creates or adopts a table object name
+
+Every table object is created or adopted through one function, and that function applies
+NAME-001 and NAME-002. A second path is where the checks go missing: the ten bugs above came
+from paths that each had a different subset.
+
+**Status: VIOLATED.** There are two functions, with four call sites and three different sets
+of checks:
+- `publish_or_load_existing` serves both flush prepare paths (`lifecycle/flush.rs`) and
+  `build_and_publish_fork_table` (`lifecycle/durable/bootstrap.rs`);
+- `publish_or_load_rewrite_output` serves compaction and materialization
+  (`lifecycle/rewrite_publication.rs`).
+
+Per-attempt names (#3858) give every attempt its own name, from one allocator.
+
+**Audit**: Grep production code (excluding tests and testkit) for calls to the table object
+service's `publish_create` and `publish_create_prevalidated`. There must be exactly one
+caller, and it must enforce NAME-001 and NAME-002. A new table-producing feature (a new
+rewrite kind, an import path) must go through it.
+
+### NAME-004: A per-branch record names the generation it belongs to
+
+A record keyed by branch id carries the generation of the branch that wrote it. A reader that
+finds another generation's record treats it as absent. The key alone cannot tell a dead
+generation's record from the live one's.
+
+The records in scope are:
+- every mutable object family `ObjectLayout` keys by branch id: today the table manifest
+  (`tables/<branch>/manifest`) and the quarantine area (`quarantine/<branch>/`). Table
+  objects are keyed by branch too, but they are immutable and covered by NAME-001 to
+  NAME-003;
+- the parent link a fork child's entry stores in the branch catalog;
+- the in-memory state keyed by branch id that mirrors them: the confirmed manifest, the
+  frontier sets and the publish slots.
+
+COW-007 fences WAL replay by generation, and COW-008 fences durable bases. This rule extends
+that fencing to the per-branch records.
+
+**Status: WEAKENED (#3837, #3818).**
+- **The stamp exists but is not written.** The table manifest format carries
+  `branch_generation`, and each inherited layer carries `source_branch_generation`. The golden
+  vectors cover both. Production writes `None` in both (`build_manifest_with_sequence` and
+  `manifest_inherited_layers`, `lifecycle/table_manifest.rs`).
+- **At open, heuristics stand in.** A parentless branch's manifest whose newest version is at
+  or below the branch's `created_at` is dead (#2830, `recover_per_branch_table_manifests`).
+  The test applies only when `created_at` is set, and the seeded branch is skipped entirely.
+  - The same test treats a manifest with no tables as dead, whatever its generation. That is
+    harmless today: compaction always keeps each key's newest version (CMP-002), so a branch
+    that has held data keeps a table. Branch clear, which could empty one, was removed (#3793).
+  - Fork children are exempt. They rely on the fork removing the stale manifest
+    (`remove_stale_fork_child_manifest`, #2833) while holding the destination's slot (#3836).
+- **At runtime, nothing checks.** `finish_publish_phase` confirms a persisted manifest by
+  branch id, with no generation check (#3837).
+- **The parent link names no generation** (#3818). A full fix is a format change and stays
+  parked.
+
+**Audit**: For each record family above, find where it is written and where it is read.
+Verify that the reader compares the record's generation with the live generation. Until
+#3837 lands, verify instead that one of the fences above covers that reader. A new object
+family keyed by branch id joins this list. Tests:
+`recreate_after_flush_does_not_resurrect_predecessor_tables` and
+`test_a_refork_waits_out_a_dead_generations_manifest_publish` (`api/tests/branch.rs`).
+
+### NAME-005: One writer per per-branch record at a time
+
+Every write or removal of a per-branch record holds that branch's publish slot. An exception
+must be exclusive by construction, never by a timed wait (DUR-006). The off-lock manifest
+persist writes by branch id, so an unslotted writer can land under it, or the persist can land
+over that writer.
+
+**Status: VIOLATED for the table manifest (#3848); unaudited for the other records.**
+DUR-019 states the slot rule for the table manifest (#3836) and lists its exceptions:
+- **Production, exclusive by construction:** the open's dead-manifest removal runs before any
+  worker exists.
+- **Production, exclusive only by timing:** the close drain's flush of the seeded branch
+  publishes without the slot. Past the close's 30 s slot-wait deadline, an older persist can
+  land over it.
+- **Not production:** the testkit-only rewrite hooks (`compact_branch_tables`,
+  `materialize_inherited_layer`). The slot-holding test seam holds the slot; it is DUR-019's
+  exception to the lock-hold rule, not to this one.
+
+The quarantine area is written by the sweep without a publish slot, and the parent link
+inside the branch catalog. Their single-writer argument is not written down yet; this entry
+does not cover it.
+
+**Audit**: Run DUR-019's slot audit: every `try_acquire_branch_publish_guard` call site, and
+no table manifest write or remove without its branch's slot outside the listed exceptions.
+Then check that each production exception is exclusive without a timed wait. Test:
+`test_a_refork_waits_out_a_dead_generations_manifest_publish`.
+
+### NAME-006: A deleted generation's records are gone or fenced before its id is reused
+
+When a branch is deleted, each per-branch record of its generation is removed, or fenced by
+NAME-004, before the id can be created again. Every table object that only that generation
+referenced becomes unreachable (COW-001). A record left in place does two kinds of harm:
+- it keeps its tables live, because the reclaim mark reads every manifest on disk (#3834);
+- it can be served as a later generation's record (#2830, #3836).
+
+**Status: WEAKENED (#3837).** COW-001's "Dead manifests" paragraph covers the mechanism:
+- the delete removes the manifest once its tombstone is durable, holding the slot
+  (`remove_deleted_branch_table_manifest`);
+- every open removes the manifests recovery skips as dead (`remove_dead_table_manifests`).
+
+Three cases leave the manifest in place at the delete:
+- **A busy slot.** The removal is skipped, and the persist in flight then confirms the dead
+  generation's manifest by branch id, so its tables stay until the next open (#3837).
+- **A failed removal.** The manifest stays until the next open.
+- **The seeded branch.** Its manifest is never removed: recovery reads it before the branch
+  catalog loads.
+
+A re-create in the same session relies on NAME-004's fences until the next open.
+
+**Audit**: Follow COW-001's dead-manifest audit. Then, for each record family of NAME-004,
+find what removes or fences it at delete and at open. Tests:
+`test_a_branch_deleted_just_before_a_clean_close_leaves_none_of_its_tables` and
+`test_a_reopen_reclaims_the_tables_of_a_branch_whose_delete_left_its_manifest`
+(`api/tests/maintenance.rs`).
+
 ## How to Use This Catalog
 
 ### After a code change
 
-1. Identify which invariants the change could affect (use the category prefixes: LSM, CMP, COW, MVCC, ACID, ARCH, SCALE, DUR)
+1. Identify which invariants the change could affect (use the category prefixes: LSM, CMP, COW, MVCC, ACID, ARCH, SCALE, DUR, NAME)
 2. Execute the **Audit** instruction for each affected invariant against the current codebase
 3. If an invariant is violated, fix the code — do not weaken the invariant
 
