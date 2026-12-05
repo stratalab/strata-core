@@ -209,6 +209,21 @@ jobs:
         run: |
           STRATA_STORAGE_FAULT_CASES=2000 cargo test --locked -p strata-storage --features fault-injection --test simulation_whole_db -- whole_db_simulation_soak_deepens_across_many_seeds --ignored
           STRATA_SIM_EPOCHS=6 STRATA_SIM_STEPS_PER_EPOCH=48 STRATA_STORAGE_FAULT_CASES=400 cargo test --locked -p strata-storage --features fault-injection --test simulation_whole_db -- whole_db_simulation_soak_deepens_across_many_seeds --ignored
+      # #3857: the recovery smoke sweep as a gate. Every probe profile in
+      # `whole_db/recovery_pins.rs` (probes, pruning, the system branch, held
+      # sweeps) runs fixed seeds 0-1999 at the canonical 3x24 shape, so a red
+      # means a commit changed a trajectory's verdict, not that a new seed was
+      # reached. It fails on a finding class not on `KNOWN_GAPS`, an aborted
+      # trajectory, or a profile whose probes never passed, and prints the
+      # command that replays the first failing seed. Sized 2026-12-05: a seed
+      # costs the sweep about what it costs the whole-DB soak above (0.074 s
+      # on this runner), so the 12,000 trajectories take about 15 minutes.
+      - name: Recovery sweep gate (#3857)
+        timeout-minutes: 60
+        env:
+          STRATA_SMOKE_GATE: "1"
+          STRATA_SMOKE_SEEDS: "2000"
+        run: cargo test --locked -p strata-storage --features fault-injection --lib -- recovery_smoke_sweep --ignored --nocapture
       - name: Elle lineage-history soak (TCP4.12a)
         timeout-minutes: 20
         # The single-session lineage/temporal history lane: seeded fork-chain
