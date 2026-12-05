@@ -1660,6 +1660,58 @@ fn flush_object_identity_is_stable_when_frozen_position_changes() {
     assert_eq!(first.table_object(), second.table_object());
 }
 
+/// #3856: the adoption tripwire. Two frozen tables that differ only in a value
+/// share a flush identity, so the second flush adopts the first's object
+/// (NAME-001). Armed, the tripwire counts that adoption of other bytes; an
+/// idempotent retry of the same bytes counts nothing.
+#[test]
+fn adoption_tripwire_counts_an_adopted_object_with_other_bytes() {
+    use crate::lifecycle::adoption_tripwire;
+
+    let branch = branch_id(0x76);
+    let request = flush_request(branch, None);
+    let original = put_row(branch, b"tripwire", 20, 20_000, b"value-a");
+    let other = put_row(branch, b"tripwire", 20, 20_000, b"value-b");
+    let backend: &'static FlushBackend = crate::testkit::leak_static(FlushBackend::new());
+    let flush = |row: StorageRow| {
+        flush_durable_branch(
+            &mut frozen_branch(branch, row),
+            &TableObjectService::new(backend),
+            &TableObjectReaderService::new(backend),
+            &request,
+        )
+    };
+
+    let first = flush(original.clone()).expect("first flush publishes");
+    assert!(
+        !adoption_tripwire::is_armed(),
+        "unarmed until a test arms it"
+    );
+    let armed = adoption_tripwire::arm();
+    assert!(adoption_tripwire::is_armed());
+    let retry = flush(original).expect("an identical retry adopts");
+    assert_eq!(retry.table_object(), first.table_object());
+    assert_eq!(
+        armed.mismatches(),
+        0,
+        "identical bytes are an idempotent retry"
+    );
+
+    // The adoption is counted before anything reads the object, whatever the
+    // flush then makes of it.
+    let foreign = flush(other);
+    assert_eq!(
+        armed.mismatches(),
+        1,
+        "the adoption of other bytes under the same name went uncounted: {foreign:?}"
+    );
+    drop(armed);
+    assert!(
+        !adoption_tripwire::is_armed(),
+        "dropping the guard disarms the thread"
+    );
+}
+
 fn flush_request(branch: BranchId, frozen_index: Option<usize>) -> FlushFrozenRequest {
     FlushFrozenRequest::new(
         branch,

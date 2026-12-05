@@ -1944,11 +1944,103 @@ pub(crate) fn publish_or_load_existing(
         Err(TableObjectServiceError::Publish { source, .. })
             if source.kind() == PublishFailureKind::PreconditionFailed =>
         {
-            TableObjectService::facts_for_table(branch_component, level, object_id, table_facts)
-                .map(|facts| (facts, true))
-                .map_err(table_service_error)
+            let facts = TableObjectService::facts_for_table(
+                branch_component,
+                level,
+                object_id,
+                table_facts,
+            )
+            .map_err(table_service_error)?;
+            #[cfg(any(
+                test,
+                all(
+                    feature = "fault-injection",
+                    feature = "localfs",
+                    not(target_arch = "wasm32")
+                )
+            ))]
+            adoption_tripwire::check(table_service, &facts, bytes);
+            Ok((facts, true))
         }
         Err(error) => Err(table_service_error(error)),
+    }
+}
+
+/// #3856: the adoption tripwire, for test builds. `publish_or_load_existing`
+/// adopts an existing object on its name alone, without comparing its bytes
+/// with the ones just built, so adopting an orphan that holds other rows is
+/// silent (NAME-001; #3851, #3852). The whole-database simulator arms the
+/// tripwire on its own thread. While it is armed, each adoption reads the
+/// object back and counts a mismatch. Unarmed, an adoption does no extra
+/// read, so every other test, and every fault script that counts backend
+/// calls, runs as before. Work done on another thread is not counted: the
+/// tripwire can miss a mismatch there, never report a false one.
+#[cfg(any(
+    test,
+    all(
+        feature = "fault-injection",
+        feature = "localfs",
+        not(target_arch = "wasm32")
+    )
+))]
+pub(crate) mod adoption_tripwire {
+    use std::cell::Cell;
+
+    use crate::service::{TableObjectFacts, TableObjectReadError, TableObjectService};
+
+    thread_local! {
+        /// `None` while unarmed; the mismatch count while armed.
+        static MISMATCHES: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Arms the tripwire on this thread until the guard drops.
+    #[must_use]
+    pub(crate) fn arm() -> Armed {
+        MISMATCHES.with(|slot| slot.set(Some(0)));
+        Armed(())
+    }
+
+    /// The armed tripwire; dropping it disarms the thread.
+    pub(crate) struct Armed(());
+
+    impl Armed {
+        /// Adoptions of bytes other than the ones built, since arming.
+        #[expect(
+            clippy::unused_self,
+            reason = "the guard proves the tripwire is armed; the count lives in the thread-local"
+        )]
+        pub(crate) fn mismatches(&self) -> u64 {
+            MISMATCHES.with(Cell::get).unwrap_or(0)
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            MISMATCHES.with(|slot| slot.set(None));
+        }
+    }
+
+    /// Whether the tripwire is armed on this thread.
+    pub(crate) fn is_armed() -> bool {
+        MISMATCHES.with(Cell::get).is_some()
+    }
+
+    pub(super) fn check(
+        table_service: &TableObjectService<'_>,
+        facts: &TableObjectFacts,
+        bytes: &[u8],
+    ) {
+        if !is_armed() {
+            return;
+        }
+        // Only a fact mismatch (size or bytes) is a foreign adoption. Any
+        // other read failure is the caller's to classify (the #2553 sweep
+        // race, a backend error); its own read of the object reports it.
+        if let Err(TableObjectReadError::FactMismatch { .. }) =
+            table_service.require_exact_bytes(facts, bytes)
+        {
+            MISMATCHES.with(|slot| slot.set(slot.get().map(|count| count.saturating_add(1))));
+        }
     }
 }
 

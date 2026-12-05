@@ -1729,6 +1729,10 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         if branch_id == self.initial_branch_id {
             return;
         }
+        #[cfg(all(test, feature = "localfs", not(target_arch = "wasm32")))]
+        if deleted_manifest_removal_seam::skipped() {
+            return;
+        }
         let Some(_publish_guard) = self.try_acquire_branch_publish_guard(branch_id) else {
             return;
         };
@@ -4757,6 +4761,40 @@ fn replay_wal_into_catalog<S>(
     };
     report.finish(checkpoint_visible_publish, recovered_visible_version);
     Ok(report)
+}
+
+/// #3856: plants the #3834 regression for the durable-name audit's sabotage
+/// test. While a skip guard lives on this thread, deleting a branch leaves its
+/// table manifest on disk, so the reclaim mark keeps the branch's tables live
+/// and the footprint audit counts no debt.
+#[cfg(test)]
+#[cfg(all(feature = "localfs", not(target_arch = "wasm32")))]
+pub(crate) mod deleted_manifest_removal_seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SKIP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Skips the delete-time manifest removal on this thread until the guard drops.
+    #[must_use]
+    pub(crate) fn skip() -> Skipping {
+        SKIP.with(|slot| slot.set(true));
+        Skipping(())
+    }
+
+    pub(crate) struct Skipping(());
+
+    impl Drop for Skipping {
+        fn drop(&mut self) {
+            SKIP.with(|slot| slot.set(false));
+        }
+    }
+
+    /// Whether a skip guard lives on this thread.
+    pub(crate) fn skipped() -> bool {
+        SKIP.with(Cell::get)
+    }
 }
 
 #[cfg(test)]

@@ -2992,6 +2992,14 @@ phase checks it (closing #3837), and every manifest writer claims the publish sl
 The parent link stays open (#3818, partly #3860). The mechanisms in use until then are
 DUR-016 (adoption and the sweep), DUR-019 (publish slots) and COW-001 (dead manifests).
 
+The whole-database simulator checks this family without going through the reclaim mark
+(#3856). After every step, reopen and clean close, `testkit/simulation/whole_db/name_audit.rs`
+reads the catalog and every table manifest from disk. It fails on a manifest left for a deleted
+branch (NAME-006) and on a named object that is missing or the wrong size (NAME-001). After a
+clean close it also fails on an object no live manifest names. The adoption tripwire
+(`lifecycle::adoption_tripwire`) fails when an adopted object's bytes differ from the ones just
+built (NAME-001).
+
 ### NAME-001: A table object name always holds the same bytes
 
 Two attempts that produce one table object name must produce the same bytes. An attempt that

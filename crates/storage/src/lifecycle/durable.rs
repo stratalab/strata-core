@@ -42,6 +42,8 @@ mod publish_slots;
 
 #[cfg(test)]
 pub(crate) use bootstrap::complete_branch_timelines_after_replay;
+#[cfg(all(test, feature = "localfs", not(target_arch = "wasm32")))]
+pub(crate) use bootstrap::deleted_manifest_removal_seam;
 #[cfg(test)]
 pub(crate) use close::close_starts_reclaim;
 pub(crate) use close::{

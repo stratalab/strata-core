@@ -25,10 +25,12 @@
 //! AtVersion(w)` must equal the model's `live_state_at(w)`; probes below
 //! the retained floor count as unavailable, never as silent passes), the
 //! maintenance failure ring (must stay empty), the write-ordering
-//! watchdog's confirmed report at每 epoch end, and branch-catalog
-//! health-vs-truth after every reopen. Every run's facts replay bit-exact
-//! from the seed.
+//! watchdog's confirmed report at every epoch end, branch-catalog
+//! health-vs-truth after every reopen, and the durable-name audit after every
+//! step, reopen and clean close (`name_audit`, #3856). Every run's facts
+//! replay bit-exact from the seed.
 
+mod name_audit;
 #[cfg(test)]
 mod recovery_pins;
 mod recovery_probes;
@@ -38,6 +40,7 @@ use std::time::Duration;
 
 use strata_core::{BranchId, CommitVersion};
 
+use self::name_audit::NameAuditFinding;
 use crate::api::{
     BranchAction, BranchGeneration, BranchRequest, BranchStatus, CommitBatch, CommitOptions,
     DiagnosticsDetail, DiagnosticsFactState, DiagnosticsRequest, DiagnosticsScope,
@@ -46,6 +49,7 @@ use crate::api::{
     StorageDurabilityPolicy, StorageMaintenanceSchedulingPolicy, StorageOpenOptions,
     StorageOpenSummary, StorageRuntime,
 };
+use crate::lifecycle::adoption_tripwire;
 use crate::testkit::recovery_oracle::model::{ExpectedState, OracleDurability, RecordedMutation};
 use crate::testkit::recovery_oracle::verify::{
     classify_recovered, scan_recovered, CrashFamily, RecoveredState, RecoveryOracleViolation,
@@ -137,6 +141,8 @@ pub(super) enum SimAbort {
     StepPrefix(ViolationKind),
     /// The footprint oracle found this debt.
     Footprint(FootprintDebt),
+    /// The durable-name audit or the adoption tripwire found this (#3856).
+    NameAudit(NameAuditFinding),
 }
 
 /// A prefix-oracle violation's variant (`RecoveryOracleViolation`).
@@ -398,6 +404,10 @@ pub(super) struct WholeDbFacts {
     probes_skipped_inexact: usize,
     compactions: usize,
     max_floor_seen: u64,
+    /// Durable-name audits that passed (#3856).
+    name_audits: usize,
+    /// The most table objects live manifests named at any one audit.
+    max_named_objects: usize,
 }
 
 /// One Audit-tier footprint reading (space-reclamation contract §3.5), a
@@ -495,6 +505,12 @@ impl WholeDbFacts {
             self.probes_skipped_inexact,
         ]
     }
+    /// Durable-name audits that passed, and the most table objects live
+    /// manifests named at any one of them.
+    #[cfg(test)]
+    pub(super) fn name_audits(&self) -> (usize, usize) {
+        (self.name_audits, self.max_named_objects)
+    }
     pub(super) fn crashed_epochs(&self) -> usize {
         self.epoch_endings
             .iter()
@@ -551,6 +567,8 @@ struct WholeDbSim {
     /// The orphaned snapshot the last epoch planted, until a reopen proves
     /// the open reconcile pruned it.
     planted_orphan: Option<std::path::PathBuf>,
+    /// The adoption tripwire, armed on this thread for the whole trajectory.
+    tripwire: adoption_tripwire::Armed,
 }
 
 impl WholeDbSim {
@@ -590,6 +608,7 @@ impl WholeDbSim {
             commit_index: 0,
             facts: WholeDbFacts::default(),
             planted_orphan: None,
+            tripwire: adoption_tripwire::arm(),
         }
     }
 
@@ -1418,6 +1437,42 @@ impl WholeDbSim {
         Ok(())
     }
 
+    /// The durable-name audit and the adoption tripwire (#3856), after a step,
+    /// a reopen or a clean close. Both read the store without the reclaim
+    /// mark, so they catch what the footprint audit agrees with the mark on.
+    /// `leak_check` adds the clean-close direction: every table object on disk
+    /// is named by a live manifest.
+    fn check_names(
+        &mut self,
+        root: &Path,
+        at: usize,
+        phase: &'static str,
+        leak_check: bool,
+    ) -> Result<(), TestkitError> {
+        let mismatches = self.tripwire.mismatches();
+        if mismatches > 0 {
+            self.abort = Some(SimAbort::NameAudit(NameAuditFinding::AdoptedForeignBytes));
+            return Err(self.error(
+                at,
+                format!(
+                    "name audit ({phase}): {mismatches} adoptions took an existing object \
+                     whose bytes differ from the ones built (NAME-001)"
+                ),
+            ));
+        }
+        match name_audit::audit_names(root, leak_check) {
+            Ok(named) => {
+                self.facts.name_audits += 1;
+                self.facts.max_named_objects = self.facts.max_named_objects.max(named);
+                Ok(())
+            }
+            Err((finding, detail)) => {
+                self.abort = Some(SimAbort::NameAudit(finding));
+                Err(self.error(at, format!("name audit ({phase}): {detail}")))
+            }
+        }
+    }
+
     /// Fold a session's reclaim ledger into the trajectory's totals, just
     /// before the session ends; reports whether the ledger recorded a deferral.
     fn fold_session_reclaim(
@@ -1605,12 +1660,14 @@ fn drive(
                 epoch,
                 open_summary.and_then(StorageOpenSummary::recovered_visible_version),
             )?;
+            sim.check_names(root, epoch, "reopen", false)?;
         }
 
         let mut degraded = false;
         for step in 0..steps_per_epoch {
-            match sim.apply(&mut runtime, &mut rng, epoch * steps_per_epoch + step) {
-                Ok(()) => {}
+            let at = epoch * steps_per_epoch + step;
+            match sim.apply(&mut runtime, &mut rng, at) {
+                Ok(()) => sim.check_names(root, at, "step", false)?,
                 Err(error) if is_degraded_admission_block(&error) => {
                     sim.facts.ended_degraded = true;
                     sim.facts.epoch_endings.push("degraded_read_only");
@@ -1646,6 +1703,8 @@ fn drive(
                     })?;
                 drop(runtime);
                 let zero_loss = matches!(session_family, CrashFamily::ZeroLoss);
+                // What the close drive left, before any open touches it.
+                sim.check_names(root, epoch, "close", zero_loss && !deferred)?;
                 sim.probe_post_close(root, epoch, zero_loss, zero_loss && !deferred)?;
                 family_next_open = CrashFamily::ZeroLoss;
             }
@@ -1709,6 +1768,7 @@ fn drive(
         epochs,
         open_summary.and_then(StorageOpenSummary::recovered_visible_version),
     )?;
+    sim.check_names(root, epochs, "reopen", false)?;
     sim.fold_session_reclaim(&runtime, epochs)?;
     for branch in sim.live_branches() {
         let state = scan_recovered(
@@ -1754,6 +1814,8 @@ mod tests {
         let mut clean_closes = 0;
         let mut orphans_planted = 0;
         let mut audits = 0;
+        let mut name_audits = 0;
+        let mut named_objects = 0;
         for seed in 0..6u64 {
             let dir = tempfile::tempdir().expect("tmp");
             let facts = run_whole_db_sim(dir.path(), seed, 3, 24)
@@ -1765,6 +1827,9 @@ mod tests {
             clean_closes += facts.clean_closes();
             orphans_planted += facts.orphaned_snapshots_planted();
             audits += facts.footprint_audits().len();
+            let (passed, named) = facts.name_audits();
+            name_audits += passed;
+            named_objects = named_objects.max(named);
         }
         assert!(forks > 0, "no fork ever happened across the sweep");
         assert!(crashes > 0, "no epoch ever crashed across the sweep");
@@ -1776,6 +1841,12 @@ mod tests {
         assert!(clean_closes > 0, "no epoch ever closed cleanly");
         assert!(orphans_planted > 0, "no orphaned snapshot was ever planted");
         assert!(audits > 0, "no footprint audit was taken");
+        // #3856: the durable-name audit ran and judged real table objects.
+        assert!(name_audits > 0, "no durable-name audit was taken");
+        assert!(
+            named_objects > 0,
+            "no durable-name audit saw a named table object"
+        );
     }
 
     /// Promoted from the #2820 gate-7 pin (DUR-008): a trajectory where the
