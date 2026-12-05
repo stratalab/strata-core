@@ -92,6 +92,10 @@ mod commit_group_loom;
 mod data;
 mod diagnostics;
 mod error;
+#[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+mod held_sweep;
+#[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+pub(crate) use held_sweep::HeldSweepPhase;
 mod maintenance;
 mod open_close;
 
@@ -169,6 +173,11 @@ struct ResolvedReadBound {
 
 #[derive(Debug)]
 pub struct StorageRuntime<'a> {
+    /// #3856 test seam: a table-object sweep held between its phases
+    /// (`held_sweep`). Declared first, so it drops before the runtime it
+    /// came from.
+    #[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+    held_sweep: Option<held_sweep::HeldTableObjectSweep>,
     inner: StorageRuntimeInner,
     open_summary: Option<StorageOpenSummary>,
     last_recovery: Option<DiagnosticsRecoveryReport>,
@@ -290,6 +299,8 @@ impl StorageRuntime<'static> {
             open_summary: None,
             last_recovery: None,
             last_close: None,
+            #[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+            held_sweep: None,
             last_allocated_timestamp_micros: AtomicU64::new(0),
             _marker: PhantomData,
         }
@@ -822,6 +833,8 @@ fn open_durable_with_owned_backend_handle<'runtime>(
         open_summary: Some(summary),
         last_recovery: Some(recovery_report),
         last_close: None,
+        #[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+        held_sweep: None,
         last_allocated_timestamp_micros: AtomicU64::new(0),
         _marker: PhantomData,
     };
@@ -2586,6 +2599,8 @@ impl<'a> StorageRuntime<'a> {
                 open_summary: Some(summary),
                 last_recovery: Some(recovery),
                 last_close: None,
+                #[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+                held_sweep: None,
                 last_allocated_timestamp_micros: AtomicU64::new(0),
                 _marker: PhantomData,
             },

@@ -61,6 +61,8 @@ pub(crate) use inflight::{InFlightOutputsGuard, InFlightTableOutputs};
 #[cfg(test)]
 pub(crate) use maintenance::inventory_listing_seam;
 pub(crate) use maintenance::TABLE_OBJECT_SWEEP_MAX_OBJECTS;
+#[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+pub(crate) use maintenance::{SweepStageInputs, SweepStaged};
 pub(crate) use publish_slots::PublishSlotsWait;
 
 #[cfg(test)]

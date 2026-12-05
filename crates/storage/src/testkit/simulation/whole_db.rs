@@ -27,8 +27,10 @@
 //! maintenance failure ring (must stay empty), the write-ordering
 //! watchdog's confirmed report at every epoch end, branch-catalog
 //! health-vs-truth after every reopen, and the durable-name audit after every
-//! step, reopen and clean close (`name_audit`, #3856). Every run's facts
-//! replay bit-exact from the seed.
+//! step, reopen and clean close (`name_audit`, #3856). The held-sweep
+//! profiles also run a background sweep's phases as separate actions, so
+//! other actions meet the names it has staged. Every run's facts replay
+//! bit-exact from the seed.
 
 mod name_audit;
 #[cfg(test)]
@@ -41,6 +43,7 @@ use std::time::Duration;
 use strata_core::{BranchId, CommitVersion};
 
 use self::name_audit::NameAuditFinding;
+use crate::api::HeldSweepPhase;
 use crate::api::{
     BranchAction, BranchGeneration, BranchRequest, BranchStatus, CommitBatch, CommitOptions,
     DiagnosticsDetail, DiagnosticsFactState, DiagnosticsRequest, DiagnosticsScope,
@@ -50,6 +53,7 @@ use crate::api::{
     StorageOpenSummary, StorageRuntime,
 };
 use crate::lifecycle::adoption_tripwire;
+use crate::object::ObjectName;
 use crate::testkit::recovery_oracle::model::{ExpectedState, OracleDurability, RecordedMutation};
 use crate::testkit::recovery_oracle::verify::{
     classify_recovered, scan_recovered, CrashFamily, RecoveredState, RecoveryOracleViolation,
@@ -80,6 +84,10 @@ const PROBE_SALT: u64 = 0x5052_4f42_455f_3031;
 
 /// Which actions a trajectory draws and which oracles watch it.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent switch a profile composes: grammar arms or oracles"
+)]
 pub(crate) struct SimProfile {
     /// The recovery grammar adds pruning compactions to the classic one; the
     /// classic grammar is the per-PR lane's, unchanged.
@@ -92,6 +100,10 @@ pub(crate) struct SimProfile {
     /// as the engine's system branch does: the product's shape, which keeps
     /// the storage runtime off its single-branch paths.
     system_branch: bool,
+    /// #3856: table-object sweeps are held between their phases (the
+    /// `HoldSweep` and `AdvanceSweep` actions), so other actions meet names
+    /// the sweep has staged.
+    held_sweeps: bool,
 }
 
 impl SimProfile {
@@ -101,6 +113,7 @@ impl SimProfile {
         retention_window: None,
         probes: false,
         system_branch: false,
+        held_sweeps: false,
     };
 
     /// The product's shape: a second branch is always live.
@@ -116,6 +129,13 @@ impl SimProfile {
         self
     }
 
+    /// Adds the held-sweep actions to the grammar (#3856).
+    #[cfg(test)]
+    pub(crate) const fn with_held_sweeps(mut self) -> Self {
+        self.held_sweeps = true;
+        self
+    }
+
     /// Pruning compactions under a retention window, plus the probes.
     #[cfg(test)]
     pub(crate) const fn pruning(retention_window: u64) -> Self {
@@ -124,6 +144,7 @@ impl SimProfile {
             retention_window: Some(retention_window),
             probes: true,
             system_branch: false,
+            held_sweeps: false,
         }
     }
 }
@@ -211,6 +232,17 @@ enum DbAction {
     /// Recovery grammar: compact a seeded live branch, pruning under the
     /// retention window.
     Compact,
+    /// Held-sweep grammar: start a table-object sweep and hold it after its
+    /// mark, its names staged (#3856).
+    HoldSweep,
+    /// Held-sweep grammar: run the held sweep's next phase, its deletes and
+    /// then its fold-back.
+    AdvanceSweep,
+    /// Held-sweep grammar: the engine's rollback and retry of a fork. Fork a
+    /// seeded live branch at its current state, delete the child, and fork
+    /// it again into the same id, as a fork whose later step failed is
+    /// (#3845's sequence).
+    ForkRetry,
 }
 
 impl DbAction {
@@ -227,6 +259,9 @@ impl DbAction {
             DbAction::AdvanceClock(_) => "advance_clock",
             DbAction::ReclaimCadence => "reclaim_cadence",
             DbAction::Compact => "compact",
+            DbAction::HoldSweep => "hold_sweep",
+            DbAction::AdvanceSweep => "advance_sweep",
+            DbAction::ForkRetry => "fork_retry",
         }
     }
 }
@@ -252,8 +287,24 @@ fn draw_action(rng: &mut SplitMix64, profile: SimProfile) -> DbAction {
     // recovery grammar's arms 17 to 19 all compact: arm 19 was the branch
     // clear, removed by recovery contract D3 (#3793), and the arm count
     // stays so the recovery profiles' seeds replay unchanged too.
-    let arms = if profile.recovery_grammar { 20 } else { 17 };
-    match rng.gen_u8_below(arms) {
+    let grammar = if profile.recovery_grammar { 20 } else { 17 };
+    // The held-sweep arms come after every other arm, so a profile without
+    // them draws exactly as before. Advancing takes two arms, so a held
+    // sweep's two windows last about ten steps each.
+    let arms = if profile.held_sweeps {
+        grammar + 4
+    } else {
+        grammar
+    };
+    let draw = rng.gen_u8_below(arms);
+    if draw >= grammar {
+        return match draw - grammar {
+            0 => DbAction::HoldSweep,
+            1 | 2 => DbAction::AdvanceSweep,
+            _ => DbAction::ForkRetry,
+        };
+    }
+    match draw {
         // Commits dominate so every other action races real write load.
         0..=6 => DbAction::Commit,
         7 => DbAction::ForkCurrent,
@@ -408,6 +459,16 @@ pub(super) struct WholeDbFacts {
     name_audits: usize,
     /// The most table objects live manifests named at any one audit.
     max_named_objects: usize,
+    /// Held sweeps whose mark staged names (#3856).
+    sweeps_held: usize,
+    /// Held sweeps that ran their deletes, and that folded back.
+    sweeps_staged: usize,
+    sweeps_released: usize,
+    /// Forks into a branch id while a held sweep had that id's table objects
+    /// staged: the #3845 shape.
+    forks_into_staged_id: usize,
+    /// Fork rollback-and-retry sequences that completed.
+    fork_retries: usize,
 }
 
 /// One Audit-tier footprint reading (space-reclamation contract §3.5), a
@@ -511,6 +572,19 @@ impl WholeDbFacts {
     pub(super) fn name_audits(&self) -> (usize, usize) {
         (self.name_audits, self.max_named_objects)
     }
+    /// Held sweeps that staged names, ran their deletes and folded back;
+    /// forks into an id whose table objects a held sweep had staged; and
+    /// completed fork rollback-and-retry sequences.
+    #[cfg(test)]
+    pub(super) fn held_sweeps(&self) -> [usize; 5] {
+        [
+            self.sweeps_held,
+            self.sweeps_staged,
+            self.sweeps_released,
+            self.forks_into_staged_id,
+            self.fork_retries,
+        ]
+    }
     pub(super) fn crashed_epochs(&self) -> usize {
         self.epoch_endings
             .iter()
@@ -569,6 +643,8 @@ struct WholeDbSim {
     planted_orphan: Option<std::path::PathBuf>,
     /// The adoption tripwire, armed on this thread for the whole trajectory.
     tripwire: adoption_tripwire::Armed,
+    /// The open runtime holds a table-object sweep between its phases.
+    sweep_held: bool,
 }
 
 impl WholeDbSim {
@@ -609,6 +685,7 @@ impl WholeDbSim {
             facts: WholeDbFacts::default(),
             planted_orphan: None,
             tripwire: adoption_tripwire::arm(),
+            sweep_held: false,
         }
     }
 
@@ -718,41 +795,14 @@ impl WholeDbSim {
                 let Some(watermark) = watermark else {
                     return Ok(()); // source has no history yet; seeded no-op
                 };
-                let generation = self.book(target).map_or(1, |b| b.generation + 1);
-                let fork_action = match action {
-                    DbAction::ForkCurrent => BranchAction::ForkCurrent { source },
-                    _ => BranchAction::ForkAtVersion {
-                        source,
-                        version: watermark,
-                    },
-                };
-                match runtime.branch(&BranchRequest::new(
-                    target,
-                    fork_action,
-                    Some(BranchGeneration::new(generation)),
-                )) {
-                    Ok(_) => {}
-                    Err(crate::api::StorageApiError::RetainedHistoryUnavailable { .. }) => {
-                        // The seeded watermark fell below the retained floor
-                        // (pruning is part of the workload): a seeded no-op.
-                        self.facts.forks_unavailable += 1;
-                        return Ok(());
-                    }
-                    Err(err) => return Err(self.error(step, format!("fork: {err:?}"))),
-                }
-                self.model.forget_branch(target);
-                self.seed_fork_model(source, target, watermark);
                 let origin = if matches!(action, DbAction::ForkCurrent) {
                     BranchOrigin::ForkCurrent
                 } else {
                     BranchOrigin::ForkAtVersion
                 };
-                let exact = self.book(source).is_some_and(|book| book.model_exact);
-                self.upsert_book(
-                    target,
-                    BranchBook::born(generation, origin, self.epoch, exact),
-                );
-                self.facts.forks += 1;
+                if !self.fork_branch(runtime, origin, source, target, watermark, step)? {
+                    return Ok(()); // below the retained floor; seeded no-op
+                }
             }
             DbAction::DeleteBranch => {
                 let slot = rng.gen_u8_below(BRANCH_POOL);
@@ -764,31 +814,7 @@ impl WholeDbSim {
                     return Ok(());
                 }
                 let generation = book.generation;
-                match runtime.branch(&BranchRequest::new(
-                    target,
-                    BranchAction::Delete,
-                    Some(BranchGeneration::new(generation)),
-                )) {
-                    Ok(_) => {
-                        let book = self.book_mut(target).expect("book exists");
-                        book.alive = false;
-                        book.delete_acked = true;
-                        self.facts.deletes += 1;
-                    }
-                    Err(crate::api::StorageApiError::BranchHasDependentChildren { .. }) => {
-                        // DUR-008 (#2820): deleting a fork source that a
-                        // layer-less child's recovery depends on is refused.
-                        // A seeded no-op; the branch stays alive.
-                        //
-                        // Matched on the typed variant, not on a prefix of the
-                        // reason string — the string was the only discriminant
-                        // until #3196 gave the condition its own variant, and a
-                        // reworded reason would have silently reclassified the
-                        // refusal as a hard error here.
-                        self.facts.deletes_refused += 1;
-                    }
-                    Err(err) => return Err(self.error(step, format!("delete: {err:?}"))),
-                }
+                self.delete_branch(runtime, target, generation, step)?;
             }
             DbAction::RecreateBranch => {
                 let slot = rng.gen_u8_below(BRANCH_POOL);
@@ -856,6 +882,40 @@ impl WholeDbSim {
                     .map_err(|err| self.error(step, format!("compact: {err:?}")))?;
                 self.facts.compactions += 1;
             }
+            DbAction::HoldSweep => self.hold_sweep(runtime, step)?,
+            DbAction::ForkRetry => {
+                let source = self.pick_live(rng);
+                let target = pool_branch(rng.gen_u8_below(BRANCH_POOL));
+                if self.book(target).is_some_and(|book| book.alive) || target == source {
+                    return Ok(()); // slot occupied this step; seeded no-op
+                }
+                let Some(watermark) = self.model.last_acked_version(source) else {
+                    return Ok(()); // source has no history yet; seeded no-op
+                };
+                if !self.fork_branch(
+                    runtime,
+                    BranchOrigin::ForkCurrent,
+                    source,
+                    target,
+                    watermark,
+                    step,
+                )? {
+                    return Ok(());
+                }
+                let generation = self.book(target).map_or(1, |book| book.generation);
+                self.delete_branch(runtime, target, generation, step)?;
+                if self.fork_branch(
+                    runtime,
+                    BranchOrigin::ForkCurrent,
+                    source,
+                    target,
+                    watermark,
+                    step,
+                )? {
+                    self.facts.fork_retries += 1;
+                }
+            }
+            DbAction::AdvanceSweep => self.advance_held_sweep(runtime, step)?,
         }
 
         // Per-step safety on the touched surface: every live branch's visible
@@ -1437,6 +1497,150 @@ impl WholeDbSim {
         Ok(())
     }
 
+    /// Forks `source` into `target` (`origin`: at the source's current state,
+    /// or at `watermark`) and books the child. `false`
+    /// when the watermark fell below the retained floor (pruning is part of
+    /// the workload), a seeded no-op.
+    fn fork_branch(
+        &mut self,
+        runtime: &mut StorageRuntime<'_>,
+        origin: BranchOrigin,
+        source: BranchId,
+        target: BranchId,
+        watermark: CommitVersion,
+        step: usize,
+    ) -> Result<bool, TestkitError> {
+        let generation = self.book(target).map_or(1, |b| b.generation + 1);
+        if self.sweep_held && staged_under(runtime, target) {
+            self.facts.forks_into_staged_id += 1;
+        }
+        let fork_action = if matches!(origin, BranchOrigin::ForkCurrent) {
+            BranchAction::ForkCurrent { source }
+        } else {
+            BranchAction::ForkAtVersion {
+                source,
+                version: watermark,
+            }
+        };
+        match runtime.branch(&BranchRequest::new(
+            target,
+            fork_action,
+            Some(BranchGeneration::new(generation)),
+        )) {
+            Ok(_) => {}
+            Err(crate::api::StorageApiError::RetainedHistoryUnavailable { .. }) => {
+                self.facts.forks_unavailable += 1;
+                return Ok(false);
+            }
+            Err(err) => return Err(self.error(step, format!("fork: {err:?}"))),
+        }
+        self.model.forget_branch(target);
+        self.seed_fork_model(source, target, watermark);
+        let exact = self.book(source).is_some_and(|book| book.model_exact);
+        self.upsert_book(
+            target,
+            BranchBook::born(generation, origin, self.epoch, exact),
+        );
+        self.facts.forks += 1;
+        Ok(true)
+    }
+
+    /// Deletes the live pool branch `target` at `generation`. A refusal to
+    /// delete a fork source a child's recovery depends on is a seeded no-op.
+    fn delete_branch(
+        &mut self,
+        runtime: &mut StorageRuntime<'_>,
+        target: BranchId,
+        generation: u64,
+        step: usize,
+    ) -> Result<(), TestkitError> {
+        match runtime.branch(&BranchRequest::new(
+            target,
+            BranchAction::Delete,
+            Some(BranchGeneration::new(generation)),
+        )) {
+            Ok(_) => {
+                let book = self.book_mut(target).expect("book exists");
+                book.alive = false;
+                book.delete_acked = true;
+                self.facts.deletes += 1;
+                // #3845's shape: the dead generation's tables are staged
+                // before anything can re-create the id.
+                if self.profile.held_sweeps {
+                    self.hold_sweep(runtime, step)?;
+                }
+            }
+            Err(crate::api::StorageApiError::BranchHasDependentChildren { .. }) => {
+                // DUR-008 (#2820): deleting a fork source that a layer-less
+                // child's recovery depends on is refused. A seeded no-op; the
+                // branch stays alive.
+                //
+                // Matched on the typed variant, not on a prefix of the reason
+                // string — the string was the only discriminant until #3196
+                // gave the condition its own variant, and a reworded reason
+                // would have silently reclassified the refusal as a hard error
+                // here.
+                self.facts.deletes_refused += 1;
+            }
+            Err(err) => return Err(self.error(step, format!("delete: {err:?}"))),
+        }
+        Ok(())
+    }
+
+    /// Starts a sweep and holds it after its mark, unless one is held.
+    fn hold_sweep(
+        &mut self,
+        runtime: &mut StorageRuntime<'_>,
+        at: usize,
+    ) -> Result<(), TestkitError> {
+        if self.sweep_held {
+            return Ok(());
+        }
+        let phase = runtime
+            .hold_table_object_sweep_for_test()
+            .map_err(|err| self.error(at, format!("hold sweep: {err:?}")))?;
+        if phase == HeldSweepPhase::Started {
+            self.sweep_held = true;
+            self.facts.sweeps_held += 1;
+        }
+        Ok(())
+    }
+
+    /// Runs the held sweep's next phase, if one is held.
+    fn advance_held_sweep(
+        &mut self,
+        runtime: &mut StorageRuntime<'_>,
+        at: usize,
+    ) -> Result<(), TestkitError> {
+        let phase = runtime
+            .advance_held_table_object_sweep_for_test()
+            .map_err(|err| self.error(at, format!("advance held sweep: {err:?}")))?;
+        match phase {
+            HeldSweepPhase::Staged => self.facts.sweeps_staged += 1,
+            HeldSweepPhase::Released => {
+                self.sweep_held = false;
+                self.facts.sweeps_released += 1;
+            }
+            // Nothing is held, so `release_held_sweep` must not loop on it.
+            HeldSweepPhase::Idle => self.sweep_held = false,
+            HeldSweepPhase::Started => {}
+        }
+        Ok(())
+    }
+
+    /// Before a clean close: the held sweep runs to its fold-back, as a close
+    /// waits out a background worker's sweep.
+    fn release_held_sweep(
+        &mut self,
+        runtime: &mut StorageRuntime<'_>,
+        at: usize,
+    ) -> Result<(), TestkitError> {
+        while self.sweep_held {
+            self.advance_held_sweep(runtime, at)?;
+        }
+        Ok(())
+    }
+
     /// The durable-name audit and the adoption tripwire (#3856), after a step,
     /// a reopen or a clean close. Both read the store without the reclaim
     /// mark, so they catch what the footprint audit agrees with the mark on.
@@ -1445,6 +1649,7 @@ impl WholeDbSim {
     fn check_names(
         &mut self,
         root: &Path,
+        staged: &[ObjectName],
         at: usize,
         phase: &'static str,
         leak_check: bool,
@@ -1460,7 +1665,7 @@ impl WholeDbSim {
                 ),
             ));
         }
-        match name_audit::audit_names(root, leak_check) {
+        match name_audit::audit_names(root, leak_check, staged) {
             Ok(named) => {
                 self.facts.name_audits += 1;
                 self.facts.max_named_objects = self.facts.max_named_objects.max(named);
@@ -1507,6 +1712,18 @@ impl WholeDbSim {
                 .last_mark()
                 .is_some_and(|pass| pass.deferral().is_some()))
     }
+}
+
+/// Whether the runtime's sweep registry stages any of `branch`'s table
+/// objects (`tables/<branch>/...`).
+fn staged_under(runtime: &StorageRuntime<'_>, branch: BranchId) -> bool {
+    let Ok(prefix) = crate::layout::ObjectLayout::branch_table_prefix(&branch.to_string()) else {
+        return false;
+    };
+    runtime
+        .sweep_staged_names_for_test()
+        .iter()
+        .any(|name| name.as_str().starts_with(prefix.as_str()))
 }
 
 /// Plant the #3612 on-disk shape after a drop: a snapshot object at the next
@@ -1660,14 +1877,17 @@ fn drive(
                 epoch,
                 open_summary.and_then(StorageOpenSummary::recovered_visible_version),
             )?;
-            sim.check_names(root, epoch, "reopen", false)?;
+            sim.check_names(root, &[], epoch, "reopen", false)?;
         }
 
         let mut degraded = false;
         for step in 0..steps_per_epoch {
             let at = epoch * steps_per_epoch + step;
             match sim.apply(&mut runtime, &mut rng, at) {
-                Ok(()) => sim.check_names(root, at, "step", false)?,
+                Ok(()) => {
+                    let staged = runtime.sweep_staged_names_for_test();
+                    sim.check_names(root, &staged, at, "step", false)?;
+                }
                 Err(error) if is_degraded_admission_block(&error) => {
                     sim.facts.ended_degraded = true;
                     sim.facts.epoch_endings.push("degraded_read_only");
@@ -1686,6 +1906,12 @@ fn drive(
         if sim.trace {
             eprintln!("TRACE seed={seed} epoch={epoch} ending {}", ending.label());
         }
+        if matches!(ending, EpochEnding::CleanClose) {
+            sim.release_held_sweep(&mut runtime, epoch)?;
+        }
+        // Any other ending drops a held sweep with its runtime, as a process
+        // that dies mid-sweep does.
+        sim.sweep_held = false;
         let deferred = sim.fold_session_reclaim(&runtime, epoch)?;
         match ending {
             EpochEnding::CleanDrop => {
@@ -1704,7 +1930,7 @@ fn drive(
                 drop(runtime);
                 let zero_loss = matches!(session_family, CrashFamily::ZeroLoss);
                 // What the close drive left, before any open touches it.
-                sim.check_names(root, epoch, "close", zero_loss && !deferred)?;
+                sim.check_names(root, &[], epoch, "close", zero_loss && !deferred)?;
                 sim.probe_post_close(root, epoch, zero_loss, zero_loss && !deferred)?;
                 family_next_open = CrashFamily::ZeroLoss;
             }
@@ -1768,7 +1994,7 @@ fn drive(
         epochs,
         open_summary.and_then(StorageOpenSummary::recovered_visible_version),
     )?;
-    sim.check_names(root, epochs, "reopen", false)?;
+    sim.check_names(root, &[], epochs, "reopen", false)?;
     sim.fold_session_reclaim(&runtime, epochs)?;
     for branch in sim.live_branches() {
         let state = scan_recovered(
@@ -1846,6 +2072,40 @@ mod tests {
         assert!(
             named_objects > 0,
             "no durable-name audit saw a named table object"
+        );
+    }
+
+    /// #3856: the held-sweep grammar is not vacuous. Sweeps are held with
+    /// names staged, run their deletes and fold back, and a fork lands on a
+    /// branch id whose table objects a held sweep has staged: the #3845
+    /// shape. Every trajectory passes every oracle, the durable-name audit's
+    /// staged-name check (NAME-002) included.
+    #[test]
+    fn held_sweeps_reach_a_fork_into_a_staged_id() {
+        let profile = super::SimProfile::CLASSIC.with_held_sweeps();
+        let mut totals = [0usize; 5];
+        for seed in 0..24u64 {
+            let dir = tempfile::tempdir().expect("tmp");
+            let facts = super::run_whole_db_sim_with(dir.path(), seed, 3, 24, profile)
+                .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+            for (total, count) in totals.iter_mut().zip(facts.held_sweeps()) {
+                *total += count;
+            }
+        }
+        let [held, staged, released, forks, retries] = totals;
+        assert!(
+            held > 0,
+            "no sweep was ever held with names staged: {totals:?}"
+        );
+        assert!(staged > 0, "no held sweep ever ran its deletes: {totals:?}");
+        assert!(released > 0, "no held sweep ever folded back: {totals:?}");
+        assert!(
+            forks > 0,
+            "no fork ever landed on an id whose tables a held sweep had staged: {totals:?}"
+        );
+        assert!(
+            retries > 0,
+            "no fork rollback-and-retry ever completed: {totals:?}"
         );
     }
 
@@ -2196,6 +2456,9 @@ mod tests {
             (DbAction::EnqueueCheckpoint, "enqueue_checkpoint"),
             (DbAction::AdvanceClock(7), "advance_clock"),
             (DbAction::ReclaimCadence, "reclaim_cadence"),
+            (DbAction::HoldSweep, "hold_sweep"),
+            (DbAction::AdvanceSweep, "advance_sweep"),
+            (DbAction::ForkRetry, "fork_retry"),
         ];
         for (action, label) in expected {
             assert_eq!(action.label(), label);

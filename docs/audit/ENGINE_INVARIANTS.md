@@ -3000,6 +3000,15 @@ clean close it also fails on an object no live manifest names. The adoption trip
 (`lifecycle::adoption_tripwire`) fails when an adopted object's bytes differ from the ones just
 built (NAME-001).
 
+The inline scheduler sweeps in one lock hold, so no action ever meets a staged name there. The
+held-sweep profiles (`SimProfile::with_held_sweeps`) run the background sweep's phases one
+action at a time: the mark stages its names, then the deletes run, then the fold-back forgets
+the names. A sweep is held after every delete, and the `fork_retry` action forks, deletes the
+child and forks into the same id again. While a sweep is held, the audit also fails on any
+staged name a live manifest references (NAME-002). With #3845's fix and #3823's guard both
+removed, that check fails at the re-fork; with it off as well, the missing-object check fails
+at close.
+
 ### NAME-001: A table object name always holds the same bytes
 
 Two attempts that produce one table object name must produce the same bytes. An attempt that
@@ -3075,7 +3084,8 @@ each, find one of these:
 Tests: `background_build_sweep_race_defers_instead_of_recording_failure`,
 `adopted_flush_output_vanishing_mid_build_is_a_sweep_race_not_a_failure`,
 `test_a_retried_fork_waits_out_a_sweep_deleting_its_table` and
-`test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`.
+`test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`. The simulator's
+held-sweep grammar checks it across trajectories (`held_sweeps_reach_a_fork_into_a_staged_id`).
 
 ### NAME-003: One function creates or adopts a table object name
 
@@ -3131,7 +3141,8 @@ that fencing to the per-branch records.
 - **At runtime, nothing checks.** `finish_publish_phase` confirms a persisted manifest by
   branch id, with no generation check (#3837).
 - **The parent link names no generation** (#3818). A full fix is a format change and stays
-  parked.
+  parked. The simulator reaches the case #3766's fence misses, a parent deleted and re-created
+  with no commit since the child's fork: `pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child`.
 
 **Audit**: For each record family above, find where it is written and where it is read.
 Verify that the reader compares the record's generation with the live generation. Until

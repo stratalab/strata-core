@@ -162,6 +162,22 @@ whose bytes differ from the ones built aborts the trajectory. A failure is
 `SimAbort::NameAudit`. The sabotage twins plant #3834 and missing, resized and
 leaked objects; the #3834 twin also shows the footprint audit missing it.
 
+**Held sweeps.** The inline scheduler sweeps in one lock hold, so under the
+classic profiles no action ever meets a name the sweep has staged. With
+`SimProfile::with_held_sweeps` the simulator drives the background sweep's
+three phases through a runtime seam (`api/runtime/held_sweep.rs`), one action
+at a time: `hold_sweep` runs the mark, which stages its names; the first
+`advance_sweep` runs the quarantine publishes and source deletes; the second
+runs the fold-back, which forgets the names. A sweep is also held after every
+acknowledged delete, so the dead generation's tables are staged before
+anything re-creates the id, and `fork_retry` forks, deletes the child and
+forks into the same id again, as the engine's rollback of a failed fork does
+(#3845). While a sweep is held the audit also checks NAME-002: no live
+manifest names a staged object. A clean close first runs the held sweep to its
+fold-back; a crash drops it mid-phase. The new arms come after every other
+arm, so the classic and recovery streams draw as before. The recovery smoke
+sweep carries two held profiles (`classic+probes+held`, `pruning+held`).
+
 ## 4.12 — elle history checking
 
 **4.12a (landed): single-session lineage/temporal histories** — `history.rs`.

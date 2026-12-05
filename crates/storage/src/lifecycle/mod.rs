@@ -162,6 +162,8 @@ pub(crate) use durable::{
     LifecycleFootprintLiveFacts, LifecycleFootprintWatermark, LifecycleRecoveryBootstrapReport,
     PreparedPublishStep, PublishSlotsWait, WalSegmentClass, TABLE_OBJECT_SWEEP_MAX_OBJECTS,
 };
+#[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
+pub(crate) use durable::{SweepStageInputs, SweepStaged};
 #[allow(
     unused_imports,
     reason = "lifecycle scaffold exports define the local surface for later slices"
