@@ -4296,8 +4296,8 @@ fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> Li
             {
                 continue;
             }
-            let rows = branch_catalog
-                .branch_state(parent.source_branch_id())?
+            let source = branch_catalog.branch_state(parent.source_branch_id())?;
+            let rows = source
                 .fork_snapshot_rows(parent.fork_version(), descriptor.branch_id())
                 .map_err(branch_error)?;
             if rows.is_empty() {
@@ -4323,6 +4323,15 @@ fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> Li
                 appended_for_branch += 1;
             }
             if appended_for_branch > 0 {
+                // #3822: a child with no floor whose copy the rebuild just
+                // added holds none of the versions the source pruned, so it
+                // takes the source's floor with the coverage that attests it.
+                if rebuilt_child_takes_source_history(
+                    staged.retained_history_floor(),
+                    source.retained_history_floor(),
+                ) {
+                    staged.inherit_retained_history(source);
+                }
                 let current_descriptor = branch_catalog.lookup(descriptor.branch_id())?;
                 branch_catalog
                     .replace_active_branch_state_with_descriptor(current_descriptor, staged)?;
@@ -4334,6 +4343,23 @@ fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> Li
         }
     }
     Ok(())
+}
+
+/// #3822: whether a fork child the open's rebuild added rows to takes its
+/// source's retained history (`inherit_retained_history`: the floor, uncapped,
+/// and its coverage). Only a child that recovered no floor does. Its copy was
+/// volatile (a durable copy holds every source version the rebuild offers,
+/// unless its own prune dropped some, and a prune leaves a floor), so it holds
+/// only the versions the source kept. A child that recovered a floor keeps
+/// it: its manifest recorded either the floor it inherited at the fork, which
+/// is still its source's while its copy is volatile (DUR-008), or its own
+/// prune's floor, which covers every version the rebuild re-adds (#3824). A
+/// source with no floor has pruned nothing.
+fn rebuilt_child_takes_source_history(
+    child_floor: Option<CommitVersion>,
+    source_floor: Option<CommitVersion>,
+) -> bool {
+    child_floor.is_none() && source_floor.is_some()
 }
 
 /// Fresh release-published mirror cell seeded from the tracker's current visible version
@@ -4826,6 +4852,28 @@ mod coverage_reestablishment_tests {
         assert_eq!(recovered_timestamp_coverage(true, Some(v), unknown), None);
         // Coverage already established (not Unknown) is never overwritten.
         assert_eq!(recovered_timestamp_coverage(true, None, since), None);
+    }
+}
+
+#[cfg(test)]
+mod rebuilt_child_history_tests {
+    use super::rebuilt_child_takes_source_history;
+    use strata_core::CommitVersion;
+
+    // #3822: a rebuilt child takes its source's retained history only when
+    // it recovered no floor and the source has one. A child with a floor keeps
+    // it, even below the source's.
+    #[test]
+    fn rebuilt_child_takes_source_history_truth_table() {
+        let low = Some(CommitVersion::new(3));
+        let high = Some(CommitVersion::new(7));
+        assert!(rebuilt_child_takes_source_history(None, low));
+        assert!(rebuilt_child_takes_source_history(None, high));
+        assert!(!rebuilt_child_takes_source_history(None, None));
+        assert!(!rebuilt_child_takes_source_history(low, high));
+        assert!(!rebuilt_child_takes_source_history(low, low));
+        assert!(!rebuilt_child_takes_source_history(high, low));
+        assert!(!rebuilt_child_takes_source_history(low, None));
     }
 }
 
