@@ -635,6 +635,23 @@ impl BranchLocalState {
                 .any(|table| table.iter().any(|row| in_fork(row.row().commit_version())))
     }
 
+    /// #3822: does this fork child hold rows at or below `fork_version` outside
+    /// the tables `is_durable` confirms? Those rows are its copy of its source:
+    /// its own commits land above the fork version. Until the copy is durable,
+    /// every open rebuilds it from the source (`rebuild_fork_snapshot_rows`), so
+    /// a source that prunes those rows takes them from the child.
+    pub(crate) fn holds_volatile_rows_at_or_below(
+        &self,
+        fork_version: CommitVersion,
+        is_durable: &dyn Fn(&TableIdentity) -> bool,
+    ) -> bool {
+        self.has_in_fork_unsealed_rows(fork_version)
+            || self.owned_levels().iter().flatten().any(|table| {
+                table.facts().commit_range().min() <= fork_version
+                    && !is_durable(table.descriptor().identity())
+            })
+    }
+
     /// Recompute the cached table-shape aggregates from the branch's tables. Called
     /// at the `refresh_observed_row_facts` hook (every structural mutation) and by the
     /// debug oracle. Reads raw fields directly — never the cached accessors — so it is

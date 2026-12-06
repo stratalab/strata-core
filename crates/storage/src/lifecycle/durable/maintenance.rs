@@ -2616,7 +2616,8 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                     MaintenanceOutcome::new(task.kind(), MaintenanceOutcomeStatus::Deferred)
                         .with_reason(
                             "version-pruning proof became unsafe before publish \
-                         (input tables shared or retained-history floor moved)",
+                         (input tables shared, a fork child's copy volatile, or \
+                         retained-history floor moved)",
                         )
                         .with_stats(LifecycleStats::new(0, 0, 1, 1, 0));
                 return self.finish_locked_publish(task, outcome);
@@ -3643,6 +3644,31 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             .all(|table_ref| registry.reference_count(table_ref.table_identity()) == 1)
     }
 
+    /// #3822: true when no fork child of `branch_id` holds its copy of this
+    /// branch's rows outside durable tables (`holds_volatile_rows_at_or_below`).
+    /// Every open rebuilds such a copy from this branch, so a prune here would
+    /// take rows the child needs, and the child would lose them at the next
+    /// crash. A child whose state cannot be read counts as volatile. Delete
+    /// refuses on a broader rule, which also counts a durable copy (#3824).
+    fn fork_children_copies_are_durable(&self, branch_id: BranchId) -> bool {
+        let is_durable =
+            |identity: &crate::table::TableIdentity| self.table_catalog.is_durable_base(identity);
+        self.branch_catalog
+            .list_branches(false)
+            .into_iter()
+            .filter_map(|descriptor| {
+                descriptor
+                    .parent()
+                    .filter(|parent| parent.source_branch_id() == branch_id)
+                    .map(|parent| (descriptor.branch_id(), parent.fork_version()))
+            })
+            .all(|(child, fork_version)| {
+                self.branch_catalog.branch_state(child).is_ok_and(|state| {
+                    !state.holds_volatile_rows_at_or_below(fork_version, &is_durable)
+                })
+            })
+    }
+
     fn build_version_pruning_for_compaction(
         &self,
         branch_id: BranchId,
@@ -3704,6 +3730,11 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         {
             return None;
         }
+        // #3822: nor while a fork child's copy of this branch's rows is volatile.
+        // Last of the gates: it scans each child's memtable.
+        if !self.fork_children_copies_are_durable(branch_id) {
+            return None;
+        }
         let proof =
             crate::branch::pruning::BranchCompactionPruningProof::from_branch_state(branch, floor)
                 .ok()?
@@ -3729,8 +3760,9 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
     /// prunes — the proof's frozen shared-table gate cannot see a fork that
     /// changed neither this branch's fingerprint nor that gate (Hazard A) — or a
     /// concurrent prune may have moved the floor. This re-checks only the SAFETY
-    /// gates a concurrent op can flip (live shared-table safety, floor movement,
-    /// inherited layers, recovery health, timestamp coverage), and deliberately
+    /// gates a concurrent op can flip (live shared-table safety, a fork child's
+    /// volatile copy (#3822), floor movement, inherited layers, recovery health,
+    /// timestamp coverage), and deliberately
     /// NOT the content fingerprint, which a benign above-floor commit trips
     /// (Hazard B) and which is irrelevant to a below-floor drop. `false` → the
     /// caller defers and discards the pruned output; the next pass re-derives a
@@ -3741,6 +3773,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         proof: &crate::branch::pruning::BranchCompactionPruningProof,
     ) -> bool {
         let tables_unshared = self.branch_tables_unshared_with_other_branches(branch_id);
+        let fork_copies_durable = self.fork_children_copies_are_durable(branch_id);
         let recovery_healthy = self.current_recovery_health.is_healthy();
         let Ok(branch) = self.branch_catalog.branch_state(branch_id) else {
             return false;
@@ -3755,6 +3788,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             .is_none_or(|floor| branch.timestamp_coverage().covers_timestamp_floor(floor));
         pruning_publish_gates_hold(
             tables_unshared,
+            fork_copies_durable,
             recovery_healthy,
             inherited_layers_empty,
             floor_not_regressed,
@@ -6323,16 +6357,18 @@ fn deleted_scope_canceled_outcome(kind: MaintenanceTaskKind) -> MaintenanceOutco
 /// the live inputs.
 #[allow(
     clippy::fn_params_excessive_bools,
-    reason = "five independent safety gates, each a distinct live-branch condition; a struct would obscure the truth table"
+    reason = "six independent safety gates, each a distinct live-branch condition; a struct would obscure the truth table"
 )]
 const fn pruning_publish_gates_hold(
     tables_unshared: bool,
+    fork_copies_durable: bool,
     recovery_healthy: bool,
     inherited_layers_empty: bool,
     floor_not_regressed: bool,
     timestamp_coverage_ok: bool,
 ) -> bool {
     tables_unshared
+        && fork_copies_durable
         && recovery_healthy
         && inherited_layers_empty
         && floor_not_regressed
@@ -6888,12 +6924,27 @@ mod tests {
     // the caller defers. Each argument is independently load-bearing.
     #[test]
     fn pruning_publish_gates_hold_requires_every_safety_gate() {
-        assert!(pruning_publish_gates_hold(true, true, true, true, true));
-        assert!(!pruning_publish_gates_hold(false, true, true, true, true));
-        assert!(!pruning_publish_gates_hold(true, false, true, true, true));
-        assert!(!pruning_publish_gates_hold(true, true, false, true, true));
-        assert!(!pruning_publish_gates_hold(true, true, true, false, true));
-        assert!(!pruning_publish_gates_hold(true, true, true, true, false));
+        assert!(pruning_publish_gates_hold(
+            true, true, true, true, true, true
+        ));
+        assert!(!pruning_publish_gates_hold(
+            false, true, true, true, true, true
+        ));
+        assert!(!pruning_publish_gates_hold(
+            true, false, true, true, true, true
+        ));
+        assert!(!pruning_publish_gates_hold(
+            true, true, false, true, true, true
+        ));
+        assert!(!pruning_publish_gates_hold(
+            true, true, true, false, true, true
+        ));
+        assert!(!pruning_publish_gates_hold(
+            true, true, true, true, false, true
+        ));
+        assert!(!pruning_publish_gates_hold(
+            true, true, true, true, true, false
+        ));
     }
 
     #[test]

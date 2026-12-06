@@ -4451,6 +4451,108 @@ fn test_an_eager_fork_over_the_artifact_budget_falls_back_without_degrading() {
     }
 }
 
+/// #3822: a fork child whose copy of its source's rows is not yet in durable
+/// tables is rebuilt from the source at every open, so the source must not
+/// prune those rows. Here the copy is the volatile fallback of an over-budget
+/// eager fork, which the next open rebuilds into the child's memtable. The
+/// source then overwrites the row and runs a pruning compaction, and the
+/// process crashes before the child flushes. The child must still read the row
+/// it forked with. Direction controls: a durable eager child, and a volatile
+/// child that flushed its copy before the compaction, both leave the source
+/// free to prune.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_source_does_not_prune_rows_a_volatile_fork_copy_needs() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ForkCopy {
+        Volatile,
+        Durable,
+        FlushedBeforeThePrune,
+    }
+    for copy in [
+        ForkCopy::Volatile,
+        ForkCopy::Durable,
+        ForkCopy::FlushedBeforeThePrune,
+    ] {
+        let root = temp_dir_for_api_test("prune-volatile-fork-copy");
+        let backend = StorageBackend::local_fs(root.clone());
+        let open = |over_budget: bool| {
+            let mut options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                .with_version_retention_window(Some(1));
+            if over_budget {
+                let parts = crate::lifecycle::StorageRuntimeBudgetParts {
+                    generated_artifact_bytes: 64,
+                    ..Default::default()
+                };
+                options = options.with_storage_budget_for_test(
+                    crate::lifecycle::StorageRuntimeBudget::from_parts(parts).expect("budget"),
+                );
+            }
+            StorageRuntime::open_with_backend(options, &backend)
+                .map(StorageOpenOutcome::into_runtime)
+        };
+        let child = branch_with(0x92);
+        {
+            let runtime = open(copy != ForkCopy::Durable).expect("durable open");
+            runtime
+                .commit(&put_batch_for(branch(), b"k", b"forked"))
+                .expect("commit");
+            runtime
+                .branch(&branch_request(
+                    child,
+                    BranchAction::ForkCurrent { source: branch() },
+                ))
+                .expect("eager fork");
+            assert_eq!(
+                table_manifest_path(&root, child).exists(),
+                copy == ForkCopy::Durable,
+                "{copy:?}: only a durable eager child publishes a manifest at the fork"
+            );
+            // Dropped without a close: a crash.
+        }
+        {
+            let mut runtime = reopen_after_drop(|| open(false)).expect("reopen");
+            let flush = |runtime: &mut StorageRuntime<'_>, branch_id| {
+                runtime
+                    .maintenance(&MaintenanceRequest::new(
+                        MaintenanceTask::Flush,
+                        MaintenanceScope::Branch(branch_id),
+                    ))
+                    .expect("flush");
+            };
+            if copy == ForkCopy::FlushedBeforeThePrune {
+                flush(&mut runtime, child);
+            }
+            for index in 0..6_u8 {
+                runtime
+                    .commit(&put_batch_for(branch(), b"k", &[b'v', index]))
+                    .expect("commit");
+                if index % 3 == 2 {
+                    flush(&mut runtime, branch());
+                }
+            }
+            runtime
+                .force_branch_compaction_for_test(branch())
+                .expect("compaction");
+            assert_eq!(
+                runtime
+                    .retained_history_floor_for_test(branch())
+                    .expect("source floor")
+                    .is_some(),
+                copy != ForkCopy::Volatile,
+                "{copy:?}: the source prunes unless a volatile copy needs its rows"
+            );
+            // Dropped without a close: a crash.
+        }
+        let runtime = reopen_after_drop(|| open(false)).expect("reopen");
+        assert_eq!(
+            read_value(&runtime, child, b"k"),
+            Some(b"forked".to_vec()),
+            "{copy:?}: the child keeps the row it forked with"
+        );
+    }
+}
+
 /// #3845: the fork-table objects under a branch's own level-0 directory.
 #[cfg(feature = "localfs")]
 fn fork_table_objects(

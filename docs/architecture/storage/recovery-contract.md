@@ -64,8 +64,8 @@ Scope: durable local mode. Cache mode has no recovery.
 | Version clock | Rows, WAL, checkpoint, catalog anchors, floors | Max of four terms; the restored-state term is raised to one below each branch's floor (MVCC-008) | R5 | Fixed: #3806 |
 | Timestamp clock | Rows, WAL, checkpoint, timestamp floors | Max of three terms; the restored-state term counts each branch's timestamp floor (MVCC-007) | R5 | Fixed: #3807, #3806 |
 | Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790 |
-| Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork. The next commit after a reopen lands at or above every floor (#3806) | R3, R5, R6 | Fixed: #3795, #3801, #3806. Open: #3822 |
-| Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest; a child whose fork-time publish failed is published by its source's delete (#3835). Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809, #3835 |
+| Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork. The next commit after a reopen lands at or above every floor (#3806) | R3, R5, R6 | Fixed: #3795, #3801, #3806. Open: #3822 (a rebuilt child's floor) |
+| Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: the child's fork tables and manifest (#3795); a fallback copy holds nothing durable | Copy-on-write: manifest; a child whose fork-time publish failed is published by its source's delete (#3835). Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | Fixed: #3795, #3809, #3835; #3822 (rows: a source does not prune while a child's copy is volatile). Open: #3872 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
 | Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage at publish and at open, which a version below the floor needs no row for (#3804, #3829) | R1, R2 | Fixed: #3804, #3829 |
 | Table objects | Manifests and the release ledger | Mark, sweep, purge. A manifest recovery skips as dead is removed at the delete, by a publish in flight at the delete (#3837), and at every open, so the mark stops counting its tables as live (#3834) | R4 | Fixed: #3834, #3805, #3835, #3837 |
@@ -140,12 +140,15 @@ tables at the fork and publishes the child's manifest, which carries its
 inherited floor. The child's rows and floor then come from its own artifacts,
 not from its source. Recovery still runs the source rebuild for every
 layer-less child, but it appends only rows the child does not hold, so a
-durable child gains nothing it lacks; it cannot skip a child that has a
+durable child gains nothing it lacks (except versions its own prune dropped,
+#3824); it cannot skip a child that has a
 manifest, because a manifest does not prove the rows are covered (a rebuild's
 rows wait in memory, and a manifest published before they flush omits them).
 An eager fork whose tables cannot be written (over the generated-artifact
 budget, say) keeps its rows in memory and is rebuilt as before. Children forked
-before the fix keep the old behaviour (#3822). Clearing a source no longer
+before the fix keep the old behaviour (#3822). While any child's copy is not yet
+in durable tables, its source does not prune, so the rebuild still finds the
+rows it needs (#3822, DUR-008). Clearing a source no longer
 takes a durable eager child's rows (#3809's symptom), and D3 has since removed
 clear (M3).
 
@@ -184,6 +187,11 @@ comes back with a durable design that every recovery path respects (R4).
 - C: keep re-derivation and patch each gap: re-inherit the floor at recovery,
   and make the source's clear and prune respect eager dependents. The second
   part couples a source's retention to its children's fork points.
+
+#3822 adds C's prune half for the children A leaves volatile: an over-budget
+fork's fallback copy, the crash window, children forked before #3795, and
+rebuilt rows. Their source does not prune until the copy is durable (DUR-008).
+Delete keeps its broader refusal (#3824).
 
 ### D2. How does the timeline prove completeness?
 
