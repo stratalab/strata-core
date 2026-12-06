@@ -1720,11 +1720,12 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// The branch's publish slot is held across the removal: a background
     /// persist already in flight holds it until it records its manifest, so it
     /// cannot write the manifest back after the removal, and a deleted branch
-    /// starts no new publish. A busy slot or a failed removal leaves the
-    /// manifest to the next open (`remove_dead_table_manifests`); until then
-    /// the tables are only kept, never lost. The seeded branch's manifest
-    /// stays: recovery reads it before the branch catalog loads, whatever the
-    /// branch's status.
+    /// starts no new publish. A busy slot is that persist: its record finds the
+    /// branch deleted and removes the manifest it wrote, unless the persist
+    /// ends uncertain (#3837). A manifest left that way, or by a failed
+    /// removal, waits for the next open (`remove_dead_table_manifests`); until
+    /// then the tables are only kept, never lost. The seeded branch's manifest stays: recovery reads it
+    /// before the branch catalog loads, whatever the branch's status.
     fn remove_deleted_branch_table_manifest(&mut self, branch_id: BranchId) {
         if branch_id == self.initial_branch_id {
             return;
@@ -3265,8 +3266,9 @@ fn recover_per_branch_table_manifests(
         if descriptor.status() == LifecycleBranchStatus::Deleted {
             // #3834: dead to recovery, but the reclaim mark counts every
             // manifest on disk as live, so one the delete left behind (a
-            // refused removal, a busy publish slot, a crash before it, a
-            // delete from before #3834) would keep its tables forever.
+            // refused removal, a crash before it, a persist in flight at the
+            // delete whose record could not remove it (#3837), a delete from
+            // before #3834) would keep its tables forever.
             dead.push(branch_id);
             continue;
         }

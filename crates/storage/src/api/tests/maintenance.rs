@@ -7450,6 +7450,150 @@ fn test_a_branch_deleted_just_before_a_clean_close_leaves_none_of_its_tables() {
     );
 }
 
+/// #3837: a branch deleted while a background flush persists its table
+/// manifest off the lock. The persist holds the branch's publish slot, so the
+/// delete cannot remove the manifest. The record after the persist finds the
+/// branch deleted and removes the manifest instead of confirming it, and the
+/// clean close reclaims the branch's tables. Direction control: the same
+/// publish for a branch that stays live keeps its manifest and its row.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_branch_deleted_during_its_manifest_publish_leaves_none_of_its_tables() {
+    for delete in [false, true] {
+        let root = temp_dir_for_api_test("deleted-branch-in-flight-publish");
+        let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+        let mut runtime =
+            StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+                .expect("open")
+                .into_runtime();
+        let doomed = branch_with(0x3c);
+        runtime
+            .branch(&branch_request(doomed, BranchAction::Create))
+            .expect("create");
+        runtime
+            .commit(&put_batch_for(doomed, b"doomed", b"v"))
+            .expect("commit");
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(
+            runtime
+                .flush_publish_in_flight_worker_for_branch_for_test(doomed, held_tx, proceed_rx)
+                .expect("a durable runtime"),
+        );
+        held_rx
+            .recv()
+            .expect("the flush's manifest publish is in flight off-lock");
+        if delete {
+            runtime
+                .branch(&branch_request(doomed, BranchAction::Delete))
+                .expect("delete while the publish holds the branch's slot");
+        }
+        proceed_tx
+            .send(crate::api::runtime::InFlightPublishEnd::Persist)
+            .expect("the worker waits to persist");
+        assert!(worker.join().expect("worker thread"), "delete={delete}");
+        assert!(
+            !branch_data_objects(&root, doomed).is_empty(),
+            "delete={delete}: the flush wrote a table"
+        );
+        assert_eq!(
+            table_manifest_file(&root, doomed).exists(),
+            !delete,
+            "delete={delete}: only a live branch keeps the manifest its flush persisted"
+        );
+        drain_maintenance_to_idle(&mut runtime);
+        assert_eq!(
+            branch_data_objects(&root, doomed).is_empty(),
+            delete,
+            "delete={delete}: the session reclaims only a deleted branch's tables"
+        );
+        runtime.close().expect("close");
+        if delete {
+            assert_eq!(
+                branch_table_files(&root, doomed),
+                std::collections::BTreeSet::new(),
+                "the close leaves neither the deleted branch's manifest nor its tables"
+            );
+        }
+
+        let reopened = StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+                .with_maintenance_scheduling_policy(
+                    StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+                ),
+            backend,
+        )
+        .expect("reopen")
+        .into_runtime();
+        let audit = reopened
+            .diagnostics(
+                DiagnosticsRequest::new(DiagnosticsScope::Global)
+                    .with_detail(DiagnosticsDetail::Audit),
+            )
+            .expect("audit");
+        assert_eq!(
+            audit.footprint().unreferenced_objects(),
+            Some(0),
+            "delete={delete}"
+        );
+        if !delete {
+            assert_eq!(
+                latest_value(&reopened, doomed, b"doomed"),
+                Some(b"v".to_vec())
+            );
+        }
+    }
+}
+
+/// #3837 direction control: the seeded branch deleted while its flush
+/// persists its table manifest keeps that manifest, as its delete does
+/// (#3834). Recovery reads the seeded manifest before the branch catalog
+/// loads, whatever the branch's status, and proves the flush watermark
+/// against it.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_deleting_the_seeded_branch_during_its_manifest_publish_keeps_the_manifest() {
+    let root = temp_dir_for_api_test("deleted-seeded-branch-in-flight-publish");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    commit_and_flush(&mut runtime, branch(), b"flushed");
+    runtime
+        .commit(&put_batch(b"in-flight", b"1"))
+        .expect("commit");
+    let other = branch_with(0x3f);
+    runtime
+        .branch(&branch_request(other, BranchAction::Create))
+        .expect("create");
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(
+        runtime
+            .flush_publish_in_flight_worker_for_test(held_tx, proceed_rx)
+            .expect("a durable runtime"),
+    );
+    held_rx
+        .recv()
+        .expect("the flush's manifest publish is in flight off-lock");
+    runtime
+        .branch(&branch_request(branch(), BranchAction::Delete))
+        .expect("delete the seeded branch");
+    proceed_tx
+        .send(crate::api::runtime::InFlightPublishEnd::Persist)
+        .expect("the worker waits to persist");
+    assert!(worker.join().expect("worker thread"));
+    assert!(table_manifest_file(&root, branch()).exists());
+    drop(runtime);
+
+    reopen_after_drop(|| {
+        StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+    })
+    .expect("the reopen proves the flush watermark from the seeded manifest");
+}
+
 /// #3834: a delete that could not remove the branch's table manifest (here the
 /// backend refuses every delete for the session) still succeeds, and the next
 /// open removes the leftover manifest and reclaims the tables. The same repair
@@ -7582,6 +7726,62 @@ fn test_a_delete_whose_tombstone_never_published_keeps_the_branchs_manifest() {
     runtime
         .branch(&branch_request(kept, BranchAction::Delete))
         .expect_err("the tombstone publish fails");
+    assert!(table_manifest_file(&root, kept).exists());
+    drop(runtime);
+
+    let reopened = reopen_after_drop(|| {
+        StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+    })
+    .expect("reopen")
+    .into_runtime();
+    assert_eq!(
+        latest_value(&reopened, kept, b"only-in-the-manifest"),
+        Some(b"v".to_vec())
+    );
+}
+
+/// #3837: a delete whose tombstone publish fails while the branch's flush
+/// persists its table manifest off the lock. The delete leaves the branch
+/// deleted in memory only, so the record after the persist does not confirm
+/// the manifest, but it keeps it, as a failed delete does (#3834): a crash
+/// recovers the branch, still active, from it. A checkpoint has already let
+/// the WAL go, so the manifest is the only record of the flushed row.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_failed_delete_during_its_manifest_publish_keeps_the_branchs_manifest() {
+    let root = temp_dir_for_api_test("failed-delete-in-flight-publish");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let kept = branch_with(0x3d);
+    runtime
+        .branch(&branch_request(kept, BranchAction::Create))
+        .expect("create");
+    commit_and_flush(&mut runtime, kept, b"only-in-the-manifest");
+    checkpoint_now(&mut runtime);
+    runtime
+        .commit(&put_batch_for(kept, b"in-flight", b"v"))
+        .expect("commit");
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(
+        runtime
+            .flush_publish_in_flight_worker_for_branch_for_test(kept, held_tx, proceed_rx)
+            .expect("a durable runtime"),
+    );
+    held_rx
+        .recv()
+        .expect("the flush's manifest publish is in flight off-lock");
+    backend.inject_branch_catalog_publish_fault(true);
+    runtime
+        .branch(&branch_request(kept, BranchAction::Delete))
+        .expect_err("the tombstone publish fails");
+    proceed_tx
+        .send(crate::api::runtime::InFlightPublishEnd::Persist)
+        .expect("the worker waits to persist");
+    assert!(worker.join().expect("worker thread"));
     assert!(table_manifest_file(&root, kept).exists());
     drop(runtime);
 

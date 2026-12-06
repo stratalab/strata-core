@@ -296,20 +296,27 @@ is gone; its names are a forbidden-string guard in the retention tests.)
 (`load_all_current`), so the set of manifests on disk must be the set recovery honours. A
 manifest recovery skips as dead would otherwise keep its tables live forever. Two kinds exist:
 a Deleted branch's manifest, and a re-created parentless branch's predecessor's manifest
-(#2830). Two sites remove them:
+(#2830). Three sites remove them:
 - **At delete.** The delete removes the branch's manifest once its tombstone publish has
   returned durable, holding the branch's publish slot so an in-flight persist cannot write it
   back (`remove_deleted_branch_table_manifest`). The seeded branch is the exception: recovery
   reads its manifest before the branch catalog loads, whatever its status, so it stays.
+- **After an in-flight persist.** A busy slot at the delete is a background persist for the
+  branch. Its manifest carries the generation it was built for, and its record finds that
+  generation deleted, or the id re-created, and removes the manifest it wrote instead of
+  confirming it (`record_persisted_manifest`, #3837). It removes only a manifest whose
+  sequence is its own, never the seeded branch's, and only once the delete has finished: the
+  delete drops the persist's pending publication only after its tombstone is durable. A delete
+  whose tombstone publish failed is deleted in memory only, and the branch recovers active from
+  the manifest.
 - **At every open.** Manifest recovery collects the dead manifests
   (`recover_per_branch_table_manifests`). The open removes them only after a durable re-publish
   of the branch catalog, because both verdicts rest on the catalog, and a visible catalog may
   not yet be durable (#3671's class). It also skips the removal when recovery health stops
   maintenance (`remove_dead_table_manifests`).
 
-The open covers a refused removal, a busy slot (a background persist for the branch in flight
-at the delete: its tables are kept, never lost, for the rest of the session, #3837), a crash between
-the tombstone and the removal, and databases deleted before the fix.
+The open covers a refused removal, a crash between the tombstone and either removal, and
+databases deleted before the fix.
 
 A live branch names whatever it shares with a deleted one in its own manifest's inherited
 layers (COW-005, DUR-008's layered exemption), and within a session the in-memory pins cover a
@@ -322,8 +329,13 @@ fails rather than proceed without it.
 (`lifecycle/durable/maintenance.rs`). Verify the union covers owned + inherited + pinned across
 every live branch, and that the only physical delete path is the quarantine sweep over
 proven-unreachable objects. Verify that every manifest recovery skips as dead is collected for
-removal, and that both #3834 removal sites run only on a durable catalog. Tests:
+removal, and that all three removal sites run only on a durable catalog. The in-flight record
+reads the delete's durability from the branch's pending publication, so verify that
+`clear_branch_frontier` runs only after the delete's tombstone is durable, and that nothing else
+drops a pending publication while its persist holds the slot. Tests:
 `test_a_branch_deleted_just_before_a_clean_close_leaves_none_of_its_tables`,
+`test_a_branch_deleted_during_its_manifest_publish_leaves_none_of_its_tables`,
+`test_a_failed_delete_during_its_manifest_publish_keeps_the_branchs_manifest`,
 `test_a_reopen_reclaims_the_tables_of_a_branch_whose_delete_left_its_manifest`,
 `test_a_delete_whose_tombstone_never_published_keeps_the_branchs_manifest`,
 `test_deleting_the_seeded_branch_keeps_its_manifest_for_recovery`,
@@ -2987,8 +2999,9 @@ whether it holds today and, if not, which open issue breaks it.
 
 NAME-001 to NAME-003 become true by construction once every table object is named per
 attempt (#3858): no two attempts then share a name, so nothing is adopted. For the table
-manifest, NAME-004 to NAME-006 hold once manifests record their generation and the publish
-phase checks it (closing #3837), and every manifest writer claims the publish slot (#3848).
+manifest, the background publish records its generation and its record checks it (#3837).
+NAME-004 to NAME-006 hold once every manifest write records its generation and recovery
+fences on it (#3866), and every manifest writer claims the publish slot (#3848).
 The parent link stays open (#3818, partly #3860). The mechanisms in use until then are
 DUR-016 (adoption and the sweep), DUR-019 (publish slots) and COW-001 (dead manifests).
 
@@ -3125,11 +3138,12 @@ The records in scope are:
 COW-007 fences WAL replay by generation, and COW-008 fences durable bases. This rule extends
 that fencing to the per-branch records.
 
-**Status: WEAKENED (#3837, #3818).**
-- **The stamp exists but is not written.** The table manifest format carries
+**Status: WEAKENED (#3866, #3818).**
+- **The stamp is written by the background publish only.** The table manifest format carries
   `branch_generation`, and each inherited layer carries `source_branch_generation`. The golden
-  vectors cover both. Production writes `None` in both (`build_manifest_with_sequence` and
-  `manifest_inherited_layers`, `lifecycle/table_manifest.rs`).
+  vectors cover both. The background publish stamps the manifest's generation
+  (`begin_off_lock_publish`, #3837). Publishes under the lock write `None` (`build_manifest`),
+  and so does every inherited layer (`manifest_inherited_layers`, `lifecycle/table_manifest.rs`).
 - **At open, heuristics stand in.** A parentless branch's manifest whose newest version is at
   or below the branch's `created_at` is dead (#2830, `recover_per_branch_table_manifests`).
   The test applies only when `created_at` is set, and the seeded branch is skipped entirely.
@@ -3138,18 +3152,22 @@ that fencing to the per-branch records.
     that has held data keeps a table. Branch clear, which could empty one, was removed (#3793).
   - Fork children are exempt. They rely on the fork removing the stale manifest
     (`remove_stale_fork_child_manifest`, #2833) while holding the destination's slot (#3836).
-- **At runtime, nothing checks.** `finish_publish_phase` confirms a persisted manifest by
-  branch id, with no generation check (#3837).
+- **At runtime, the background publish checks.** `finish_publish_phase` confirms a manifest
+  persisted off the lock only while the generation stamped in it is the branch's live one.
+  Otherwise it removes the manifest (`record_persisted_manifest`, #3837). A publish under the
+  lock needs no check: it builds, writes and records with no window for a delete.
 - **The parent link names no generation** (#3818). A full fix is a format change and stays
   parked. The simulator reaches the case #3766's fence misses, a parent deleted and re-created
   with no commit since the child's fork: `pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child`.
 
 **Audit**: For each record family above, find where it is written and where it is read.
 Verify that the reader compares the record's generation with the live generation. Until
-#3837 lands, verify instead that one of the fences above covers that reader. A new object
+#3866 lands, verify instead that one of the fences above covers that reader. A new object
 family keyed by branch id joins this list. Tests:
-`recreate_after_flush_does_not_resurrect_predecessor_tables` and
-`test_a_refork_waits_out_a_dead_generations_manifest_publish` (`api/tests/branch.rs`).
+`recreate_after_flush_does_not_resurrect_predecessor_tables`,
+`test_a_refork_waits_out_a_dead_generations_manifest_publish` and
+`test_a_branch_recreated_during_its_manifest_publish_keeps_no_dead_manifest`
+(`api/tests/branch.rs`).
 
 ### NAME-005: One writer per per-branch record at a time
 
@@ -3186,15 +3204,22 @@ referenced becomes unreachable (COW-001). A record left in place does two kinds 
 - it keeps its tables live, because the reclaim mark reads every manifest on disk (#3834);
 - it can be served as a later generation's record (#2830, #3836).
 
-**Status: WEAKENED (#3837).** COW-001's "Dead manifests" paragraph covers the mechanism:
+**Status: WEAKENED (#3866).** COW-001's "Dead manifests" paragraph covers the mechanism:
 - the delete removes the manifest once its tombstone is durable, holding the slot
   (`remove_deleted_branch_table_manifest`);
+- a background persist that held the slot at the delete removes the manifest it wrote when it
+  records, because the generation stamped in it is no longer live, once the delete's tombstone
+  is durable (`record_persisted_manifest`, #3837);
 - every open removes the manifests recovery skips as dead (`remove_dead_table_manifests`).
 
-Three cases leave the manifest in place at the delete:
-- **A busy slot.** The removal is skipped, and the persist in flight then confirms the dead
-  generation's manifest by branch id, so its tables stay until the next open (#3837).
-- **A failed removal.** The manifest stays until the next open.
+Two cases leave the manifest in place:
+- **A removal that fails or is skipped.** Either removal fails; the record cannot read the
+  manifest on disk; the persist ends uncertain and records debt instead of recording; or the
+  persist outlives the close's wait for the slot (#3848). The manifest stays until the next
+  open. A delete whose tombstone publish failed keeps it too, with the branch live on disk.
+  That open finds a Deleted
+  branch's manifest dead by its status, and a re-created parentless branch's predecessor's by
+  NAME-004's heuristics until recovery fences on the generation (#3866).
 - **The seeded branch.** Its manifest is never removed: recovery reads it before the branch
   catalog loads.
 
@@ -3202,8 +3227,11 @@ A re-create in the same session relies on NAME-004's fences until the next open.
 
 **Audit**: Follow COW-001's dead-manifest audit. Then, for each record family of NAME-004,
 find what removes or fences it at delete and at open. Tests:
-`test_a_branch_deleted_just_before_a_clean_close_leaves_none_of_its_tables` and
-`test_a_reopen_reclaims_the_tables_of_a_branch_whose_delete_left_its_manifest`
+`test_a_branch_deleted_just_before_a_clean_close_leaves_none_of_its_tables`,
+`test_a_reopen_reclaims_the_tables_of_a_branch_whose_delete_left_its_manifest`,
+`test_a_branch_deleted_during_its_manifest_publish_leaves_none_of_its_tables`,
+`test_a_failed_delete_during_its_manifest_publish_keeps_the_branchs_manifest` and
+`test_deleting_the_seeded_branch_during_its_manifest_publish_keeps_the_manifest`
 (`api/tests/maintenance.rs`).
 
 ## How to Use This Catalog
