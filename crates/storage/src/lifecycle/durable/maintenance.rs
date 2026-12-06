@@ -2756,6 +2756,16 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 return self.finish_locked_publish(task, outcome);
             }
         };
+        // #3837: the manifest carries the generation it is built for. The
+        // record after the off-lock persist compares it with the branch's live
+        // generation, since a delete or a re-create may land meanwhile.
+        let generation = match self.branch_catalog.lookup(branch_id) {
+            Ok(descriptor) => descriptor.generation(),
+            Err(error) => {
+                let outcome = table_manifest_debt_outcome(base_outcome, error);
+                return self.finish_locked_publish(task, outcome);
+            }
+        };
         let manifest = {
             let branch = match self.branch_catalog.branch_state(branch_id) {
                 Ok(branch) => branch,
@@ -2764,10 +2774,11 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                     return self.finish_locked_publish(task, outcome);
                 }
             };
-            match self
-                .table_catalog
-                .build_manifest_with_sequence(branch, reserved)
-            {
+            match self.table_catalog.build_manifest_with_sequence(
+                branch,
+                reserved,
+                Some(generation),
+            ) {
                 Ok(manifest) => manifest,
                 Err(error) => {
                     let outcome = table_manifest_debt_outcome(base_outcome, error);
@@ -2841,7 +2852,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             task,
             branch_id,
             base_outcome,
-            manifest: _,
+            manifest,
             manifest_objects,
             service: _,
             budget: _,
@@ -2861,9 +2872,8 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         let outcome = match post {
             PreparedPublishPost::Flush => match write_result {
                 Ok(_write) => {
-                    self.table_catalog
-                        .confirm_reserved_manifest_published(branch_id, manifest_objects);
-                    flush_published = true;
+                    flush_published =
+                        self.record_persisted_manifest(branch_id, &manifest, manifest_objects);
                     base_outcome
                 }
                 // Publication-uncertain persist: the pending publication registered at guard
@@ -2879,6 +2889,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 let outcome = self.fold_rewrite_publish(
                     write_result,
                     branch_id,
+                    &manifest,
                     manifest_objects,
                     *outcome,
                     LifecycleCompactionOutcome::manifest_debt,
@@ -2892,6 +2903,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 let outcome = self.fold_rewrite_publish(
                     write_result,
                     branch_id,
+                    &manifest,
                     manifest_objects,
                     *outcome,
                     LifecycleMaterializationOutcome::manifest_debt,
@@ -2943,17 +2955,86 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         &mut self,
         write_result: LifecycleResult<TableManifestWrite>,
         branch_id: BranchId,
+        manifest: &TableManifest,
         manifest_objects: std::sync::Arc<std::collections::BTreeSet<crate::object::ObjectName>>,
         outcome: T,
         manifest_debt: impl FnOnce(T, LifecycleError) -> T,
     ) -> T {
         match write_result {
             Ok(_write) => {
-                self.table_catalog
-                    .confirm_reserved_manifest_published(branch_id, manifest_objects);
+                self.record_persisted_manifest(branch_id, manifest, manifest_objects);
                 outcome
             }
             Err(error) => manifest_debt(outcome, error),
+        }
+    }
+
+    /// #3837: confirm a manifest a background publish persisted off the lock,
+    /// if the generation it was built for still owns the branch. The persist
+    /// holds the branch's publish slot, so a delete meanwhile could not remove
+    /// the manifest, and a parentless create may since have re-created the
+    /// id. Confirming would re-advance the frontier the delete cleared and pin
+    /// the dead generation's tables, so the manifest is removed instead, as the
+    /// delete would have removed it. Returns whether the manifest was
+    /// confirmed.
+    fn record_persisted_manifest(
+        &mut self,
+        branch_id: BranchId,
+        manifest: &TableManifest,
+        names: std::sync::Arc<std::collections::BTreeSet<crate::object::ObjectName>>,
+    ) -> bool {
+        // An id the catalog does not hold has no live generation to record for.
+        let live = self
+            .branch_catalog
+            .lookup(branch_id)
+            .ok()
+            .filter(|descriptor| {
+                descriptor.status() == crate::lifecycle::LifecycleBranchStatus::Active
+            })
+            .map(|descriptor| descriptor.generation().get());
+        if persisted_manifest_generation_is_live(manifest.branch_generation(), live) {
+            self.table_catalog
+                .confirm_reserved_manifest_published(branch_id, names);
+            return true;
+        }
+        self.remove_dead_generation_manifest(branch_id, manifest.manifest_sequence());
+        false
+    }
+
+    /// #3837: remove the manifest a background publish persisted for a
+    /// generation that no longer owns the branch, as the delete would have.
+    /// Three guards keep a manifest something still needs:
+    /// - The seeded branch's stays, as at its delete (#3834): recovery reads
+    ///   it before the branch catalog loads.
+    /// - The delete must have finished. It changes the catalog in memory
+    ///   before its publish, and drops this persist's pending publication only
+    ///   once its tombstone is durable. One still registered means it did not
+    ///   finish: the branch may recover active from this manifest, which a
+    ///   failed delete keeps (#3834).
+    /// - Only the manifest this persist wrote is removed. A publish under the
+    ///   lock that does not claim the slot (the close drain's flush, #3848)
+    ///   may since have written the live generation's.
+    ///
+    /// Best-effort, like the delete's removal: the next open finds a manifest
+    /// left here dead.
+    fn remove_dead_generation_manifest(&self, branch_id: BranchId, persisted_sequence: u64) {
+        if branch_id == self.initial_branch_id
+            || self.table_catalog.has_pending_publication(branch_id)
+        {
+            return;
+        }
+        // A manifest that cannot be read is left in place: whose it is decides
+        // the removal, and the next open decides again.
+        let on_disk = self
+            .services
+            .table_manifest()
+            .load_current(branch_id)
+            .ok()
+            .flatten()
+            .map(|on_disk| on_disk.manifest_sequence());
+        if persisted_manifest_is_on_disk(on_disk, persisted_sequence) {
+            // Best-effort, as above.
+            let _ = self.services.table_manifest().remove_manifest(branch_id);
         }
     }
 
@@ -6258,6 +6339,23 @@ const fn pruning_publish_gates_hold(
         && timestamp_coverage_ok
 }
 
+/// #3837: whether a manifest a background publish persisted belongs to the
+/// branch's live generation. `stamped` is the generation it was built for;
+/// `live` is the branch's generation while it is active, `None` once it is
+/// deleted. An unstamped manifest counts as live: a dead manifest kept only
+/// keeps its tables until the next open, while a live one removed would lose
+/// them.
+fn persisted_manifest_generation_is_live(stamped: Option<u64>, live: Option<u64>) -> bool {
+    live.is_some_and(|live| stamped.is_none_or(|stamped| stamped == live))
+}
+
+/// #3837: whether the branch's manifest on disk is still the one a background
+/// publish persisted. Manifest sequences are unique in a database, so a
+/// manifest written since carries another.
+fn persisted_manifest_is_on_disk(on_disk_sequence: Option<u64>, persisted_sequence: u64) -> bool {
+    on_disk_sequence == Some(persisted_sequence)
+}
+
 fn global_retention_maintenance_outcome(
     snapshot_outcome: &LifecycleSnapshotPruningOutcome,
     retention_outcome: &LifecycleRetentionOutcome,
@@ -6758,8 +6856,33 @@ fn table_object_service_error(error: crate::service::TableObjectServiceError) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{checkpoint_created_at, pruning_publish_gates_hold};
+    use super::{
+        checkpoint_created_at, persisted_manifest_generation_is_live,
+        persisted_manifest_is_on_disk, pruning_publish_gates_hold,
+    };
     use strata_core::Timestamp;
+
+    // #3837: a persisted manifest is confirmed only for the branch's live
+    // generation; an unstamped one keeps the old confirm.
+    #[test]
+    fn persisted_manifest_generation_is_live_only_for_the_active_generation() {
+        assert!(persisted_manifest_generation_is_live(Some(1), Some(1)));
+        assert!(persisted_manifest_generation_is_live(None, Some(1)));
+        // Re-created: another generation owns the id.
+        assert!(!persisted_manifest_generation_is_live(Some(1), Some(2)));
+        assert!(!persisted_manifest_generation_is_live(Some(2), Some(1)));
+        // Deleted.
+        assert!(!persisted_manifest_generation_is_live(Some(1), None));
+        assert!(!persisted_manifest_generation_is_live(None, None));
+    }
+
+    // #3837: only the manifest the persist wrote is removed.
+    #[test]
+    fn persisted_manifest_is_on_disk_only_while_its_sequence_is_current() {
+        assert!(persisted_manifest_is_on_disk(Some(7), 7));
+        assert!(!persisted_manifest_is_on_disk(Some(8), 7));
+        assert!(!persisted_manifest_is_on_disk(None, 7));
+    }
 
     // #3526: the off-lock pruning publish gate — every safety input must hold, or
     // the caller defers. Each argument is independently load-bearing.

@@ -222,6 +222,14 @@ impl LifecycleDurableTableCatalog {
         self.confirmed_frontiers.contains_key(branch_id.as_bytes())
     }
 
+    /// #3837: whether a publication of the branch is still pending: neither a
+    /// confirmed publish has superseded it nor the branch's delete dropped it.
+    /// The delete drops it (`clear_branch_frontier`) only once its tombstone
+    /// is durable.
+    pub(crate) fn has_pending_publication(&self, branch_id: BranchId) -> bool {
+        self.pending_publications.contains_key(branch_id.as_bytes())
+    }
+
     /// #3835: forgets the branch's confirmed manifest once that manifest is
     /// durably gone: a fork removing a dead generation's manifest under the id
     /// it reuses. The dead generation's entry outlives its delete when the
@@ -321,13 +329,18 @@ impl LifecycleDurableTableCatalog {
         &self,
         branch: &BranchLocalState,
     ) -> LifecycleResult<TableManifest> {
-        self.build_manifest_with_sequence(branch, self.next_manifest_sequence)
+        self.build_manifest_with_sequence(branch, self.next_manifest_sequence, None)
     }
 
+    /// `branch_generation` is the generation the manifest is built for. The
+    /// background publish stamps it, so its record after the off-lock persist
+    /// can tell a manifest of a deleted or re-created generation (#3837).
+    /// Publishes under the lock write `None` (#3866).
     pub(crate) fn build_manifest_with_sequence(
         &self,
         branch: &BranchLocalState,
         manifest_sequence: u64,
+        branch_generation: Option<crate::commit::CommitBranchGeneration>,
     ) -> LifecycleResult<TableManifest> {
         // BS4.4g: collect the per-table put/tombstone split in the same walk that builds the
         // manifest's table records, so `row_splits` is positionally aligned with the tables
@@ -351,7 +364,7 @@ impl LifecycleDurableTableCatalog {
         }
         TableManifest::new(
             branch.branch_id(),
-            None,
+            branch_generation.map(crate::commit::CommitBranchGeneration::get),
             manifest_sequence,
             levels,
             inherited_layers,

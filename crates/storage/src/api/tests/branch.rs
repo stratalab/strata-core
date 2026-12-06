@@ -4604,3 +4604,66 @@ fn test_a_refork_waits_out_a_dead_generations_manifest_publish() {
         );
     }
 }
+
+/// #3837: a branch deleted and re-created as generation 2 while generation
+/// 1's flush persists its table manifest off the lock. A parentless create
+/// does not wait for the id's publish slot, so the record after the persist
+/// finds the id live again. The generation the manifest was built for shows
+/// it is generation 1's: the record removes it rather than confirming the dead
+/// generation's tables as the live one's. The reopen half checks direction
+/// only: recovery's #2830 fence would keep the dead row dead either way.
+#[cfg(all(unix, feature = "localfs"))]
+#[test]
+fn test_a_branch_recreated_during_its_manifest_publish_keeps_no_dead_manifest() {
+    let root = temp_dir_for_api_test("recreate-under-in-flight-publish");
+    let backend: &'static StorageBackend =
+        crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = open_deterministic(backend);
+    let name = branch_with(0x77);
+    runtime
+        .branch(&create_request(name))
+        .expect("create generation 1");
+    put_at(&mut runtime, name, b"dead", b"gone", 10);
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(
+        runtime
+            .flush_publish_in_flight_worker_for_branch_for_test(name, held_tx, proceed_rx)
+            .expect("a durable runtime"),
+    );
+    held_rx
+        .recv()
+        .expect("generation 1's flush publish is in flight off-lock");
+    runtime
+        .branch(&branch_request(name, BranchAction::Delete))
+        .expect("delete generation 1");
+    runtime
+        .branch(&BranchRequest::new(
+            name,
+            BranchAction::Create,
+            Some(BranchGeneration::new(2)),
+        ))
+        .expect("a parentless create does not wait for the publish slot");
+    put_at(&mut runtime, name, b"fresh", b"alive", 20);
+    proceed_tx
+        .send(crate::api::runtime::InFlightPublishEnd::Persist)
+        .expect("the worker waits to persist");
+    assert!(worker.join().expect("worker thread"));
+    assert!(
+        !table_manifest_path(&root, name).exists(),
+        "generation 1's persisted manifest is removed, not kept as generation 2's"
+    );
+    runtime.close().expect("close");
+
+    let reopened = open_deterministic(backend);
+    assert_eq!(
+        read_value(&reopened, name, b"dead"),
+        None,
+        "the dead generation's row stays dead"
+    );
+    assert_eq!(
+        read_value(&reopened, name, b"fresh"),
+        Some(b"alive".to_vec())
+    );
+}

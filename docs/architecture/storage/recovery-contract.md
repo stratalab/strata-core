@@ -68,7 +68,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: nothing durable | Copy-on-write: manifest; a child whose fork-time publish failed is published by its source's delete (#3835). Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | #3795, #3809, #3835 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
 | Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage at publish and at open, which a version below the floor needs no row for (#3804, #3829) | R1, R2 | Fixed: #3804, #3829 |
-| Table objects | Manifests and the release ledger | Mark, sweep, purge. A manifest recovery skips as dead is removed at the delete and at every open, so the mark stops counting its tables as live (#3834) | R4 | Fixed: #3834, #3805, #3835 |
+| Table objects | Manifests and the release ledger | Mark, sweep, purge. A manifest recovery skips as dead is removed at the delete, by a publish in flight at the delete (#3837), and at every open, so the mark stops counting its tables as live (#3834) | R4 | Fixed: #3834, #3805, #3835, #3837 |
 
 ## The three root mechanisms
 
@@ -262,18 +262,24 @@ comes back with a durable design that every recovery path respects (R4).
   honours:
   - the delete removes the branch's table manifest once the tombstone is
     durable;
+  - a background publish for the branch in flight at the delete holds the
+    branch's publish slot, so the delete leaves the manifest to it. The
+    manifest carries the generation it was built for, and once that generation
+    is no longer live the publish's record removes it instead of confirming it,
+    once the delete's tombstone is durable (#3837);
   - every open removes the manifests recovery skipped as dead, after a durable
     re-publish of the branch catalog. Those are a Deleted branch's, and a
     re-created branch's predecessor's (#2830).
 
   The seeded branch's manifest stays, because recovery reads it whatever the
-  branch's status. A branch deleted just before a clean close leaves none of its
-  table objects unless something defers that, and each such case is recorded or
-  temporary:
+  branch's status. A branch deleted just before a clean close leaves none of
+  its table objects unless something defers that, and each such case is
+  recorded or temporary:
   - a held reader or the close's reclaim budget, either of which records a
     deferral;
-  - a background publish for the branch in flight at the delete, which leaves
-    the manifest for the next open (#3837).
+  - a manifest the in-flight publish's record could not remove (its persist
+    ended uncertain), or a publish the close does not wait out (#3848). The
+    next open removes the manifest.
 
   That settles #3805.
 
