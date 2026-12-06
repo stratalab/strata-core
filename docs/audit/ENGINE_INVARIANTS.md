@@ -400,7 +400,9 @@ layer-less fork child re-materializes from its source (`rebuild_fork_snapshot_ro
 multi-pass loop handles fork chains. Layered children recover their inherited layers from
 their OWN manifest, never from a directory scan of the source. A layer-less child is
 re-materialized on every reopen, appending only rows it does not already hold, so an eager child
-that published its rows as durable tables at the fork (#3795) gains nothing it lacks. A present
+that published its rows as durable tables at the fork (#3795) gains nothing it lacks, unless its
+own prune dropped versions the source still holds (#3824): the rebuild re-adds those to its
+memtable, and they hold the source's pruning until it flushes (DUR-008). A present
 manifest is NOT proof a layer-less child's rows are covered: the rebuild's rows wait in the
 memtable, unlogged and fenced out of checkpoints, and a manifest published before they flush
 omits them, so the rebuild must not be skipped for a child that has one. A Deleted source is skipped
@@ -1113,7 +1115,10 @@ the compaction degrades to KeepAll rather than building a proof that will be rej
 apply. In particular a floor whose timestamp coverage is `Unknown` skips pruning up front
 instead of hard-failing the maintenance task (#3520) — the coverage-vs-floor rule
 (`BranchTimestampCoverage::covers_timestamp_floor`) is one predicate shared by the builder's
-skip and the apply-time `validate_timestamp_floor` rejection.
+skip and the apply-time `validate_timestamp_floor` rejection. The builder also returns no
+proof while a fork child holds a volatile copy of the branch's rows (DUR-008, #3822). That
+gate is not a proof field: the builder and the publish re-check evaluate it, and the
+foreground path needs no re-check because it builds and applies under one lock hold.
 
 REOPEN COVERAGE (#3524): a recovered branch defaults to `Unknown` coverage (only a
 born-in-process branch is marked complete; the manifest's retained-history extension
@@ -1134,8 +1139,9 @@ content-bound to the active memtable, so a benign above-floor commit would trip 
 proof's `candidate_tables_not_shared` gate is a FROZEN boolean that a concurrent fork of this
 branch (changing neither this branch's fingerprint nor that boolean) does not flip. So the
 publish path RE-VALIDATES against the LIVE branch, checking only the safety gates a
-concurrent op can flip — live shared-table safety, retained-history-floor movement, inherited
-layers, recovery health, timestamp coverage — and DEFERS (discarding the pruned output) when
+concurrent op can flip — live shared-table safety, a fork child's volatile copy (#3822),
+retained-history-floor movement, inherited layers, recovery health, timestamp coverage — and
+DEFERS (discarding the pruned output) when
 any fails, mirroring the stale-candidate deferral. The content fingerprint is deliberately
 NOT re-checked there: dropping below-floor versions is invariant to concurrent above-floor
 commits (input-table freshness is covered by `require_candidate_current`, the floor rises
@@ -1171,6 +1177,7 @@ tables, and that the plan is built with no runtime registry
 `test_deleting_a_fork_keeps_health_and_version_pruning`. Off-lock pins
 (`lifecycle/tests/durable.rs`): `test_background_compaction_prunes_under_retention` (prunes),
 `test_background_prune_defers_when_fork_shares_tables_mid_window` (Hazard A → defer),
+`test_background_prune_defers_when_a_volatile_fork_copy_appears_mid_window` (#3822 → defer),
 `test_background_prune_publishes_despite_concurrent_above_floor_commit` (Hazard B → still
 prunes), and the `pruning_publish_gates_hold` truth table.
 
@@ -2065,8 +2072,42 @@ Such a child no longer depends on its source, but this refusal still applies to 
 catalog cannot tell it from one that kept its rows in memory. Narrowing the refusal, and
 skipping the recovery rebuild for such a child, need a durable marker (#3824).
 
+A prune also destroys source rows: a pruning compaction drops below-floor versions, and the
+next open rebuilds a child from what is left. So a source does not prune while a fork child
+holds rows at or below its fork version outside the tables a landed manifest lists (#3822).
+The durability test is the table catalog's confirmed frontier (`is_durable_base`), which is
+what recovery loads; a table the catalog merely records does not count. Such rows sit in the
+child's memtable, where every rebuild appends them unlogged: after any open of a child whose
+copy is not in its own confirmed tables, and, for a durable child, the versions its own prune
+dropped that the source still holds (#3824). Or they sit in an unconfirmed table: the
+uncataloged copy of an eager fork that could not write its tables, a hybrid copy-on-write
+child's unsealed-rows table before its manifest lands, or a flush or compaction output whose
+manifest has not landed. The child's own commits never count. They sit above the fork
+version, because the recovered clock resumes above every fork anchor and `created_at`
+(MVCC-008), and replay and checkpoint installs drop a fork child's rows at or below
+`created_at` (COW-007, DUR-010) (`holds_volatile_rows_at_or_below`, `branch/state.rs`). The
+proof builder returns no proof while one does (`fork_children_copies_are_durable` in
+`build_version_pruning_for_compaction`, `lifecycle/durable/maintenance.rs`), and the off-lock
+publish checks it again (ARCH-005). This rule reads the child's live state, which shows which
+rows are durable, so it is narrower than the delete refusal, which cannot see table
+durability: a durable eager child leaves its source free to prune.
+
+A copy-on-write child's inherited layers are not this rule's to check. While the source holds
+the shared tables, the shared-table gate refuses the prune. A child whose layers no confirmed
+manifest records (#3835) recorded health debt when its fork-time publish failed, and health
+debt stops all pruning for the session (ARCH-005); the next open rebuilds the child into its
+memtable, which this rule sees. That leg rests on the debt: a change that stops recording it
+must add the leg here.
+
+A child that never flushes its copy keeps its source from pruning, which costs disk, not data
+(#3872). That is the steady state for an idle child whose rebuilt rows total under
+`CLOSE_FLUSH_MIN_DELTA_BYTES` (`lifecycle/durable/close.rs`): a clean close does not flush
+them, the checkpoint does not keep them (DUR-010), and the next open rebuilds them. A durable
+eager child re-enters it at every open while the rebuild re-adds versions its own prune
+dropped (#3824).
+
 Delete is the only destructive branch operation storage offers, and so the only one this
-refusal must guard. Branch clear swapped in an empty in-memory state with no durable record,
+refusal must guard (a prune is maintenance, and the rule above guards it). Branch clear swapped in an empty in-memory state with no durable record,
 skipped this refusal (#3809), and came back on every recovery path (#3793); recovery
 contract D3 removed it. `crates/storage/tests/branch_clear_absence.rs` keeps it out: a
 destructive branch operation may return only with a durable record every recovery path
@@ -2106,7 +2147,17 @@ direction. Rebuild idempotence: the elision loop in `rebuild_fork_snapshot_rows`
 `contains_internal_key_probes_the_whole_local_stack` (branch/tests/flush_install.rs)
 pins the probe truth table. Origin: #2820; durability gate: #2855 (DST seeds 183,
 134); rebuild idempotence: #2859 family A (DST seed 794 canonical, 29 deep-shape
-seeds incl. 116/22).
+seeds incl. 116/22). The pruning rule (#3822): verify both pruning gate sites call
+`fork_children_copies_are_durable`, that it checks every fork child of the source, not only
+layer-less ones, and that its durability test is the confirmed frontier (`is_durable_base`),
+not catalog membership (`object_for_identity`), which a flush records before its manifest
+lands. `test_a_source_does_not_prune_rows_a_volatile_fork_copy_needs` (api/tests/branch.rs)
+pins it end to end through a crash, with a durable eager child and a flushed copy as the
+controls; `test_background_prune_defers_when_a_volatile_fork_copy_appears_mid_window` and
+`test_a_source_prunes_only_once_its_fork_copy_manifest_lands` (lifecycle/tests/durable.rs)
+pin the publish re-check and the confirmed-frontier test;
+`a_fork_child_copy_is_volatile_until_every_table_holding_it_is_durable`
+(branch/tests/snapshot_install.rs) pins the predicate.
 
 ### DUR-009: Enqueue mirrors execution
 

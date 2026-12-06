@@ -4975,6 +4975,171 @@ fn test_background_prune_defers_when_fork_shares_tables_mid_window() {
     );
 }
 
+/// #3822: an eager fork child with a volatile copy, as when its tables cannot
+/// be written: the fork treats the source's sealed tables as not durable (so it
+/// cannot reference them) and has no table builder, so the copy lands in tables
+/// the table catalog never records.
+fn fork_with_volatile_copy(
+    runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
+    source: BranchId,
+    child: BranchId,
+) {
+    let fork_version = runtime.visible_version();
+    let not_durable = |_: &crate::table::TableIdentity| false;
+    let outcome = runtime
+        .branch_catalog_mut_for_test()
+        .fork_at_retained_version_with_unsealed_builder(
+            source,
+            child,
+            CommitBranchGeneration::new(1).expect("generation"),
+            fork_version,
+            CommitVersion::ZERO,
+            None,
+            None,
+            Some(&not_durable),
+        )
+        .expect("eager fork");
+    assert_eq!(outcome.inherited_layer_count(), 0, "an eager child");
+}
+
+/// #3822: commits two rounds of three versions of `k` on `branch`, each round
+/// flushed to a confirmed L0 table, so a compaction under window 1 has
+/// versions to prune.
+fn commit_two_flushed_rounds(
+    runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
+    branch: BranchId,
+    micros: &mut u64,
+) {
+    for round in 0..2u8 {
+        for step in 0..3u8 {
+            runtime
+                .execute_durable_commit(
+                    durable_put_batch_at(branch, b"k", vec![b'v', round * 3 + step], *micros),
+                    generation_guard(),
+                )
+                .expect("commit version");
+            *micros += 1_000;
+        }
+        flush_active_to_confirmed_l0(runtime, branch);
+    }
+}
+
+/// #3822: the publish re-check also defers when a fork child with a volatile
+/// copy of the branch's rows appears during the off-lock window. Every open
+/// rebuilds that copy from the branch, so pruning would take rows it needs.
+#[test]
+fn test_background_prune_defers_when_a_volatile_fork_copy_appears_mid_window() {
+    let backend: &'static DurableTestBackend =
+        crate::testkit::leak_static(DurableTestBackend::new());
+    let branch = branch_id(0x7e);
+    let config = LifecycleConfig::default().with_version_retention(
+        crate::lifecycle::StorageVersionRetentionPolicy::KeepRecentVersions { window: 1 },
+    );
+    let mut runtime =
+        open_runtime_with_config(StorageMode::DurableLocalStandard, branch, backend, config);
+    let mut micros = 10_000u64;
+    commit_two_flushed_rounds(&mut runtime, branch, &mut micros);
+
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::compaction(branch, 0))
+        .expect("enqueue compaction");
+    let step = runtime
+        .start_next_background_table_rewrite_maintenance()
+        .expect("start compaction")
+        .expect("compaction step");
+    let DurableBackgroundMaintenanceStep::Build(pending) = step else {
+        panic!("expected a compaction build step");
+    };
+    let built = pending.build().expect("build compaction");
+
+    fork_with_volatile_copy(&mut runtime, branch, branch_id(0xe7));
+
+    let outcome = match runtime.begin_publish_phase(built).expect("publish") {
+        PreparedPublishStep::Done(result) => result.expect("publish resolves"),
+        PreparedPublishStep::OffLock(prepared) => {
+            let (prepared, write_result) = prepared.persist_off_lock();
+            runtime
+                .finish_publish_phase(prepared, write_result)
+                .expect("finish publish")
+        }
+    };
+    assert_eq!(
+        outcome.status(),
+        MaintenanceOutcomeStatus::Deferred,
+        "the prune defers while a fork child's copy is volatile",
+    );
+    assert!(
+        runtime.branch_state().retained_history_floor().is_none(),
+        "no retained-history floor is published when the prune deferred",
+    );
+}
+
+/// #3822: a fork child's copy counts as durable only once a manifest that
+/// lists it has landed, not once the table catalog records its table. Here the
+/// child's compaction rewrites its volatile copy into a recorded table whose
+/// manifest is still in flight: a crash now would recover the child without it,
+/// and rebuild it from the source. So the source does not prune until that
+/// manifest lands, and then it does.
+#[test]
+fn test_a_source_prunes_only_once_its_fork_copy_manifest_lands() {
+    let backend: &'static DurableTestBackend =
+        crate::testkit::leak_static(DurableTestBackend::new());
+    let branch = branch_id(0x7f);
+    let child = branch_id(0xf7);
+    let config = LifecycleConfig::default().with_version_retention(
+        crate::lifecycle::StorageVersionRetentionPolicy::KeepRecentVersions { window: 1 },
+    );
+    let mut runtime =
+        open_runtime_with_config(StorageMode::DurableLocalStandard, branch, backend, config);
+    let mut micros = 10_000u64;
+    commit_two_flushed_rounds(&mut runtime, branch, &mut micros);
+    fork_with_volatile_copy(&mut runtime, branch, child);
+
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::compaction(child, 0))
+        .expect("enqueue child compaction");
+    let step = runtime
+        .start_next_background_table_rewrite_maintenance()
+        .expect("start child compaction")
+        .expect("child compaction step");
+    let DurableBackgroundMaintenanceStep::Build(pending) = step else {
+        panic!("expected a child compaction build step");
+    };
+    let built = pending.build().expect("build child compaction");
+    let PreparedPublishStep::OffLock(prepared) = runtime
+        .begin_publish_phase(built)
+        .expect("begin child publish")
+    else {
+        panic!("expected the child's manifest to persist off the lock");
+    };
+
+    let compact_source =
+        |runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>| {
+            let enqueue = runtime
+                .enqueue_maintenance(MaintenanceTaskRequest::compaction(branch, 0))
+                .expect("enqueue source compaction");
+            runtime
+                .run_compaction_maintenance_task(enqueue.task_id())
+                .expect("source compaction");
+        };
+    compact_source(&mut runtime);
+    assert!(
+        runtime.branch_state().retained_history_floor().is_none(),
+        "the source does not prune while the copy's manifest is in flight",
+    );
+
+    let (prepared, write_result) = prepared.persist_off_lock();
+    runtime
+        .finish_publish_phase(prepared, write_result)
+        .expect("finish child publish");
+    commit_two_flushed_rounds(&mut runtime, branch, &mut micros);
+    compact_source(&mut runtime);
+    assert!(
+        runtime.branch_state().retained_history_floor().is_some(),
+        "the source prunes once the copy's manifest has landed",
+    );
+}
+
 /// #3526 Hazard B: a benign above-floor commit landing in the active memtable
 /// DURING the off-lock window must NOT defer the prune — dropping below-floor
 /// versions is invariant to concurrent above-floor commits. The publish

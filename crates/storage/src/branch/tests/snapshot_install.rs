@@ -525,3 +525,91 @@ fn fork_snapshot_still_refuses_divergent_duplicate_internal_keys() {
         BranchRuntimeError::InvalidBranchState { .. }
     ));
 }
+
+#[test]
+fn a_fork_child_copy_is_volatile_until_every_table_holding_it_is_durable() {
+    // #3822: a fork child's copy of its source is the rows at or below the
+    // fork version. It is volatile while any of it sits in the memtable, or in
+    // a table the caller does not confirm as durable. The child's own commits,
+    // above the fork version, never count, wherever they sit.
+    let child = branch_id(0x74);
+    let fork_version = CommitVersion::new(5);
+    let durable = |_: &TableIdentity| true;
+    let volatile = |_: &TableIdentity| false;
+
+    let mut in_memtable = BranchLocalState::empty(child);
+    in_memtable
+        .append_committed_row(storage_row(child, 5))
+        .expect("copied row in the memtable");
+    assert!(in_memtable.holds_volatile_rows_at_or_below(fork_version, &durable));
+
+    // Two tables hold the copy: one whose only row is the fork version
+    // itself, and one a child compaction merged, holding a copied row and an
+    // own commit. Each keeps the copy volatile until it is durable.
+    let mut in_tables = BranchLocalState::empty(child);
+    in_tables
+        .install_l0_table(branch_owned_table(
+            child,
+            BranchLevel::ZERO,
+            "copied-and-own",
+            vec![
+                storage_row_with(
+                    child,
+                    b"b".to_vec(),
+                    3,
+                    3,
+                    Timestamp::EPOCH,
+                    b"copy".to_vec(),
+                ),
+                storage_row_with(
+                    child,
+                    b"b".to_vec(),
+                    6,
+                    6,
+                    Timestamp::EPOCH,
+                    b"own".to_vec(),
+                ),
+            ],
+        ))
+        .expect("merged table");
+    in_tables
+        .install_l0_table(branch_owned_table(
+            child,
+            BranchLevel::ZERO,
+            "copied-at-fork",
+            vec![storage_row(child, 5)],
+        ))
+        .expect("copied row at the fork version");
+    let only = |name: &'static str| move |identity: &TableIdentity| identity.as_str() == name;
+    assert!(in_tables.holds_volatile_rows_at_or_below(fork_version, &volatile));
+    assert!(
+        in_tables.holds_volatile_rows_at_or_below(fork_version, &only("copied-and-own")),
+        "the table at the fork version is not durable yet"
+    );
+    assert!(
+        in_tables.holds_volatile_rows_at_or_below(fork_version, &only("copied-at-fork")),
+        "the merged table is not durable yet"
+    );
+    assert!(!in_tables.holds_volatile_rows_at_or_below(fork_version, &durable));
+
+    let mut own_rows = BranchLocalState::empty(child);
+    own_rows
+        .install_l0_table(branch_owned_table(
+            child,
+            BranchLevel::ZERO,
+            "own",
+            vec![storage_row(child, 6)],
+        ))
+        .expect("own commit in an unconfirmed table");
+    own_rows
+        .append_committed_row(storage_row_with(
+            child,
+            b"other".to_vec(),
+            7,
+            7,
+            Timestamp::EPOCH,
+            b"own".to_vec(),
+        ))
+        .expect("own commit in the memtable");
+    assert!(!own_rows.holds_volatile_rows_at_or_below(fork_version, &volatile));
+}
