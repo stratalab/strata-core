@@ -738,6 +738,22 @@ fn close_deferred_compaction_outcome() -> Result<MaintenanceOutcome, LifecycleEr
     .with_reason("compaction is deferred during close"))
 }
 
+/// #3848: the outcome of a close-drained flush whose branch's publish slot a
+/// persist still holds. A spelled-out `Result` rather than `LifecycleResult`,
+/// so the mutation gate can write a constructible `Err` replacement for it
+/// (#3337).
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Result lets the mutation gate write a viable Err replacement (#3337)"
+)]
+fn close_deferred_flush_outcome() -> Result<MaintenanceOutcome, LifecycleError> {
+    Ok(MaintenanceOutcome::new(
+        MaintenanceTaskKind::Flush,
+        MaintenanceOutcomeStatus::Deferred,
+    )
+    .with_reason("flush is deferred while a manifest publish holds its branch"))
+}
+
 struct DurableCloseMaintenanceRunner<'a, 'b> {
     branch: &'a mut BranchLocalState,
     services: &'a LifecycleDurableLocalServices<'b>,
@@ -774,11 +790,7 @@ impl MaintenanceTaskRunner for DurableCloseMaintenanceRunner<'_, '_> {
                 let Some(_publish_guard) =
                     BranchPublishSlots::try_acquire(&self.publish_slots, request.branch_id())
                 else {
-                    return Ok(MaintenanceOutcome::new(
-                        MaintenanceTaskKind::Flush,
-                        MaintenanceOutcomeStatus::Deferred,
-                    )
-                    .with_reason("flush is deferred while a manifest publish holds its branch"));
+                    return close_deferred_flush_outcome();
                 };
                 if self.branch.active_row_count() > 0 {
                     require_rotate_budget(self.budget, self.branch)?;
