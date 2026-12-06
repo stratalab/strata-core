@@ -1223,6 +1223,265 @@ fn test_fork_child_inherited_floor_persists_across_reopen() {
     }
 }
 
+/// #3822: opens a pruning database on `backend`. Over the generated-artifact
+/// budget, an eager fork cannot write its tables and keeps its copy in memory.
+#[cfg(feature = "localfs")]
+fn open_pruning(
+    backend: &'static StorageBackend,
+    over_budget: bool,
+) -> StorageApiResult<StorageRuntime<'static>> {
+    let mut options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+        .with_version_retention_window(Some(1));
+    if over_budget {
+        let parts = crate::lifecycle::StorageRuntimeBudgetParts {
+            generated_artifact_bytes: 64,
+            ..Default::default()
+        };
+        options = options.with_storage_budget_for_test(
+            crate::lifecycle::StorageRuntimeBudget::from_parts(parts).expect("budget"),
+        );
+    }
+    StorageRuntime::open_with_backend(options, backend)
+        .map(crate::api::StorageOpenOutcome::into_runtime)
+}
+
+#[cfg(feature = "localfs")]
+fn flush_branch(runtime: &mut StorageRuntime<'static>, branch_id: BranchId) {
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch_id),
+        ))
+        .expect("flush");
+}
+
+/// #3822: a fork child whose copy the open rebuilds from its source takes the
+/// source's retained-history floor. The copy holds only the versions the
+/// source kept, so without the floor the child answered a read below it with
+/// nothing (MVCC-009). Here the source prunes and a copy-on-write child
+/// inherits its floor; an eager fork of that child, over the generated-artifact
+/// budget, keeps its copy in memory; and the process crashes before the eager
+/// child publishes a manifest. The floor holds after the reopen, and again
+/// after the child flushes its rebuilt copy and the process crashes once more.
+/// A volatile fork of the rebuilt child, whose id sorts first, gets only its
+/// source's own commit in the rebuild's first pass and its copy in the second;
+/// it takes the floor too.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_rebuilt_fork_child_takes_its_sources_floor() {
+    let root = temp_dir_for_api_test("rebuilt-fork-floor");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let layered = branch_with(0xD8);
+    let rebuilt = branch_with(0xD9);
+    let grandchild = branch_with(0x10);
+    let (versions, floor) = {
+        let mut runtime = open_pruning(backend, false).expect("open");
+        let versions = commit_flushed_versions(&mut runtime, branch(), 6);
+        runtime
+            .force_branch_compaction_for_test(branch())
+            .expect("force pruning compaction");
+        let floor = runtime
+            .retained_history_floor_for_test(branch())
+            .expect("source floor")
+            .expect("the compaction pruned");
+        fork(
+            &runtime,
+            layered,
+            BranchAction::ForkCurrent { source: branch() },
+        );
+        (versions, floor)
+        // Dropped without a close: a crash.
+    };
+    {
+        let runtime =
+            reopen_after_drop(|| open_pruning(backend, true)).expect("reopen over budget");
+        // A fork of a fork copies its rows: an eager child, here a volatile one.
+        fork(
+            &runtime,
+            rebuilt,
+            BranchAction::ForkCurrent { source: layered },
+        );
+        assert!(
+            !table_manifest_file(&root, rebuilt).exists(),
+            "an eager fork over budget publishes no manifest"
+        );
+        assert_floor_holds(&runtime, rebuilt, floor, versions[0], "at the fork");
+        runtime
+            .commit(&put_batch_for(rebuilt, b"own", b"o"))
+            .expect("commit on the rebuilt child");
+        fork(
+            &runtime,
+            grandchild,
+            BranchAction::ForkCurrent { source: rebuilt },
+        );
+        assert!(
+            !table_manifest_file(&root, grandchild).exists(),
+            "an eager fork over budget publishes no manifest"
+        );
+        // Dropped without a close: a crash.
+    }
+    {
+        let mut runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+        assert_floor_holds(&runtime, rebuilt, floor, versions[0], "rebuilt");
+        assert_floor_holds(
+            &runtime,
+            grandchild,
+            floor,
+            versions[0],
+            "rebuilt grandchild",
+        );
+        flush_branch(&mut runtime, rebuilt);
+        assert!(
+            table_manifest_file(&root, rebuilt).exists(),
+            "the flush publishes the child's manifest"
+        );
+        // Dropped without a close: a crash.
+    }
+    let runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+    assert_floor_holds(&runtime, rebuilt, floor, versions[0], "flushed");
+    assert_floor_holds(&runtime, grandchild, floor, versions[0], "grandchild again");
+}
+
+/// #3822, direction control: a durable fork child that pruned keeps its own
+/// floor even when the rebuild adds rows to it. The child overwrites `stable`
+/// and prunes, dropping the version it copied at the fork; its source never
+/// touches `stable` and prunes later, to a higher floor, keeping that version.
+/// The open's rebuild re-adds it to the child (#3824). The child's own floor
+/// already covers what it lacks, so it must not take the source's and refuse
+/// the versions between the two floors, which it holds.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
+    let root = temp_dir_for_api_test("durable-fork-keeps-own-floor");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let durable = branch_with(0xDC);
+    let child_floor = {
+        let mut runtime = open_pruning(backend, false).expect("open");
+        runtime.commit(&put_batch(b"k", b"forked")).expect("commit");
+        runtime.commit(&put_batch(b"stable", b"s")).expect("commit");
+        // Unflushed rows and no tables: the fork copies them, an eager child,
+        // here a durable one.
+        fork(
+            &runtime,
+            durable,
+            BranchAction::ForkCurrent { source: branch() },
+        );
+        assert!(
+            table_manifest_file(&root, durable).exists(),
+            "a durable eager child publishes its manifest at the fork"
+        );
+        runtime
+            .commit(&put_batch_for(durable, b"stable", b"overwritten"))
+            .expect("commit on the child");
+        commit_flushed_versions(&mut runtime, durable, 6);
+        runtime
+            .force_branch_compaction_for_test(durable)
+            .expect("force the child's pruning compaction");
+        let child_floor = runtime
+            .retained_history_floor_for_test(durable)
+            .expect("child floor")
+            .expect("the child pruned");
+        commit_flushed_versions(&mut runtime, branch(), 6);
+        runtime
+            .force_branch_compaction_for_test(branch())
+            .expect("force the source's pruning compaction");
+        assert!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("source floor")
+                .is_some_and(|floor| floor > child_floor),
+            "the source pruned to a higher floor than the child"
+        );
+        child_floor
+        // Dropped without a close: a crash.
+    };
+    let runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+    assert_eq!(
+        runtime
+            .retained_history_floor_for_test(durable)
+            .expect("child floor"),
+        Some(child_floor),
+        "the child keeps its own floor"
+    );
+    runtime
+        .read_point(&PointReadRequest::new(
+            durable,
+            engine_space(),
+            api_key(b"k"),
+            ReadBound::AtVersion(child_floor),
+        ))
+        .expect("the child answers a version at its own floor");
+}
+
+/// #3822, direction control: a fork child whose copy was durable from the fork
+/// keeps the versions it holds after its source prunes them. The open's
+/// rebuild finds every source row the child needs already held (`stable`
+/// survives the prune; `k`'s forked version does not), adds nothing, and so
+/// the child keeps its own floor (none: its source had not pruned at the fork)
+/// rather than taking the source's.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_durable_fork_child_keeps_versions_its_source_prunes_later() {
+    let root = temp_dir_for_api_test("durable-fork-keeps-history");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let durable = branch_with(0xDA);
+    let forked = {
+        let mut runtime = open_pruning(backend, false).expect("open");
+        let forked = runtime
+            .commit(&put_batch(b"k", b"forked"))
+            .expect("commit")
+            .commit_version();
+        runtime.commit(&put_batch(b"stable", b"s")).expect("commit");
+        // Unflushed rows and no tables: the fork copies them, an eager child,
+        // here a durable one.
+        fork(
+            &runtime,
+            durable,
+            BranchAction::ForkCurrent { source: branch() },
+        );
+        assert!(
+            table_manifest_file(&root, durable).exists(),
+            "a durable eager child publishes its manifest at the fork"
+        );
+        commit_flushed_versions(&mut runtime, branch(), 6);
+        runtime
+            .force_branch_compaction_for_test(branch())
+            .expect("force pruning compaction");
+        assert!(
+            runtime
+                .retained_history_floor_for_test(branch())
+                .expect("source floor")
+                .is_some_and(|floor| floor > forked),
+            "the source pruned the version the child forked with"
+        );
+        forked
+        // Dropped without a close: a crash.
+    };
+    let runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+    assert_eq!(
+        runtime
+            .retained_history_floor_for_test(durable)
+            .expect("child floor"),
+        None,
+        "the child keeps its own floor"
+    );
+    let at_fork = runtime
+        .read_point(&PointReadRequest::new(
+            durable,
+            engine_space(),
+            api_key(b"k"),
+            ReadBound::AtVersion(forked),
+        ))
+        .expect("the child still holds the version");
+    assert_eq!(
+        at_fork
+            .row()
+            .and_then(|row| row.value().map(|value| value.as_bytes().to_vec())),
+        Some(b"forked".to_vec()),
+        "the child answers the version its source pruned"
+    );
+}
+
 /// #3516: explicit compaction (`maintenance(Compact)` → the fixed-point drain)
 /// must apply the database's configured table codec, not silently rewrite
 /// uncompressed. Highly compressible data compacted under the default Zstd

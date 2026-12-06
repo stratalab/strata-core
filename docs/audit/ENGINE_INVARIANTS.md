@@ -683,6 +683,22 @@ the fork, and so does an eagerly copied child (#3795): its copied rows are writt
 tables at the fork (`durable_eager_fork_child`), so the manifest can name them and carries the
 floor. An eager fork whose tables could not be written keeps its rows in memory, publishes no
 manifest, and is rebuilt from its source as before; so are children forked before #3795 (#3822).
+Such a child may recover no floor, so the rebuild gives it one: a child that recovered no floor
+and that the rebuild adds rows to takes its source's floor and coverage
+(`inherit_retained_history`, uncapped; `rebuilt_child_takes_source_history` in
+`rebuild_fork_snapshot_rows`, `lifecycle/durable/bootstrap.rs`). Its copy was volatile, since a
+durable copy holds every source version the rebuild offers unless the child's own prune dropped
+some, and a prune leaves a floor. So it holds only the versions its source kept. A child that
+recovered a floor keeps it, even below its source's: its manifest recorded either the floor it
+inherited at the fork, which is still its source's while its copy is volatile (DUR-008), or its
+own prune's floor, which covers every version the rebuild re-adds (#3824). A child the rebuild
+adds nothing to keeps its floor too, so a child whose copy was durable from the fork still
+answers versions its source pruned after the fork. Not repaired, because recovery cannot tell
+them from a healthy child with no floor (#3874, needs a format change): a child forked before
+#3794 whose copy is durable, as its manifest never recorded its floor, and a child that flushed
+its rebuilt copy under an older binary. Nor is a volatile child whose source an older binary
+pruned past its recovered floor (#3873 now stops that prune), or one whose rebuild finds no
+source rows at or below the fork version.
 The floor never moves down (recovery contract R6). A pruning compaction whose proof floor is
 below the live floor (a wider retention window after a reopen, or a fully copied fork child
 pruning below the floor it inherited; either needs a timestamp tie at the boundary to pass the
@@ -702,8 +718,10 @@ arms (`api/runtime/mod.rs::branch`) — a fork arm that validates only
 `require_retained_version_watermark` / the timeline is the regression. Verify a pruning
 install updates the floor and the timestamp coverage only under
 `retained_floor_not_regressed` (`install_branch_compaction_prepared_plan`), and that every
-other writer of the floor (manifest recovery, fork inheritance) copies a floor rather than
-deriving a lower one (#3801). The engine's
+other writer of the floor (manifest recovery, fork inheritance, the rebuild) copies a floor
+rather than deriving a lower one (#3801). Verify `rebuild_fork_snapshot_rows` gives a child its
+source's retained history only when it added rows to it and the child recovered no floor, through
+`rebuilt_child_takes_source_history` (#3822). The engine's
 capability services (KV, JSON, event, vector, graph — single and batch `_at_version` /
 `_at` reads alike, #3485, #3581) enforce the floor one layer down, through that same storage
 `read_point` / scan check, surfaced by `map_storage_error` in `persistence/adapter.rs` as
@@ -730,7 +748,11 @@ after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_
 `test_a_pruning_compaction_at_or_above_the_live_floor_raises_the_floor`
 (`branch/tests/row_pruning.rs`), and
 `test_a_foreground_prune_below_the_live_floor_keeps_reads_below_it_refused`
-(`api/tests/maintenance.rs`, #3801).
+(`api/tests/maintenance.rs`, #3801), and `test_a_rebuilt_fork_child_takes_its_sources_floor`
+(a volatile child and its volatile grandchild, through three crashes) with its direction controls
+`test_a_durable_fork_child_keeps_versions_its_source_prunes_later` and
+`test_a_durable_fork_child_that_pruned_keeps_its_own_floor` (`api/tests/maintenance.rs`), and
+`rebuilt_child_takes_source_history_truth_table` (`lifecycle/durable/bootstrap.rs`, #3822).
 
 ### MVCC-010: Paginated reads seek from version-independent key positions and re-seek past tombstones
 
