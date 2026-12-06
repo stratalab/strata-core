@@ -840,6 +840,75 @@ fn close_defers_an_in_flight_compaction_instead_of_running_it_inline() {
     assert!(row_is_present(&reopened, initial, b"compaction-tail"));
 }
 
+/// #3848: past its wait for in-flight publishes (a 30 s safety net), the
+/// close re-runs the flush task a detached worker still has active. That
+/// worker holds the branch's publish slot, its older manifest about to land.
+/// A close-time publish beside it would be overwritten by that manifest,
+/// which omits the table the close checkpoint skipped as a durable base: its
+/// rows would be lost with the WAL truncated behind them. The close's flush
+/// defers instead, and the close checkpoint carries the rows.
+#[test]
+fn test_a_close_flush_defers_while_an_older_manifest_publish_is_in_flight() {
+    let backend: &'static CheckpointTestBackend =
+        crate::testkit::leak_static(CheckpointTestBackend::new());
+    let initial = branch_id(0xee);
+    let mut runtime = open_runtime(initial, backend);
+    commit(&mut runtime, initial, b"in-flight-row");
+    runtime
+        .rotate_active_for_branch_for_maintenance(initial)
+        .expect("rotate");
+    runtime
+        .enqueue_maintenance(crate::lifecycle::MaintenanceTaskRequest::flush(initial))
+        .expect("enqueue the flush");
+    let Some(crate::lifecycle::DurableBackgroundMaintenanceStep::Build(pending)) = runtime
+        .start_next_background_flush_maintenance()
+        .expect("start the flush")
+    else {
+        panic!("the flush must start as a background build");
+    };
+    let built = pending.build().expect("build the flush");
+    let crate::lifecycle::durable::PreparedPublishStep::OffLock(prepared) = runtime
+        .begin_publish_phase(built)
+        .expect("begin the flush publish")
+    else {
+        panic!("the flush publish must reach the off-lock persist");
+    };
+    // The worker stops here: its flush task active, the slot held.
+    commit(&mut runtime, initial, b"close-flushed-row");
+    let manifest_writes = backend.table_manifest_replace_calls();
+
+    let close = runtime.close().expect("clean close");
+    assert_eq!(close.status(), CloseOutcomeStatus::Complete);
+    assert_eq!(
+        backend.table_manifest_replace_calls(),
+        manifest_writes,
+        "the close writes no manifest while the in-flight persist holds the slot"
+    );
+    // The checkpoint, not the WAL, carries the rows: the in-flight table is
+    // unconfirmed, so it captures that table's rows as volatile (#2863).
+    assert_eq!(
+        close.checkpoint(),
+        CloseCheckpointReport::Attempted(LifecycleCheckpointStatus::Completed)
+    );
+
+    // The detached worker's older manifest lands after the close.
+    let (prepared, write_result) = prepared.persist_off_lock();
+    // The record runs on the closed runtime. Whatever it returns, the manifest
+    // is on disk, and the reopen below is what this test judges.
+    let _ = runtime.finish_publish_phase(prepared, write_result);
+    drop(runtime);
+
+    let (reopened, replayed) = reopen_counting_replay(initial, backend);
+    assert_eq!(replayed, 0, "the close checkpoint covered the WAL");
+    assert!(
+        reopened.current_recovery_health_for_test().is_healthy(),
+        "{:?}",
+        reopened.current_recovery_health_for_test()
+    );
+    assert!(row_is_present(&reopened, initial, b"in-flight-row"));
+    assert!(row_is_present(&reopened, initial, b"close-flushed-row"));
+}
+
 /// A disabled close-time reclaim budget skips the checkpoint before any
 /// work: no snapshot, no rotation, no truncation.
 #[test]
