@@ -278,8 +278,9 @@ comes back with a durable design that every recovery path respects (R4).
   - a held reader or the close's reclaim budget, either of which records a
     deferral;
   - a manifest the in-flight publish's record could not remove (its persist
-    ended uncertain), or a publish the close does not wait out (#3848). The
-    next open removes the manifest.
+    ended uncertain), or a publish that outlives the close's 30 s wait for it.
+    The next open removes the manifest, unless a reopen in the same process
+    runs before that publish lands (#3869).
 
   That settles #3805.
 

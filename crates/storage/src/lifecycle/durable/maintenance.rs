@@ -3012,8 +3012,8 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
     ///   finish: the branch may recover active from this manifest, which a
     ///   failed delete keeps (#3834).
     /// - Only the manifest this persist wrote is removed. A publish under the
-    ///   lock that does not claim the slot (the close drain's flush, #3848)
-    ///   may since have written the live generation's.
+    ///   lock that does not claim the slot (the testkit-only rewrite hooks,
+    ///   DUR-019) may since have written the live generation's.
     ///
     /// Best-effort, like the delete's removal: the next open finds a manifest
     /// left here dead.

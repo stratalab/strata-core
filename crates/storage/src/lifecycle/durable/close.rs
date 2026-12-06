@@ -1,5 +1,6 @@
 //! Durable-local close orchestration.
 
+use super::publish_slots::BranchPublishSlots;
 use super::{commit_error, manifest_error, require_admitted, wal_error};
 use crate::branch::state::BranchLocalState;
 use crate::commit::CommitRuntimeError;
@@ -266,6 +267,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             retired_readers_alive,
             pinned_objects,
             last_sweep: None,
+            publish_slots: crate::sync::Arc::clone(&self.branch_publish_slots),
         };
         let mut observed_health = Vec::new();
         let mut active_tasks = 0_usize;
@@ -736,6 +738,22 @@ fn close_deferred_compaction_outcome() -> Result<MaintenanceOutcome, LifecycleEr
     .with_reason("compaction is deferred during close"))
 }
 
+/// #3848: the outcome of a close-drained flush whose branch's publish slot a
+/// persist still holds. A spelled-out `Result` rather than `LifecycleResult`,
+/// so the mutation gate can write a constructible `Err` replacement for it
+/// (#3337).
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Result lets the mutation gate write a viable Err replacement (#3337)"
+)]
+fn close_deferred_flush_outcome() -> Result<MaintenanceOutcome, LifecycleError> {
+    Ok(MaintenanceOutcome::new(
+        MaintenanceTaskKind::Flush,
+        MaintenanceOutcomeStatus::Deferred,
+    )
+    .with_reason("flush is deferred while a manifest publish holds its branch"))
+}
+
 struct DurableCloseMaintenanceRunner<'a, 'b> {
     branch: &'a mut BranchLocalState,
     services: &'a LifecycleDurableLocalServices<'b>,
@@ -753,6 +771,9 @@ struct DurableCloseMaintenanceRunner<'a, 'b> {
     pinned_objects: super::maintenance::ReclaimPins,
     /// The last sweep's facts, read back by the close-time reclaim drive.
     last_sweep: Option<CloseSweepFacts>,
+    /// The branches' publish slots. The drained flush claims its branch's
+    /// before it publishes a table manifest (#3848, NAME-005).
+    publish_slots: crate::sync::Arc<BranchPublishSlots>,
 }
 
 impl MaintenanceTaskRunner for DurableCloseMaintenanceRunner<'_, '_> {
@@ -760,6 +781,17 @@ impl MaintenanceTaskRunner for DurableCloseMaintenanceRunner<'_, '_> {
         match task.kind() {
             MaintenanceTaskKind::Flush => {
                 let request = flush_drain_request_from_maintenance_task(task)?;
+                // #3848: past the close's wait, a detached worker's off-lock persist for this
+                // branch (a flush, compaction or materialization) may still hold its slot. Its
+                // older manifest would land over one published here and drop this flush's
+                // table, which the close checkpoint skips as a durable base. Defer before
+                // changing anything, as a foreground flush does: the close checkpoint carries
+                // the rows, or the WAL stays their record.
+                let Some(_publish_guard) =
+                    BranchPublishSlots::try_acquire(&self.publish_slots, request.branch_id())
+                else {
+                    return close_deferred_flush_outcome();
+                };
                 if self.branch.active_row_count() > 0 {
                     require_rotate_budget(self.budget, self.branch)?;
                     self.branch.rotate_active();

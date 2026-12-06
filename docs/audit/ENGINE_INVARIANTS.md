@@ -2199,6 +2199,9 @@ the whole-DB DST seeds 483/1655 are the volume lane;
 `checkpoint_then_flush_of_non_seeded_branch_survives_reopen` (api/tests/branch.rs) pins
 the choreography end to end, `non_seeded_checkpoint_combine_dedups_appends_and_fails_closed`
 (lifecycle/tests/recovery.rs) pins the dedup/append/fail-closed truth table.
+`test_a_close_flush_defers_while_an_older_manifest_publish_is_in_flight`
+(lifecycle/tests/close_checkpoint.rs) pins the seeded branch's rule 9 case: a manifest
+that lands after the close checkpoint lists a table that checkpoint captured as volatile.
 `refork_of_a_deleted_name_does_not_resurrect_dead_generation_checkpoint_rows` and
 `fork_child_own_rows_survive_reopen_through_the_checkpoint` (api/tests/branch.rs) pin
 both directions of the fence. The whole-DB DST sweep (seeds 52 72 76 86 120 150 152
@@ -2744,6 +2747,11 @@ can land under it, or the persist over it.
   transient state (`BranchNotWritable`).
 - A delete holds the slot for its manifest removal (#3834), and a source delete holds
   each child's slot for that child's publish (#3835).
+- The close drain's flush claims its branch's slot before it changes anything, and
+  defers while the slot is busy, as a foreground flush does (#3848). Past the close's
+  wait for held slots, a detached worker's persist for the branch (a flush, compaction
+  or materialization) may still be writing an older manifest. The close checkpoint then
+  carries the rows, or the WAL stays their record.
 - Exceptions:
   - The open's removal of dead manifests (`remove_dead_table_manifests`) is exclusive by
     construction: the open builds a fresh slot set before any worker exists.
@@ -2751,19 +2759,19 @@ can land under it, or the persist over it.
     publish without it.
   - The slot-holding test seam (`hold_branch_publish_slot_for_test`) returns its guard
     out of the lock hold.
-  - The close drain's flush of the seeded branch (`close.rs`) publishes without it. It
-    relies on the close's wait for held slots, and past that wait's deadline an older
-    persist can still land last (#3848).
 
 Audit every `try_acquire_branch_publish_guard` call site
 (`lifecycle/durable/maintenance.rs`, `lifecycle/durable/close.rs`,
-`lifecycle/durable/bootstrap.rs`): it must run on the locked runtime, and its guard
+`lifecycle/durable/bootstrap.rs`), and the close drain's `BranchPublishSlots::try_acquire`
+(`lifecycle/durable/close.rs`): each must run on the locked runtime, and its guard
 must drop before the lock is released, save the one span from `begin_off_lock_publish`
 to `finish_publish_phase`. Check that no table-manifest write or remove happens without
 its branch's slot, outside the exceptions above. A claim made off the lock would let a publish start while the close
 holds it; a holder that kept a slot across any other off-lock step would make every
-close wait out the 30 s safety net. Test: `test_a_refork_waits_out_a_dead_generations_manifest_publish`
-(`api/tests/branch.rs`).
+close wait out the 30 s safety net. Tests: `test_a_refork_waits_out_a_dead_generations_manifest_publish`
+(`api/tests/branch.rs`) and
+`test_a_close_flush_defers_while_an_older_manifest_publish_is_in_flight`
+(`lifecycle/tests/close_checkpoint.rs`).
 
 ### DUR-020: A recovered timeline is complete only from sources that cover its rows
 
@@ -2999,9 +3007,10 @@ whether it holds today and, if not, which open issue breaks it.
 
 NAME-001 to NAME-003 become true by construction once every table object is named per
 attempt (#3858): no two attempts then share a name, so nothing is adopted. For the table
-manifest, the background publish records its generation and its record checks it (#3837).
-NAME-004 to NAME-006 hold once every manifest write records its generation and recovery
-fences on it (#3866), and every manifest writer claims the publish slot (#3848).
+manifest, the background publish records its generation and its record checks it (#3837),
+and within a session every production manifest writer claims the publish slot or is exclusive
+by construction (#3848; across a same-process reopen, #3869). NAME-004 and NAME-006
+hold once every manifest write records its generation and recovery fences on it (#3866).
 The parent link stays open (#3818, partly #3860). The mechanisms in use until then are
 DUR-016 (adoption and the sweep), DUR-019 (publish slots) and COW-001 (dead manifests).
 
@@ -3176,25 +3185,30 @@ must be exclusive by construction, never by a timed wait (DUR-006). The off-lock
 persist writes by branch id, so an unslotted writer can land under it, or the persist can land
 over that writer.
 
-**Status: VIOLATED for the table manifest (#3848); unaudited for the other records.**
+**Status: HOLDS for the table manifest within a session (#3848); across a same-process
+reopen, see #3869; unaudited for the other records.**
 DUR-019 states the slot rule for the table manifest (#3836) and lists its exceptions:
 - **Production, exclusive by construction:** the open's dead-manifest removal runs before any
-  worker exists.
-- **Production, exclusive only by timing:** the close drain's flush of the seeded branch
-  publishes without the slot. Past the close's 30 s slot-wait deadline, an older persist can
-  land over it.
+  of its runtime's workers exists. A persist an earlier runtime in the same process stopped
+  waiting for is not covered (#3869).
 - **Not production:** the testkit-only rewrite hooks (`compact_branch_tables`,
   `materialize_inherited_layer`). The slot-holding test seam holds the slot; it is DUR-019's
   exception to the lock-hold rule, not to this one.
+
+The close drain's flush was the last production exception, exclusive only while the close's
+30 s slot wait lasted. It now claims the slot, and defers while a persist it stopped waiting
+for still holds it (#3848).
 
 The quarantine area is written by the sweep without a publish slot, and the parent link
 inside the branch catalog. Their single-writer argument is not written down yet; this entry
 does not cover it.
 
-**Audit**: Run DUR-019's slot audit: every `try_acquire_branch_publish_guard` call site, and
-no table manifest write or remove without its branch's slot outside the listed exceptions.
-Then check that each production exception is exclusive without a timed wait. Test:
-`test_a_refork_waits_out_a_dead_generations_manifest_publish`.
+**Audit**: Run DUR-019's slot audit: every `try_acquire_branch_publish_guard` call site, the
+close drain's direct `BranchPublishSlots::try_acquire` (`lifecycle/durable/close.rs`), and no
+table manifest write or remove without its branch's slot outside the listed exceptions.
+Then check that each production exception is exclusive without a timed wait. Tests:
+`test_a_refork_waits_out_a_dead_generations_manifest_publish` and
+`test_a_close_flush_defers_while_an_older_manifest_publish_is_in_flight`.
 
 ### NAME-006: A deleted generation's records are gone or fenced before its id is reused
 
@@ -3215,7 +3229,8 @@ referenced becomes unreachable (COW-001). A record left in place does two kinds 
 Two cases leave the manifest in place:
 - **A removal that fails or is skipped.** Either removal fails; the record cannot read the
   manifest on disk; the persist ends uncertain and records debt instead of recording; or the
-  persist outlives the close's wait for the slot (#3848). The manifest stays until the next
+  persist outlives the close's wait for held slots and its late record does not remove it
+  (DUR-019, #3753). The manifest stays until the next
   open. A delete whose tombstone publish failed keeps it too, with the branch live on disk.
   That open finds a Deleted
   branch's manifest dead by its status, and a re-created parentless branch's predecessor's by
