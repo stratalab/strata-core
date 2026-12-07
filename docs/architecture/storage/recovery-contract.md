@@ -67,7 +67,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Data rows | Tables (manifests), checkpoint snapshot, WAL tail | Manifest install, snapshot install, replay; rows pruned since the checkpoint stay dropped (#3800) | R1, R4 | Fixed: #3793 and #3809 (D3), #3800. Open: the fork rebuild re-adds a copy-mode child's pruned versions (#3824) |
 | Version clock | Rows, WAL, checkpoint, catalog anchors, floors | Max of four terms; the restored-state term is raised to one below each branch's floor (MVCC-008) | R5 | Fixed: #3806 |
 | Timestamp clock | Rows, WAL, checkpoint, timestamp floors | Max of three terms; the restored-state term counts each branch's timestamp floor (MVCC-007) | R5 | Fixed: #3807, #3806 |
-| Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790 |
+| Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790. Not repaired: a group an older binary saved without commits a flushed table holds (#3814, #3876) |
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork. The next commit after a reopen lands at or above every floor (#3806) | R3, R5, R6 | Fixed: #3795, #3801, #3806, #3822 (a rebuilt child with no floor takes its source's). Not repaired: a child whose copy became durable without its floor (forked before #3794, or flushed under an older binary) (#3874) |
 | Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: the child's fork tables and manifest (#3795); a fallback copy holds nothing durable | Copy-on-write: manifest; a child whose fork-time publish failed is published by its source's delete (#3835). Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | Fixed: #3795, #3809, #3835; #3822 (rows: a source does not prune while a child's copy is volatile). Open: #3872 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
@@ -97,7 +97,25 @@ Fixed by #3798 (DUR-020):
   is not seeded from the parent.
 - The index records which source proved it (`TimelineProvenance`).
 
-Groups written before the fix can still be missing commits (#3814).
+Not repaired: a group saved by a binary without the fix (#3814). The fill
+trusts a group to hold every commit of its branch at or below its watermark.
+An older binary's reopen could mark a timeline complete without commits a
+flushed table held, and its next checkpoint saved that timeline as a group
+whose watermark sits at or above them. A clean close always checkpoints.
+Those commits stay off the timeline:
+- An exact read at one of them is refused.
+- A read by time inside their window answers from the commit before them.
+
+The rows are intact, and so are reads at the latest version and reads after
+the window. Nothing on disk records which binary wrote a group, so recovery
+cannot tell such a group from a correct one:
+- Filling from every own row at each open would read the whole database at
+  every open.
+- Checking each table's commit range against the group misses the gap once
+  compaction merges the table that held the missing commits.
+
+A checkpoint marker saying its groups are complete needs a format change
+(#3876).
 
 A fork child completed from its own rows, while its history is inherited, is
 the same defect on a child (#3766).

@@ -2943,8 +2943,14 @@ parent was deleted (its descendants then settle on its chain), a parent whose in
 unproven, and a parent the coverage guard refuses, as after pruning past the child's floor.
 
 The premise is that a checkpoint group covers every commit of its branch at or below its
-watermark. Groups written by binaries without this fix can violate it, and those commits stay
-off the timeline (#3814).
+watermark. A group a binary without this fix saved can violate it: that binary's reopen marked
+a timeline complete without commits a flushed table held, and a later checkpoint saved it with
+a watermark at or above them. Those commits stay off the timeline. An exact read at one is
+refused, and a read by time inside their window answers from the commit before them. This is
+not repaired (#3814). Nothing durable records which binary wrote a group, so recovery cannot
+tell such a group from a correct one without reading every own row at every open. A
+checkpoint marker that would let a fixed binary fill such a branch once needs a format change
+(#3876).
 
 Rows carry no wall-clock instant, so a commit recovered from rows is undated. An undated
 commit after the first dated one bounds the running max of every boundary at or past it, and
