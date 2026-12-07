@@ -190,7 +190,9 @@ pub(crate) fn parent_chain_provenance(
 /// recovered index, so recovery fills it only from rows above that version. A
 /// checkpoint group covers its watermark. No other source proves anything
 /// about a recovered branch's rows: a birth mark on a restored branch is the
-/// catalog's, not the branch history's.
+/// catalog's, not the branch history's. A group a binary without #3798's fix
+/// saved can miss commits below its watermark, and the fill does not repair
+/// it (#3814, DUR-020).
 pub(crate) const fn rows_fill_floor(provenance: Option<TimelineProvenance>) -> CommitVersion {
     match provenance {
         Some(TimelineProvenance::CheckpointGroup { through }) => through,
