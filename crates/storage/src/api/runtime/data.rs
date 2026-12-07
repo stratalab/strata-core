@@ -670,20 +670,98 @@ pub(super) const fn outside_timeline(
     }
 }
 
+/// #3767: where a version the branch holds no commit at falls against its
+/// history. The version clock is shared by every branch, so a branch's own
+/// commits skip versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VersionMiss {
+    /// Earlier than everything the branch's timeline holds.
+    BeforeTimeline,
+    /// Later than the branch's latest commit.
+    AfterLatestCommit,
+    /// Neither: inside the branch's history but not one of its commits
+    /// (#3878), above a timeline tip its rows outlive (#2853), or on a branch
+    /// with no commits (#3765).
+    WithinHistory,
+}
+
+/// #3767: classify a version miss against the timeline's earliest commit and
+/// the branch's `latest` commit.
+pub(super) fn classify_version_miss(
+    version: CommitVersion,
+    timeline_min: Option<CommitVersion>,
+    latest: Option<CommitVersion>,
+) -> VersionMiss {
+    if latest.is_some_and(|latest| version > latest) {
+        VersionMiss::AfterLatestCommit
+    } else if timeline_min.is_some_and(|min| version < min) {
+        VersionMiss::BeforeTimeline
+    } else {
+        VersionMiss::WithinHistory
+    }
+}
+
+/// #3767: the refusal for a version `view`'s branch holds no commit at. As
+/// for a time (#3588), a version past the latest commit names that edge, and
+/// one before the timeline names the first commit only when `proves_birth`
+/// (`timeline_proves_branch_birth`, which no branch with a retained-history
+/// floor satisfies). Every other miss keeps the retryable retention refusal.
+///
+/// The latest commit is the higher of the timeline's tip and the branch's
+/// newest row: a version above the tip may be a commit whose mapping was
+/// legally shed while its rows survive (#2853), which is not after the latest
+/// commit.
+pub(super) fn version_miss_error(
+    view: &BranchReadView,
+    version: CommitVersion,
+    timeline: &CommitTimelineView,
+    proves_birth: bool,
+) -> StorageApiError {
+    let bounds = timeline.bounds();
+    let latest = bounds.max_version().max(view.facts().max_commit_version());
+    let branch_id = view.branch_id();
+    match classify_version_miss(version, bounds.min_version(), latest) {
+        VersionMiss::AfterLatestCommit => outside_timeline(
+            branch_id,
+            CommitTimelineEdge::AfterLatestCommit,
+            "commit version is after the latest commit on the branch",
+        ),
+        VersionMiss::BeforeTimeline if proves_birth => outside_timeline(
+            branch_id,
+            CommitTimelineEdge::BeforeFirstCommit,
+            "commit version is before the earliest commit on the branch timeline",
+        ),
+        VersionMiss::BeforeTimeline | VersionMiss::WithinHistory => {
+            StorageApiError::RetainedHistoryUnavailable {
+                branch_id,
+                reason: "commit version is outside retained timeline history",
+            }
+        }
+    }
+}
+
+/// A history bound below the retained-history floor was pruned; one below the
+/// timeline is before the first commit when the timeline proves it (#3767). A
+/// bound past the latest commit bounds the whole history, so it is not a miss.
 pub(super) fn require_version_retained(
     view: &BranchReadView,
     version: CommitVersion,
 ) -> StorageApiResult<()> {
+    if version_below_retained_floor(view, version) {
+        return Err(StorageApiError::RetainedHistoryUnavailable {
+            branch_id: view.branch_id(),
+            reason: "commit version is outside retained history",
+        });
+    }
+    // Before the timeline: a scan behind it seeds the index.
+    let proves_birth = timeline_proves_branch_birth(view);
     let timeline = timeline_view_or_index(view)?;
     let below_timeline_minimum = timeline
         .bounds()
         .min_version()
         .is_some_and(|min_version| version < min_version);
-    if below_timeline_minimum || version_below_retained_floor(view, version) {
-        return Err(StorageApiError::RetainedHistoryUnavailable {
-            branch_id: view.branch_id(),
-            reason: "commit version is outside retained history",
-        });
+    if below_timeline_minimum {
+        return Err(version_miss_error(view, version, &timeline, proves_birth));
     }
     Ok(())
 }
@@ -704,12 +782,12 @@ pub(super) fn resolve_read_bound(
                     reason: "commit version was pruned below the retained history floor",
                 });
             }
-            let selected_timestamp = timeline_timestamp_for_version(view, version)?.ok_or(
-                StorageApiError::RetainedHistoryUnavailable {
-                    branch_id: view.branch_id(),
-                    reason: "commit version is outside retained timeline history",
-                },
-            )?;
+            // Before the lookup: its scan fallback seeds the index.
+            let proves_birth = timeline_proves_branch_birth(view);
+            let Some(selected_timestamp) = timeline_timestamp_for_version(view, version)? else {
+                let timeline = timeline_view_or_index(view)?;
+                return Err(version_miss_error(view, version, &timeline, proves_birth));
+            };
             Ok(ResolvedReadBound {
                 branch_bound: BranchReadBound::AtVersion(version),
                 selected_timestamp: Some(selected_timestamp),
@@ -1128,7 +1206,8 @@ pub(super) fn flush_request_for_boundary(
 #[cfg(test)]
 mod tests {
     use super::{
-        row_is_expired_at_selected_frontier, CommitVersion, PhysicalKey, StorageRow, Timestamp,
+        classify_version_miss, row_is_expired_at_selected_frontier, CommitVersion, PhysicalKey,
+        StorageRow, Timestamp, VersionMiss,
     };
     use crate::branch::read::row_counts_toward_visible_limit;
     use crate::row::StorageSpaceId as RowStorageSpaceId;
@@ -1155,6 +1234,36 @@ mod tests {
 
     fn tombstone() -> StorageRow {
         StorageRow::tombstone(key(), CommitVersion::new(1), Timestamp::from_micros(10))
+    }
+
+    /// #3767 truth table for `classify_version_miss`: both edges are strict, a
+    /// missing bound proves no edge, and a version above the timeline's tip but
+    /// not above `latest` is no edge either.
+    #[test]
+    fn classify_version_miss_truth_table() {
+        let v = |version| Some(CommitVersion::new(version));
+        let cases = [
+            (0, v(1), v(9), VersionMiss::BeforeTimeline),
+            (4, v(5), v(9), VersionMiss::BeforeTimeline),
+            (5, v(5), v(9), VersionMiss::WithinHistory),
+            (7, v(5), v(9), VersionMiss::WithinHistory),
+            (9, v(5), v(9), VersionMiss::WithinHistory),
+            (10, v(5), v(9), VersionMiss::AfterLatestCommit),
+            (u64::MAX, v(5), v(9), VersionMiss::AfterLatestCommit),
+            // Rows without a timeline: only the after edge is provable.
+            (0, None, v(9), VersionMiss::WithinHistory),
+            (10, None, v(9), VersionMiss::AfterLatestCommit),
+            // No commits at all (#3765).
+            (0, None, None, VersionMiss::WithinHistory),
+            (u64::MAX, None, None, VersionMiss::WithinHistory),
+        ];
+        for (version, timeline_min, latest, expected) in cases {
+            assert_eq!(
+                classify_version_miss(CommitVersion::new(version), timeline_min, latest),
+                expected,
+                "version {version}, min {timeline_min:?}, latest {latest:?}"
+            );
+        }
     }
 
     /// #3560 truth table for the branch scan's limit count (see `row_counts_toward_visible_limit`).

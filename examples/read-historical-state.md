@@ -55,7 +55,7 @@ error names the end of the history the request missed:
 
 ```console
 $ strata ./shop kv get price --as-of 99
-history_unavailable.engine.after_latest_commit: the requested time is after the branch's latest commit (…)
-  hint: Request a time at or before the branch's latest commit, or omit `as_of` and `as_of_time` to read the latest state; a later time does not clamp to it.
+history_unavailable.engine.after_latest_commit: the requested time or version is after the branch's latest commit (…)
+  hint: Request a time or version at or before the branch's latest commit, or use the latest state instead (omit `as_of` and `as_of_time` on a read, or fork without a version); a later point does not clamp to it.
   ref: https://stratadb.org/e/history_unavailable.engine.after_latest_commit
 ```

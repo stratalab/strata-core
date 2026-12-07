@@ -4,15 +4,15 @@
 //! invariant 7: before-history, after-latest and pruned cases surface distinct
 //! diagnostics).
 //!
-//! Both clocks are covered: the logical `as_of` (a commit timestamp) and the
-//! wall-clock instant that `as_of_time` resolves through, plus
-//! fork-at-timestamp, which shares the logical lookup. The pruned case keeps
-//! its retained-window code; `version_retention.rs` drives a real pruning
-//! compaction to prove that side.
+//! Every clock is covered: the logical `as_of` (a commit timestamp), the
+//! wall-clock instant that `as_of_time` resolves through, and a commit version,
+//! each for a read and for a fork. The pruned case keeps its retained-window
+//! code; `version_retention.rs` drives a real pruning compaction to prove that
+//! side.
 
 mod common;
 
-use strata_core::Timestamp;
+use strata_core::{CommitVersion, Timestamp};
 use strata_engine::api::CommitOutcome;
 use strata_engine::Database;
 
@@ -55,6 +55,20 @@ fn read_at_code(database: &mut Database, branch_name: &str, timestamp: Timestamp
         .kv(branch(branch_name), space("default"))
         .expect("KV service opens")
         .get_at(&key(b"k"), timestamp)
+        .expect_err("a read outside the commit history is refused")
+        .code()
+        .to_owned()
+}
+
+fn read_at_version_code(
+    database: &mut Database,
+    branch_name: &str,
+    version: CommitVersion,
+) -> String {
+    database
+        .kv(branch(branch_name), space("default"))
+        .expect("KV service opens")
+        .get_at_version(&key(b"k"), version)
         .expect_err("a read outside the commit history is refused")
         .code()
         .to_owned()
@@ -167,6 +181,51 @@ fn exercise_fork_at_timestamp(database: &mut Database) {
         .expect("branch service opens")
         .fork_at_timestamp(&branch("default"), branch("refused"), first.timestamp())
         .expect("a fork inside the history succeeds under the refused name");
+}
+
+#[test]
+fn a_version_outside_the_history_names_the_end_it_missed() {
+    run_database_modes(exercise_version_clock);
+}
+
+/// The version clock names the same ends as the logical one, for a read and a
+/// fork (#3767). Version zero precedes every commit, and one past the latest
+/// commit does not clamp to it.
+fn exercise_version_clock(database: &mut Database) {
+    let latest = put(database, "default", b"one");
+    let past_latest = CommitVersion::new(latest.version().as_u64() + 1);
+
+    for (version, expected) in [
+        (CommitVersion::ZERO, BEFORE_FIRST),
+        (past_latest, AFTER_LATEST),
+        (CommitVersion::MAX, AFTER_LATEST),
+    ] {
+        assert_eq!(
+            read_at_version_code(database, "default", version),
+            expected,
+            "read at {version:?}"
+        );
+        let error = database
+            .branches()
+            .expect("branch service opens")
+            .fork_at_version(&branch("default"), branch("refused"), version)
+            .expect_err("a fork outside the source's history is refused");
+        assert_eq!(error.code(), expected, "fork at {version:?}");
+    }
+
+    // The latest commit itself reads, and forks under the refused name.
+    let read = database
+        .kv(branch("default"), space("default"))
+        .expect("KV service opens")
+        .get_at_version(&key(b"k"), latest.version())
+        .expect("a read inside the history succeeds")
+        .expect("the key exists there");
+    assert_eq!(read.as_bytes(), b"one");
+    database
+        .branches()
+        .expect("branch service opens")
+        .fork_at_version(&branch("default"), branch("refused"), latest.version())
+        .expect("a fork inside the history succeeds");
 }
 
 #[test]

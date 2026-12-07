@@ -665,14 +665,22 @@ would see keys rewritten between the fork point and F as absent. The floor is th
 `retained_history_floor`, DISTINCT from and NOT substitutable by the never-pruned TIMELINE
 minimum — validating only the timeline bounds (as the fork path once did) passes a below-F
 version straight through (#3509). A version exactly AT F is retained and allowed.
-A timestamp or wall-clock instant before everything the branch's timeline holds is refused
-as before-the-first-commit (`OutsideCommitTimeline`) ONLY when that timeline proves where the
-branch began: no floor is published, and the index's provenance proves the branch's history
-(DUR-020, `provenance_proves_history`): a complete index not labelled `UnverifiedFork`, or an
-unproven one, which leaves the lookup to the branch's rows, own and inherited (#3790). Otherwise the
-refusal MUST stay the retention variant: pruning can shed the earliest commits' stamps, and a
-fork child's index labelled `UnverifiedFork` leaves its inherited history out, so "nothing earlier exists" is
-unprovable (#3588, #3766). An instant after the latest commit names that edge regardless.
+A timestamp, wall-clock instant or commit version before everything the branch's timeline
+holds is refused as before-the-first-commit (`OutsideCommitTimeline`) ONLY when that timeline
+proves where the branch began: no floor is published, and the index's provenance proves the
+branch's history (DUR-020, `provenance_proves_history`): a complete index not labelled
+`UnverifiedFork`, or an unproven one, which leaves the lookup to the branch's rows, own and
+inherited (#3790). Otherwise the refusal MUST stay the retention variant: pruning can shed the
+earliest commits' stamps, and a fork child's index labelled `UnverifiedFork` leaves its inherited
+history out, so "nothing earlier exists" is unprovable (#3588, #3766). An instant, or a version
+read or fork, after the latest commit names that edge regardless; a history bound past it is
+not a miss. For a version, the latest commit is the higher of the timeline's tip and the
+branch's newest row: a tip that a legally shed mapping left below the rows proves nothing past
+it (#2853). That relies on every commit writing at least one row (`CommitBatch::new` refuses an
+empty batch, `api/commit.rs`), so the newest row's version is the latest commit. A version past
+neither edge, between a branch's commits or on a branch with no commits, keeps the retention
+variant (`classify_version_miss`, `version_miss_error`, `api/runtime/data.rs`; #3767, #3878,
+#3765).
 A fork child inherits its source's floor AND the timestamp coverage that attests it
 (`BranchLocalState::inherit_retained_history`, `branch/state/fork.rs`, at every fork path).
 The floor is durable only inside the manifest's retained-history extension, which is written
@@ -710,7 +718,9 @@ sets the floor and the coverage start each to the later of the live value and th
 
 **Audit**: Verify every caller of `before_timeline_error` (`api/runtime/data.rs`: the
 at-timestamp read, wall-clock resolution, and the `ForkAtTimestamp` arm in
-`api/runtime/mod.rs`) passes `timeline_proves_branch_birth`, evaluated BEFORE the timeline
+`api/runtime/mod.rs`) and of `version_miss_error` (the at-version read, the history bound in
+`require_version_retained`, and `require_retained_version_watermark` for `ForkAtVersion`) passes
+`timeline_proves_branch_birth`, evaluated BEFORE the timeline
 lookup, since the scan fallback seeds the index on its way through. Verify the read path consults `version_below_retained_floor`
 (`api/runtime/data.rs`) and the fork path consults
 `require_fork_version_within_retained_floor` in BOTH the `ForkAtVersion` and `ForkAtTimestamp`
@@ -738,6 +748,14 @@ which runs that same `resolve_read_bound`, called from `read_rows` in
 (`tests/engine_json_batch_as_of.rs`, `tests/engine_kv_batch_as_of.rs`),
 `read_at_timestamp_before_the_timeline_under_a_floor_keeps_the_retention_refusal`
 (`api/tests/read.rs`),
+`classify_version_miss_truth_table` (`api/runtime/data.rs`),
+`test_read_at_a_version_outside_the_timeline_names_the_edge`,
+`test_history_bounded_before_the_first_commit_names_the_edge` and
+`test_read_at_a_version_below_the_floor_keeps_the_retention_refusal` (`api/tests/read.rs`),
+`test_fork_at_a_version_outside_the_timeline_names_the_edge`,
+`test_a_version_before_an_unproven_timeline_keeps_the_retention_refusal` and
+`test_a_fork_past_a_timeline_its_rows_outlive_keeps_the_retention_refusal`
+(`api/tests/branch.rs`),
 `a_fork_child_names_its_first_commit_only_from_a_timeline_that_covers_its_birth`
 (`api/tests/branch.rs`), `test_fork_child_inherited_floor_persists_across_reopen`
 (`api/tests/maintenance.rs`, a real prune, then a current and a historical copy-on-write fork,

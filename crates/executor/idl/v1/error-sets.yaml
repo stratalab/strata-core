@@ -112,10 +112,11 @@ sets:
       - invalid_argument.executor.arrow_graph
       - unavailable.executor.arrow_io
       - internal.executor.arrow
-  # What a read or fork at a timestamp raises for a time outside the branch's
-  # history: before its first commit, after its latest, or (once a retention
-  # policy has published a floor) in history it pruned (#3588).
-  - id: temporal.timestamp_history
+  # What a read or fork at a timestamp or commit version raises for a point
+  # outside the branch's history: before its first commit, after its latest, or
+  # (once a retention policy has published a floor) in history it pruned
+  # (#3588, #3767).
+  - id: temporal.history
     errors:
       - history_unavailable.engine.persistence_history
       - history_unavailable.engine.before_first_commit
@@ -124,5 +125,5 @@ sets:
   # commits that record no wall-clock time (#3588).
   - id: temporal.wall_clock_history
     errors:
-      - set:temporal.timestamp_history
+      - set:temporal.history
       - history_unavailable.engine.undated_history

@@ -605,14 +605,14 @@ fn json_history_version_timestamp_and_list_at_are_stable() {
         .json(branch("default"), space("default"))
         .expect("JSON service opens");
 
-    // Reads before the retained window are out-of-range diagnostics, not
-    // ordinary absence (F8): a version below the retained floor and a timestamp
-    // before retained history are distinguishable from "never existed".
+    // Reads before the branch's history are out-of-range diagnostics, not
+    // ordinary absence (F8): a version and a timestamp before the first commit
+    // are distinguishable from "never existed" (#3588, #3767).
     assert_eq!(
         json.get_at_version(&doc, &root(), CommitVersion::ZERO)
             .expect_err("pre-history version read is a diagnostic")
             .code(),
-        "history_unavailable.engine.persistence_history"
+        "history_unavailable.engine.before_first_commit"
     );
     assert_eq!(
         json.get_at(&doc, &root(), Timestamp::EPOCH)

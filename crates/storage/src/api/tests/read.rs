@@ -262,32 +262,86 @@ fn read_at_version_uses_latest_at_or_before_version() {
     assert!(row.commit_version() > first.commit_version());
 }
 
-#[test]
-fn read_at_version_rejects_unretained_history() {
-    let mut runtime = open_runtime();
-    commit_put(&mut runtime, b"alpha", b"value", 10);
-
-    let error = runtime
-        .read_point(&point_request(
-            b"alpha",
-            ReadBound::AtVersion(CommitVersion::ZERO),
-        ))
-        .expect_err("zero version is before retained timeline");
-    assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
+fn read_at_version(
+    runtime: &StorageRuntime<'static>,
+    version: CommitVersion,
+) -> StorageApiResult<PointReadOutcome> {
+    runtime.read_point(&point_request(b"alpha", ReadBound::AtVersion(version)))
 }
 
+/// #3767: with nothing pruned, a version outside the branch's commit timeline
+/// names the edge it fell off, as a time does (#3588). Version zero is before
+/// every commit, and one past the latest commit is already after it; both ends
+/// of the history still read.
 #[test]
-fn read_at_version_rejects_unrecorded_future_version() {
+fn test_read_at_a_version_outside_the_timeline_names_the_edge() {
     let mut runtime = open_runtime();
-    commit_put(&mut runtime, b"alpha", b"value", 10);
+    let first = commit_put(&mut runtime, b"alpha", b"v1", 10);
+    let latest = commit_put(&mut runtime, b"alpha", b"v2", 30);
 
-    let error = runtime
-        .read_point(&point_request(
-            b"alpha",
-            ReadBound::AtVersion(CommitVersion::new(99)),
-        ))
-        .expect_err("unrecorded version is not a retained frontier");
-    assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
+    for (version, expected) in [
+        (CommitVersion::ZERO, CommitTimelineEdge::BeforeFirstCommit),
+        (
+            CommitVersion::new(latest.commit_version().as_u64() + 1),
+            CommitTimelineEdge::AfterLatestCommit,
+        ),
+        (CommitVersion::MAX, CommitTimelineEdge::AfterLatestCommit),
+    ] {
+        let error = read_at_version(&runtime, version).expect_err("outside the timeline");
+        assert_timeline_edge(&error, expected, version.as_u64());
+    }
+    for (version, expected) in [
+        (first.commit_version(), b"v1"),
+        (latest.commit_version(), b"v2"),
+    ] {
+        let read = read_at_version(&runtime, version).expect("an end of the history reads");
+        assert_eq!(read_value(read.row().expect("row present")), expected);
+    }
+}
+
+/// #3767 direction control: under a retained-history floor, pruning may have
+/// shed the earliest commits, so a version below the floor keeps the
+/// retention refusal. The after-latest edge does not depend on pruning and
+/// still names itself.
+#[test]
+fn test_read_at_a_version_below_the_floor_keeps_the_retention_refusal() {
+    let mut runtime = open_runtime();
+    let first = commit_put(&mut runtime, b"alpha", b"v1", 10);
+    let latest = commit_put(&mut runtime, b"alpha", b"v2", 30);
+    runtime
+        .set_retained_history_floor_for_test(branch(), first.commit_version())
+        .expect("set retained history floor");
+
+    let before = read_at_version(&runtime, CommitVersion::ZERO).expect_err("below the floor");
+    assert!(
+        matches!(before, StorageApiError::RetainedHistoryUnavailable { .. }),
+        "a floor keeps the retention refusal: {before:?}"
+    );
+    let after = read_at_version(
+        &runtime,
+        CommitVersion::new(latest.commit_version().as_u64() + 1),
+    )
+    .expect_err("after the timeline");
+    assert_timeline_edge(&after, CommitTimelineEdge::AfterLatestCommit, 0);
+}
+
+/// #3767 direction control: a branch with no commits is not "before its first
+/// commit" or "after its latest" for any version, so a version read keeps the
+/// retryable retention refusal until it has commits of its own (#3765).
+#[test]
+fn test_read_at_a_version_on_a_branch_with_no_commits_keeps_the_retention_refusal() {
+    let runtime = open_runtime();
+    for version in [
+        CommitVersion::ZERO,
+        CommitVersion::new(1),
+        CommitVersion::MAX,
+    ] {
+        let error = read_at_version(&runtime, version).expect_err("no history to read");
+        assert!(
+            matches!(error, StorageApiError::RetainedHistoryUnavailable { .. }),
+            "{version:?}: {error:?}"
+        );
+    }
 }
 
 /// #3502 Slice A: a read `as_of` a version below the branch's retained-history
@@ -760,8 +814,36 @@ fn history_preserves_tombstone_entries() {
     assert_eq!(history.rows()[0].commit_version(), deleted.commit_version());
 }
 
+/// #3767 direction control: under a retained-history floor, pruning may have
+/// shed the earliest commits, so a history bound below the floor keeps the
+/// retention refusal, whether or not the timeline still holds the bound.
 #[test]
 fn history_pruned_versions_return_retention_error() {
+    let mut runtime = open_runtime();
+    let first = commit_put(&mut runtime, b"alpha", b"one", 10);
+    let second = commit_put(&mut runtime, b"alpha", b"two", 20);
+    runtime
+        .set_retained_history_floor_for_test(branch(), second.commit_version())
+        .expect("set retained history floor");
+
+    for version in [CommitVersion::ZERO, first.commit_version()] {
+        let error = runtime
+            .read_history(
+                &HistoryReadRequest::new(branch(), engine_space(), api_key(b"alpha"))
+                    .before_version(version),
+            )
+            .expect_err("unretained history rejected");
+        assert!(
+            matches!(error, StorageApiError::RetainedHistoryUnavailable { .. }),
+            "{version:?}: a floor keeps the retention refusal: {error:?}"
+        );
+    }
+}
+
+/// #3767: with nothing pruned, a history bound before the branch's first
+/// commit names that edge rather than a retention window.
+#[test]
+fn test_history_bounded_before_the_first_commit_names_the_edge() {
     let mut runtime = open_runtime();
     commit_put(&mut runtime, b"alpha", b"one", 10);
 
@@ -770,8 +852,8 @@ fn history_pruned_versions_return_retention_error() {
             &HistoryReadRequest::new(branch(), engine_space(), api_key(b"alpha"))
                 .before_version(CommitVersion::ZERO),
         )
-        .expect_err("unretained history rejected");
-    assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
+        .expect_err("a bound before the first commit is refused");
+    assert_timeline_edge(&error, CommitTimelineEdge::BeforeFirstCommit, 0);
 }
 
 /// #3502 Slice A: a history read bounded at exactly the retained timeline

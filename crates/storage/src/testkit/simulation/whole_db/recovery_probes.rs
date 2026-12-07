@@ -2,7 +2,7 @@
 //!
 //! The classic oracles check that a branch's latest state is a prefix of its
 //! acknowledged history and that `AtVersion` reads on the branch's own commit
-//! versions answer correctly, tolerating every `RetainedHistoryUnavailable`.
+//! versions answer correctly, tolerating every history refusal.
 //! These probes hold recovery to the rest of the read contract, every step and
 //! after every reopen:
 //!
@@ -72,7 +72,7 @@ fn refusal_signature(error: &StorageApiError) -> String {
 
 /// Whether `error` is one of the history refusals a read outside retained
 /// history may raise.
-const fn is_history_refusal(error: &StorageApiError) -> bool {
+pub(super) const fn is_history_refusal(error: &StorageApiError) -> bool {
     matches!(
         error,
         StorageApiError::RetainedHistoryUnavailable { .. }

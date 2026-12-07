@@ -351,6 +351,12 @@ last changed at an older commit may be the value observed at the selected
 frontier. The resolver must not round the branch frontier itself to a nearby
 commit version.
 
+A version past the branch's latest commit, or before its first when nothing was
+pruned and the timeline proves where the branch began, gets the same
+before-history and after-latest diagnostics as a timestamp (§6). Any other version
+that is not one of the branch's commits gets the not-retained diagnostic (#3767,
+#3878).
+
 ### 8. Missing History Is Not Ordinary Absence
 
 If a value cannot be returned because the requested point is outside retained
