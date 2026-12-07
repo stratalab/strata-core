@@ -52,6 +52,14 @@ forked feature-fork from default at version 3
 ### branch.fork_at_version · responses/v1/branches/fork_at_version.json · raw
 feature-fork
 ∎
+### branch.fork_at_version · responses/v1/errors/branches/fork_at_version_after_latest_commit.json · human
+history_unavailable.engine.after_latest_commit: command failed∎
+### branch.fork_at_version · responses/v1/errors/branches/fork_at_version_after_latest_commit.json · raw
+history_unavailable.engine.after_latest_commit: command failed∎
+### branch.fork_at_version · responses/v1/errors/branches/fork_at_version_before_first_commit.json · human
+history_unavailable.engine.before_first_commit: command failed∎
+### branch.fork_at_version · responses/v1/errors/branches/fork_at_version_before_first_commit.json · raw
+history_unavailable.engine.before_first_commit: command failed∎
 ### branch.get · responses/v1/branches/get.json · human
 name        feature
 parent      -
