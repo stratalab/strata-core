@@ -175,6 +175,10 @@ pub struct BranchArtifact {
 
 impl BranchArtifact {
     /// Reassembles an artifact from transported parts (bundle import).
+    ///
+    /// `max_row_timestamp` is the value
+    /// [`max_row_timestamp`](Self::max_row_timestamp) gave on export, which
+    /// says which clock it is on.
     #[must_use]
     pub fn from_parts(
         branch: BranchName,
@@ -219,9 +223,15 @@ impl BranchArtifact {
         &self.sections
     }
 
-    /// Maximum commit timestamp observed across exported rows; `None` for
-    /// an empty branch. Content-derived — the adapter uses it for
-    /// manifest fields that must not depend on the wall clock.
+    /// Largest timestamp across the exported records; `None` for an empty
+    /// branch. Content-derived — the adapter uses it for manifest fields
+    /// that must not depend on when the export ran.
+    ///
+    /// Each record contributes its commit timestamp (logical commit clock;
+    /// see [`Timestamp`]), except an event, which contributes its wall-clock
+    /// append time (#3886). So with events on the branch this is normally a
+    /// wall-clock value, and without them a commit timestamp. It is neither a
+    /// time-travel position nor a calendar date.
     #[must_use]
     pub const fn max_row_timestamp(&self) -> Option<Timestamp> {
         self.max_row_timestamp

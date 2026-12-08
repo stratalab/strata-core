@@ -50,6 +50,15 @@ type EdgeIdentity = (GraphNodeId, GraphEdgeType, GraphNodeId);
 type MutationKey = (RowClass, Vec<u8>);
 
 /// Service for graph core operations.
+///
+/// # Reading the past
+///
+/// The `*_at` reads take a commit timestamp: a position on the logical commit
+/// clock, such as the `timestamp()` of the commit a write acknowledged. It is
+/// not a wall-clock time; see [`Timestamp`]. To read as of a wall-clock
+/// instant, resolve it first with
+/// [`Database::resolve_wall_clock`](crate::Database::resolve_wall_clock).
+/// The `*_at_version` reads take a commit version instead.
 pub struct GraphService<'a> {
     persistence: &'a StoragePersistence,
     /// Where this service's reads are answered: live, or one read view
@@ -360,7 +369,7 @@ impl<'a> GraphService<'a> {
         self.list_graphs_with_selector(cursor, limit, ReadSelector::AtVersion(version))
     }
 
-    /// Lists graphs visible at a timestamp.
+    /// Lists graphs visible at a commit timestamp.
     pub fn list_graphs_at(
         &self,
         cursor: Option<&GraphName>,
@@ -425,7 +434,7 @@ impl<'a> GraphService<'a> {
         self.graph_info_with_selector(name, ReadSelector::AtVersion(version))
     }
 
-    /// Returns graph metadata visible at a timestamp.
+    /// Returns graph metadata visible at a commit timestamp.
     pub fn graph_info_at(
         &self,
         name: &GraphName,
@@ -666,7 +675,7 @@ impl<'a> GraphService<'a> {
         self.binding_target_status(&record, target, ReadSelector::AtVersion(version))
     }
 
-    /// Resolves a binding target's status at a timestamp.
+    /// Resolves a binding target's status at a commit timestamp.
     pub fn resolve_binding_target_at(
         &self,
         target: &GraphBindingTarget,
@@ -849,7 +858,7 @@ impl<'a> GraphService<'a> {
         self.get_node_with_selector(graph, node_id, ReadSelector::AtVersion(version))
     }
 
-    /// Reads one graph node visible at a timestamp.
+    /// Reads one graph node visible at a commit timestamp.
     pub fn get_node_at(
         &self,
         graph: &GraphName,
@@ -987,7 +996,7 @@ impl<'a> GraphService<'a> {
         )
     }
 
-    /// Lists graph nodes visible at a timestamp.
+    /// Lists graph nodes visible at a commit timestamp.
     pub fn list_nodes_at(
         &self,
         graph: &GraphName,
@@ -1446,7 +1455,7 @@ impl<'a> GraphService<'a> {
         self.get_edge_with_selector(graph, src, edge_type, dst, ReadSelector::AtVersion(version))
     }
 
-    /// Reads one graph edge visible at a timestamp.
+    /// Reads one graph edge visible at a commit timestamp.
     pub fn get_edge_at(
         &self,
         graph: &GraphName,
@@ -1557,7 +1566,7 @@ impl<'a> GraphService<'a> {
         )
     }
 
-    /// Looks up neighboring nodes visible at a timestamp.
+    /// Looks up neighboring nodes visible at a commit timestamp.
     pub fn neighbors_at(
         &self,
         graph: &GraphName,
@@ -1845,7 +1854,7 @@ impl<'a> GraphService<'a> {
         self.list_edges_with_selector(graph, cursor, limit, ReadSelector::AtVersion(version))
     }
 
-    /// Lists a graph's edges visible at a timestamp.
+    /// Lists a graph's edges visible at a commit timestamp.
     pub fn list_edges_at(
         &self,
         graph: &GraphName,
@@ -1922,7 +1931,7 @@ impl<'a> GraphService<'a> {
         )
     }
 
-    /// Looks up graph nodes bound to an entity target at a timestamp.
+    /// Looks up graph nodes bound to an entity target at a commit timestamp.
     pub fn bindings_for_entity_at(
         &self,
         target: &GraphBindingTarget,
@@ -2241,7 +2250,7 @@ impl<'a> GraphService<'a> {
         self.ontology_with_selector(graph, ReadSelector::AtVersion(version))
     }
 
-    /// Returns the ontology visible at a timestamp.
+    /// Returns the ontology visible at a commit timestamp.
     pub fn ontology_at(
         &self,
         graph: &GraphName,
@@ -2428,7 +2437,7 @@ impl<'a> GraphService<'a> {
         )
     }
 
-    /// Lists nodes declaring `object_type` visible at a timestamp.
+    /// Lists nodes declaring `object_type` visible at a commit timestamp.
     pub fn nodes_by_type_at(
         &self,
         graph: &GraphName,
@@ -2537,7 +2546,7 @@ impl<'a> GraphService<'a> {
         self.ontology_summary_with_selector(graph, ReadSelector::AtVersion(version))
     }
 
-    /// Returns the ontology summary visible at a timestamp.
+    /// Returns the ontology summary visible at a commit timestamp.
     pub fn ontology_summary_at(
         &self,
         graph: &GraphName,
@@ -2670,7 +2679,7 @@ impl<'a> GraphService<'a> {
         self.adjacency_index_with_selector(graph, budget, ReadSelector::AtVersion(version))
     }
 
-    /// Builds the adjacency snapshot visible at a timestamp.
+    /// Builds the adjacency snapshot visible at a commit timestamp.
     pub fn adjacency_index_at(
         &self,
         graph: &GraphName,

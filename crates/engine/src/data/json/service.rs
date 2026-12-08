@@ -31,6 +31,15 @@ const JSON_LIST_RAW_PAGE_MIN: usize = 64;
 const JSON_LIST_RAW_PAGE_MAX: usize = 1024;
 
 /// Service for JSON document operations.
+///
+/// # Reading the past
+///
+/// The `*_at` reads take a commit timestamp: a position on the logical commit
+/// clock, such as the `timestamp()` of the commit a write acknowledged. It is
+/// not a wall-clock time; see [`Timestamp`]. To read as of a wall-clock
+/// instant, resolve it first with
+/// [`Database::resolve_wall_clock`](crate::Database::resolve_wall_clock).
+/// The `*_at_version` reads take a commit version instead.
 pub struct JsonService<'a> {
     persistence: &'a StoragePersistence,
     /// Where this service's reads are answered: live, or one read view
@@ -229,7 +238,7 @@ impl<'a> JsonService<'a> {
         Self::value_from_row(id, path, &row)
     }
 
-    /// Reads a value at a timestamp.
+    /// Reads a value at a commit timestamp.
     pub fn get_at(
         &mut self,
         id: &JsonDocumentId,
@@ -241,10 +250,10 @@ impl<'a> JsonService<'a> {
             .map(|value| value.value().clone()))
     }
 
-    /// Reads a value at a timestamp with commit metadata.
+    /// Reads a value at a commit timestamp with commit metadata.
     ///
-    /// The metadata is the row's own, not the requested instant: a read as of
-    /// a timestamp answers with the commit that was visible then, and says
+    /// The metadata is the row's own, not the requested timestamp: a read as
+    /// of a timestamp answers with the commit that was visible then, and says
     /// which one that was — the same contract as
     /// [`KvService::get_versioned_at`](crate::KvService::get_versioned_at).
     pub fn get_versioned_at(
@@ -335,8 +344,8 @@ impl<'a> JsonService<'a> {
         self.batch_get_with_selector(entries, ReadSelector::AtVersion(version))
     }
 
-    /// Reads multiple values with metadata as they were at a timestamp
-    /// (#3485) — [`Self::batch_get_at_version`] by timestamp. An instant
+    /// Reads multiple values with metadata as they were at a commit timestamp
+    /// (#3485) — [`Self::batch_get_at_version`] by timestamp. A timestamp
     /// outside the branch's retained history fails the whole batch with the
     /// same diagnostic a single read raises, never falling back to the
     /// latest state.
@@ -648,7 +657,7 @@ impl<'a> JsonService<'a> {
         self.list_with_selector(prefix, cursor, limit, ReadSelector::Latest)
     }
 
-    /// Lists document ids visible at a timestamp.
+    /// Lists document ids visible at a commit timestamp.
     pub fn list_at(
         &mut self,
         prefix: Option<&JsonDocumentId>,

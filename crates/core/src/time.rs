@@ -6,10 +6,28 @@ use std::{fmt, num::ParseIntError, str::FromStr, time::Duration};
 const MICROS_PER_MILLI: u64 = 1_000;
 const MICROS_PER_SEC: u64 = 1_000_000;
 
-/// Microsecond timestamp since the Unix epoch.
+/// A count of microseconds on one of two clocks.
 ///
-/// This type is only a representation and arithmetic contract. It does not
-/// read clocks or define product time-travel policy.
+/// - **Wall clock:** microseconds since the Unix epoch (UTC).
+/// - **Logical commit clock:** a commit's position on its database's commit
+///   timeline. The commit pipeline assigns it and never moves it backward; a
+///   commit normally lands one microsecond after the one before. It orders
+///   commits; it is not a time of day.
+///
+/// The type does not record which clock a value is on, and it does not read
+/// clocks or define time-travel policy: it is only a representation and
+/// arithmetic contract. The API that returns or takes a value says which
+/// clock it is on.
+///
+/// Strata's APIs follow one convention. A *commit timestamp* is on the
+/// logical clock: a commit's `timestamp`, and the position a time-travel read
+/// (`as_of`, the `*_at` reads) runs at. A commit's `committed_at` and an
+/// event's append time are on the wall clock. To read as of a wall-clock
+/// instant, resolve it to a commit timestamp first.
+///
+/// The epoch-named constructors and accessors ([`Timestamp::from_secs`],
+/// [`Timestamp::as_secs`] and the rest) convert units only. On a logical
+/// value they do not give a calendar time.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize,
 )]

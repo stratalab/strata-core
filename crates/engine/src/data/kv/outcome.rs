@@ -43,6 +43,7 @@ impl KvVersionedValue {
 
     #[must_use]
     /// Returns the commit timestamp that wrote this value.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -92,6 +93,7 @@ impl KvScanRow {
 
     #[must_use]
     /// Returns the commit timestamp that wrote this row.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -196,6 +198,8 @@ impl KvHistoryRow {
 
     #[must_use]
     /// Returns the row commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time;
+    /// [`committed_at`](Self::committed_at) is the commit's wall-clock instant.
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }

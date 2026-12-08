@@ -24,6 +24,15 @@ const KV_SCAN_RAW_PAGE_MIN: usize = 64;
 const KV_SCAN_RAW_PAGE_MAX: usize = 4096;
 
 /// Service for byte-oriented KV operations.
+///
+/// # Reading the past
+///
+/// The `*_at` reads take a commit timestamp: a position on the logical commit
+/// clock, such as the `timestamp()` of the commit a write acknowledged. It is
+/// not a wall-clock time; see [`Timestamp`]. To read as of a wall-clock
+/// instant, resolve it first with
+/// [`Database::resolve_wall_clock`](crate::Database::resolve_wall_clock).
+/// The `*_at_version` reads take a commit version instead.
 pub struct KvService<'a> {
     persistence: &'a StoragePersistence,
     /// Where this service's reads are answered: live, or one read view
@@ -243,10 +252,10 @@ impl<'a> KvService<'a> {
     }
 
     /// Reads multiple KV values with commit metadata as they were at a
-    /// timestamp (#3581) — [`Self::batch_get_at_version`] by timestamp. An
-    /// instant outside the branch's retained history fails the whole batch
-    /// with the same diagnostic a single read raises, never falling back to
-    /// the latest state.
+    /// commit timestamp (#3581) — [`Self::batch_get_at_version`] by
+    /// timestamp. A timestamp outside the branch's retained history fails the
+    /// whole batch with the same diagnostic a single read raises, never
+    /// falling back to the latest state.
     pub fn batch_get_at(
         &mut self,
         keys: &[KvKey],
