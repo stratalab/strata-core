@@ -1,7 +1,7 @@
 ---
 title: "Read IPC status"
 description: "Report this process's multi-process IPC state."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: admin
 ---
 

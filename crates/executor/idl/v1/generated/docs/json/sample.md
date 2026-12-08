@@ -1,7 +1,7 @@
 ---
 title: "Sample JSON documents"
 description: "Sample visible JSON documents."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: json
 ---
 

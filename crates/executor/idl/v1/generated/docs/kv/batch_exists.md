@@ -1,7 +1,7 @@
 ---
 title: "Batch check KV existence"
 description: "Check existence for multiple KV keys."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: kv
 ---
 

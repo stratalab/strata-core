@@ -1,7 +1,7 @@
 ---
 title: "Delete graph object type"
 description: "Delete a draft object type."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: graph
 ---
 

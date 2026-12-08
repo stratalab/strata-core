@@ -1,7 +1,7 @@
 ---
 title: "Remove graph node"
 description: "Remove a graph node and its edges."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: graph
 ---
 

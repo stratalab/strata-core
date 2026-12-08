@@ -1,7 +1,7 @@
 ---
 title: "Detect graph communities"
 description: "Detect communities via label propagation."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: graph
 ---
 

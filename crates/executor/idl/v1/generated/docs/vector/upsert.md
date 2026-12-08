@@ -1,7 +1,7 @@
 ---
 title: "Upsert vector"
 description: "Insert or replace one vector."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: vector
 ---
 

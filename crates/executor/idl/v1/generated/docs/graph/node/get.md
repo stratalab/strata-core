@@ -1,7 +1,7 @@
 ---
 title: "Get graph node"
 description: "Read one graph node."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: graph
 ---
 
