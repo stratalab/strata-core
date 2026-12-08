@@ -94,12 +94,36 @@ impl BranchWriters {
         }
     }
 
+    /// Drops `branch_id`'s lock if no thread holds or waits on it, so a
+    /// deleted branch leaves none behind (#3785).
+    ///
+    /// Every `acquire` takes its reference while the map is locked, so a lock
+    /// only the map references has no holder and no waiter, and none can
+    /// appear until the map is unlocked. A lock something still references
+    /// stays: dropping it would hand the next writer a fresh lock while the
+    /// old one is held, two writers on one branch.
+    pub(crate) fn forget_if_idle(&self, branch_id: BranchId) {
+        let mut locks = lock_map(&self.locks);
+        if locks
+            .get(&branch_id)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(&branch_id);
+        }
+    }
+
     /// Whether some thread holds `branch_id`'s writer right now.
     #[cfg(test)]
     pub(crate) fn is_held(&self, branch_id: BranchId) -> bool {
         lock_map(&self.locks)
             .get(&branch_id)
             .is_some_and(|lock| lock_holder(&lock.holder).is_some())
+    }
+
+    /// Whether the map still keeps a lock for `branch_id`, held or not.
+    #[cfg(test)]
+    pub(crate) fn tracks(&self, branch_id: BranchId) -> bool {
+        lock_map(&self.locks).contains_key(&branch_id)
     }
 }
 
@@ -119,6 +143,7 @@ fn lock_holder(holder: &Mutex<Option<ThreadId>>) -> MutexGuard<'_, Option<Thread
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -182,5 +207,124 @@ mod tests {
         let writers = BranchWriters::default();
         let _held = writers.acquire(branch(1), || {});
         let _again = writers.acquire(branch(1), || {});
+    }
+
+    #[test]
+    fn forgetting_an_idle_branch_drops_its_lock_and_the_branch_writes_again() {
+        let writers = BranchWriters::default();
+        drop(writers.acquire(branch(1), || panic!("an unheld branch does not wait")));
+        drop(writers.acquire(branch(2), || panic!("an unheld branch does not wait")));
+
+        writers.forget_if_idle(branch(1));
+        assert!(
+            !writers.tracks(branch(1)),
+            "an idle branch's lock is dropped"
+        );
+        assert!(
+            writers.tracks(branch(2)),
+            "only the branch named is forgotten"
+        );
+
+        let again = writers.acquire(branch(1), || panic!("a forgotten branch does not wait"));
+        assert!(
+            writers.is_held(branch(1)),
+            "a forgotten branch takes a writer again"
+        );
+        drop(again);
+    }
+
+    /// Forgetting a branch that a writer holds, or waits for, keeps its lock:
+    /// dropping it would hand the next writer a fresh lock while the first
+    /// still holds the old one.
+    #[test]
+    fn forgetting_a_held_branch_keeps_its_writer_exclusive() {
+        enum Step {
+            Waited,
+            Acquired,
+        }
+        let writers = BranchWriters::default();
+        let (steps_tx, steps_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            // Owned by the scope's body, so a failed check drops it and frees
+            // the waiting writer, instead of leaving the scope joined on it.
+            let held = writers.acquire(branch(1), || panic!("an unheld branch does not wait"));
+            writers.forget_if_idle(branch(1));
+            assert!(writers.tracks(branch(1)), "a held branch's lock is kept");
+
+            let second = scope.spawn(|| {
+                let waited_tx = steps_tx.clone();
+                let writer = writers.acquire(branch(1), move || {
+                    waited_tx.send(Step::Waited).expect("the test is listening");
+                });
+                steps_tx
+                    .send(Step::Acquired)
+                    .expect("the test is listening");
+                writer.branch_id()
+            });
+            let first = steps_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the second writer reports");
+            assert!(
+                matches!(first, Step::Waited),
+                "a second writer of a held branch waits, even after a forget"
+            );
+            writers.forget_if_idle(branch(1));
+            assert!(
+                writers.tracks(branch(1)),
+                "a branch with a queued writer keeps its lock"
+            );
+            drop(held);
+            assert_eq!(second.join().expect("the second writer"), branch(1));
+        });
+
+        writers.forget_if_idle(branch(1));
+        assert!(
+            !writers.tracks(branch(1)),
+            "once every writer is gone, the lock is dropped"
+        );
+    }
+
+    /// Forgetting a branch while its writers come and go never lets two of
+    /// them hold it at once.
+    #[test]
+    fn forgetting_a_branch_while_its_writers_come_and_go_never_admits_two_at_once() {
+        let writers = BranchWriters::default();
+        let inside = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let workers = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        for _ in 0..2_000 {
+                            let writer = writers.acquire(branch(1), || {});
+                            assert_eq!(
+                                inside.fetch_add(1, Ordering::SeqCst),
+                                0,
+                                "two writers hold the branch at once"
+                            );
+                            std::thread::yield_now();
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                            drop(writer);
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    writers.forget_if_idle(branch(1));
+                    std::thread::yield_now();
+                }
+            });
+            // Join every writer before stopping the forgetter, so a failed
+            // writer cannot leave it spinning and the scope waiting forever.
+            let results = workers
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect::<Vec<_>>();
+            done.store(true, Ordering::SeqCst);
+            for result in results {
+                result.expect("a writer thread");
+            }
+        });
     }
 }

@@ -629,6 +629,12 @@ impl StoragePersistence {
         self.branch_writers.is_held(branch_id)
     }
 
+    /// Whether `branch_id` still has a writer lock, held or not (#3785).
+    #[cfg(test)]
+    pub(crate) fn branch_writer_is_tracked_for_test(&self, branch_id: BranchId) -> bool {
+        self.branch_writers.tracks(branch_id)
+    }
+
     /// Commits `plan` under its own branch's writer, for tests that write
     /// rows directly rather than through a service.
     #[cfg(test)]
@@ -965,11 +971,14 @@ impl StoragePersistence {
         branch_id: BranchId,
         generation: u64,
     ) -> Result<PersistenceBranchOutcome, EngineError> {
-        self.branch_action(
+        let outcome = self.branch_action(
             branch_id,
             BranchAction::Delete,
             Some(StorageBranchGeneration::new(generation)),
-        )
+        )?;
+        // A deleted branch keeps no writer lock (#3785).
+        self.branch_writers.forget_if_idle(branch_id);
+        Ok(outcome)
     }
 
     /// #3156: `&self` because that is what it honestly is — the only reason it
