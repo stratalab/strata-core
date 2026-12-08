@@ -56,8 +56,11 @@ jobs:
             variant: default
             suffix: ""
             features: ""
+          # `macos-15`, pinned: GitHub retired `macos-14` on 2026-11-02, and a
+          # retired label fails the job before it starts (#3890). Not
+          # `macos-latest`, which moves on its own.
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             variant: default
             suffix: ""
             features: ""
@@ -85,7 +88,7 @@ jobs:
             suffix: "-local"
             features: "--features inference-local"
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             variant: local
             suffix: "-local"
             features: "--features inference-local"
