@@ -266,22 +266,191 @@ fn branch_fork_at_retained_watermark_between_commits_succeeds() {
     );
 }
 
-#[test]
-fn branch_fork_at_unretained_version_rejects() {
-    let mut runtime = open_runtime();
-    put_at(&mut runtime, branch(), b"history", b"one", 10);
+fn fork_at_version_of(
+    runtime: &StorageRuntime<'_>,
+    source: BranchId,
+    version: CommitVersion,
+) -> StorageApiResult<BranchOutcome> {
+    runtime.branch(&branch_request(
+        branch_with(0x45),
+        BranchAction::ForkAtVersion { source, version },
+    ))
+}
 
-    let error = runtime
-        .branch(&branch_request(
-            branch_with(0x45),
-            BranchAction::ForkAtVersion {
-                source: branch(),
-                version: CommitVersion::new(99),
-            },
+fn read_at_version_of(
+    runtime: &StorageRuntime<'_>,
+    branch_id: BranchId,
+    key: &[u8],
+    version: CommitVersion,
+) -> StorageApiResult<Option<Vec<u8>>> {
+    runtime
+        .read_point(&PointReadRequest::new(
+            branch_id,
+            engine_space(),
+            api_key(key),
+            ReadBound::AtVersion(version),
         ))
-        .expect_err("unretained version rejected");
+        .map(|outcome| {
+            outcome
+                .row()
+                .and_then(|row| row.value().map(|value| value.as_bytes().to_vec()))
+        })
+}
 
+fn assert_version_edge(error: &StorageApiError, expected: CommitTimelineEdge, what: &str) {
+    let StorageApiError::OutsideCommitTimeline { edge, .. } = error else {
+        panic!("{what}: expected OutsideCommitTimeline, got {error:?}");
+    };
+    assert_eq!(*edge, expected, "{what}");
     assert_eq!(error.class(), StorageApiErrorClass::HistoryUnavailable);
+}
+
+fn assert_retention_refusal(error: &StorageApiError, what: &str) {
+    assert!(
+        matches!(error, StorageApiError::RetainedHistoryUnavailable { .. }),
+        "{what}: expected the retention refusal, got {error:?}"
+    );
+}
+
+/// #3767: with nothing pruned, a fork version outside the source's commit
+/// timeline names the edge it fell off, as a fork timestamp does (#3588).
+/// Under a retained-history floor the before edge keeps the retention
+/// refusal, because pruning may have shed the earliest commits; the after edge
+/// does not depend on pruning.
+#[test]
+fn test_fork_at_a_version_outside_the_timeline_names_the_edge() {
+    let mut runtime = open_runtime();
+    let first = put_at(&mut runtime, branch(), b"history", b"one", 10);
+    let past_latest = CommitVersion::new(first.commit_version().as_u64() + 1);
+
+    for (version, expected) in [
+        (CommitVersion::ZERO, CommitTimelineEdge::BeforeFirstCommit),
+        (past_latest, CommitTimelineEdge::AfterLatestCommit),
+        (CommitVersion::MAX, CommitTimelineEdge::AfterLatestCommit),
+    ] {
+        let error =
+            fork_at_version_of(&runtime, branch(), version).expect_err("outside the timeline");
+        assert_version_edge(&error, expected, &format!("{version:?}"));
+    }
+
+    runtime
+        .set_retained_history_floor_for_test(branch(), first.commit_version())
+        .expect("set retained history floor");
+    let error =
+        fork_at_version_of(&runtime, branch(), CommitVersion::ZERO).expect_err("below the floor");
+    assert_retention_refusal(&error, "below the floor");
+    let error = fork_at_version_of(&runtime, branch(), past_latest).expect_err("past the latest");
+    assert_version_edge(
+        &error,
+        CommitTimelineEdge::AfterLatestCommit,
+        "under a floor",
+    );
+
+    // The refusals created nothing: the latest commit forks under the name.
+    fork_at_version_of(&runtime, branch(), first.commit_version())
+        .expect("a fork at the latest commit succeeds");
+}
+
+/// #3767 direction controls: the version clock is shared by every branch, so a
+/// version between a branch's commits can be another branch's commit. It is
+/// neither before the first commit nor after the latest, so a read there keeps
+/// the retention refusal (#3878). A fork there is legal and still forks. A
+/// source with no commits names no edge for a fork either (#3765).
+#[test]
+fn test_a_version_between_a_branchs_commits_names_no_edge() {
+    let mut runtime = open_runtime();
+    put_at(&mut runtime, branch(), b"gap", b"one", 10);
+    let other = branch_with(0x57);
+    runtime
+        .branch(&create_request(other))
+        .expect("create other");
+    let between = put_at(&mut runtime, other, b"other", b"two", 20).commit_version();
+    put_at(&mut runtime, branch(), b"gap", b"three", 30);
+
+    let error = read_at_version_of(&runtime, branch(), b"gap", between)
+        .expect_err("no commit of this branch at that version");
+    assert_retention_refusal(&error, "between commits");
+    fork_at_version_of(&runtime, branch(), between).expect("a fork between commits succeeds");
+
+    let empty = branch_with(0x58);
+    runtime
+        .branch(&create_request(empty))
+        .expect("create empty");
+    for version in [CommitVersion::ZERO, between, CommitVersion::MAX] {
+        let error = fork_at_version_of(&runtime, empty, version).expect_err("no commits to fork");
+        assert_retention_refusal(&error, &format!("empty source at {version:?}"));
+    }
+}
+
+/// #3767 direction control: a fork child whose index holds only its own
+/// commits, labelled as leaving out the history it inherited (#3766), cannot
+/// prove where the child began. A version before that index keeps the
+/// retention refusal for a read, a history read and a fork, while the source,
+/// whose timeline proves its birth, names the edge.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_version_before_an_unproven_timeline_keeps_the_retention_refusal() {
+    let mut runtime = open_runtime();
+    let inherited = put_at(&mut runtime, branch(), b"timed", b"one", 10).commit_version();
+    runtime
+        .flush_default_branch_for_test()
+        .expect("flush so the child inherits a table");
+    let child = branch_with(0x59);
+    runtime
+        .branch(&branch_request(
+            child,
+            BranchAction::ForkCurrent { source: branch() },
+        ))
+        .expect("fork");
+    put_at(&mut runtime, child, b"timed", b"two", 20);
+    runtime
+        .rebuild_retained_timeline_from_own_rows_for_test(child)
+        .expect("drop the child's inherited history");
+
+    for version in [CommitVersion::ZERO, inherited] {
+        let error = read_at_version_of(&runtime, child, b"timed", version)
+            .expect_err("before the child's index");
+        assert_retention_refusal(&error, &format!("read at {version:?}"));
+        let error = runtime
+            .read_history(
+                &HistoryReadRequest::new(child, engine_space(), api_key(b"timed"))
+                    .before_version(version),
+            )
+            .expect_err("before the child's index");
+        assert_retention_refusal(&error, &format!("history before {version:?}"));
+        let error =
+            fork_at_version_of(&runtime, child, version).expect_err("before the child's index");
+        assert_retention_refusal(&error, &format!("fork at {version:?}"));
+    }
+    let error = read_at_version_of(&runtime, branch(), b"timed", CommitVersion::ZERO)
+        .expect_err("before the source's history");
+    assert_version_edge(&error, CommitTimelineEdge::BeforeFirstCommit, "source");
+}
+
+/// #3767 direction control: a version above the index's tip may be a commit
+/// whose mapping was legally shed while its rows survive (#2853), so the tip
+/// does not prove a version past it is after the latest commit. A fork there
+/// keeps the retention refusal; a fork past the branch's rows names the edge.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_fork_past_a_timeline_its_rows_outlive_keeps_the_retention_refusal() {
+    let mut runtime = open_runtime();
+    let covered = put_at(&mut runtime, branch(), b"timed", b"one", 10).commit_version();
+    let shed = put_at(&mut runtime, branch(), b"timed", b"two", 20).commit_version();
+    runtime
+        .truncate_retained_timeline_for_test(branch(), covered)
+        .expect("shed the latest mapping");
+
+    let error =
+        fork_at_version_of(&runtime, branch(), shed).expect_err("the timeline does not cover it");
+    assert_retention_refusal(&error, "inside the rows");
+    let error = fork_at_version_of(&runtime, branch(), CommitVersion::new(shed.as_u64() + 1))
+        .expect_err("past the rows");
+    assert_version_edge(
+        &error,
+        CommitTimelineEdge::AfterLatestCommit,
+        "past the rows",
+    );
 }
 
 #[test]

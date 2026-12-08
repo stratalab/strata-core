@@ -108,7 +108,7 @@ use data::{
     map_immutable_sources, map_storage_space, outside_timeline, physical_key, read_point_in_view,
     read_row_from_storage, require_version_retained, resolve_read_bound, scan_range_bounds,
     scan_range_in_view, timeline_committed_at_for_versions, timeline_proves_branch_birth,
-    timeline_resolve_wall_clock, timeline_view_or_index,
+    timeline_resolve_wall_clock, timeline_view_or_index, version_miss_error,
 };
 pub use data::{BranchReadSnapshot, PointBatchRead};
 use diagnostics::{
@@ -2387,37 +2387,25 @@ impl<'a> StorageRuntime<'a> {
             })
     }
 
+    /// A fork version must fall inside the source's timeline. Outside it,
+    /// the refusal names the edge it fell off when nothing was pruned
+    /// (#3767). Timeline entries are nonzero, so version zero is outside.
     fn require_retained_version_watermark(
         &self,
         branch_id: BranchId,
         version: CommitVersion,
     ) -> StorageApiResult<()> {
-        if version == CommitVersion::ZERO {
-            return Err(StorageApiError::RetainedHistoryUnavailable {
-                branch_id,
-                reason: "commit version is outside retained branch history",
-            });
+        let view = self.read_view_for_branch(branch_id)?;
+        // Before the timeline: a scan behind it seeds the index.
+        let proves_birth = timeline_proves_branch_birth(&view);
+        let timeline = timeline_view_or_index(&view)?;
+        let bounds = timeline.bounds();
+        let inside = bounds.min_version().is_some_and(|min| min <= version)
+            && bounds.max_version().is_some_and(|max| version <= max);
+        if inside {
+            return Ok(());
         }
-        let bounds = self.timeline_view(branch_id)?.bounds();
-        let Some(min_version) = bounds.min_version() else {
-            return Err(StorageApiError::RetainedHistoryUnavailable {
-                branch_id,
-                reason: "branch has no retained commit history",
-            });
-        };
-        let Some(max_version) = bounds.max_version() else {
-            return Err(StorageApiError::RetainedHistoryUnavailable {
-                branch_id,
-                reason: "branch has no retained commit history",
-            });
-        };
-        if version < min_version || version > max_version {
-            return Err(StorageApiError::RetainedHistoryUnavailable {
-                branch_id,
-                reason: "commit version is outside retained branch history",
-            });
-        }
-        Ok(())
+        Err(version_miss_error(&view, version, &timeline, proves_birth))
     }
 
     /// #3502 / #3509: refuse forking at a version below the source branch's
@@ -3518,6 +3506,33 @@ impl<'a> StorageRuntime<'a> {
                 &entries,
                 crate::timeline_index::TimelineProvenance::UnverifiedFork,
             );
+        })
+    }
+
+    /// #3767: replaces the branch's index with its own commits at or below
+    /// `through`, complete: an index whose tip a legally shed mapping left
+    /// below the branch's rows (#2853).
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn truncate_retained_timeline_for_test(
+        &self,
+        branch_id: BranchId,
+        through: CommitVersion,
+    ) -> StorageApiResult<()> {
+        self.with_branch_state_for_test(branch_id, |state| {
+            let entries = state
+                .capture_read_view()
+                .expect("read view")
+                .own_commit_timestamps()
+                .expect("own stamps")
+                .into_iter()
+                .filter(|(version, _)| *version <= through)
+                .map(|(version, timestamp)| {
+                    crate::timeline_index::RetainedTimelineEntry::new(version, timestamp)
+                })
+                .collect::<Vec<_>>();
+            let index = state.retained_timeline();
+            index.reset_for_test();
+            index.seed_from_scan(&entries, crate::timeline_index::TimelineProvenance::OwnRows);
         })
     }
 

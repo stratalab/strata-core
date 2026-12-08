@@ -178,7 +178,7 @@ commands:
     prose: commands/branch.fork_at_version.md
     errors+:
       - already_exists.engine.branch
-      - history_unavailable.engine.persistence_history
+      - set:temporal.history
     display:
       receipt: "forked {/data/name} from {/data/parent/name} at version {/data/parent/fork_version}"
       identity:
@@ -188,6 +188,15 @@ commands:
         - requests/v1/kv/put.json
       request: requests/v1/branches/fork_at_version.json
       response: responses/v1/branches/fork_at_version.json
+      error_cases:
+        - setup:
+            - requests/v1/kv/put.json
+          request: requests/v1/branches/fork_at_version_after_latest_commit.json
+          expected_error: responses/v1/errors/branches/fork_at_version_after_latest_commit.json
+        - setup:
+            - requests/v1/kv/put.json
+          request: requests/v1/branches/fork_at_version_before_first_commit.json
+          expected_error: responses/v1/errors/branches/fork_at_version_before_first_commit.json
   - id: branch.fork_at_timestamp
     kind: mutation.create
     title: Fork branch at timestamp
@@ -198,7 +207,7 @@ commands:
     prose: commands/branch.fork_at_timestamp.md
     errors+:
       - already_exists.engine.branch
-      - set:temporal.timestamp_history
+      - set:temporal.history
     display:
       receipt: "forked {/data/name} from {/data/parent/name} at timestamp {/data/parent/fork_timestamp}"
       identity:

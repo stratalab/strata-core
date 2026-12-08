@@ -31,7 +31,6 @@ use strata_engine::{
 };
 
 const N_KEYS: usize = 3;
-const HISTORY_CODE: &str = "history_unavailable.engine.persistence_history";
 const BEFORE_FIRST_CODE: &str = "history_unavailable.engine.before_first_commit";
 const AFTER_LATEST_CODE: &str = "history_unavailable.engine.after_latest_commit";
 
@@ -457,18 +456,18 @@ fn temporal_reads_match_oracle<F: TemporalFixture>(ops: Vec<Op>) -> Result<(), T
         }
 
         // Out-of-range reads are diagnostics, never clamp-to-latest or ordinary
-        // absence: before the retained floor (version 0 / EPOCH) and after the
-        // latest retained commit (version MAX / Timestamp::MAX). A timestamp
-        // names the end it missed; a version keeps the retained-history code.
+        // absence: before the first commit (version 0 / EPOCH) and after the
+        // latest commit (version MAX / Timestamp::MAX). Each clock names the
+        // end it missed (#3588, #3767).
         if max_version >= 1 {
             let boundaries = [
                 (
                     F::get_at_version(&mut db, "default", index, CommitVersion::new(0)),
-                    HISTORY_CODE,
+                    BEFORE_FIRST_CODE,
                 ),
                 (
                     F::get_at_version(&mut db, "default", index, CommitVersion::MAX),
-                    HISTORY_CODE,
+                    AFTER_LATEST_CODE,
                 ),
                 (
                     F::get_at(&mut db, "default", index, Timestamp::EPOCH),

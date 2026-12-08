@@ -1101,12 +1101,12 @@ impl WholeDbSim {
         ));
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(crate::api::StorageApiError::RetainedHistoryUnavailable { .. }) => {
-                // The watermark fell below the retained-history bound: the
-                // never-pruned timeline minimum after a lossy reopen, or the
+            Err(error) if recovery_probes::is_history_refusal(&error) => {
+                // The watermark fell outside the retained history: below the
                 // MVCC retained-history floor once pruning is part of the
-                // workload (#3502 Slice E). Both surface this exact variant —
-                // any OTHER error is a real divergence, never a silent pass.
+                // workload (#3502 Slice E), or outside a timeline a lossy
+                // reopen cut short, whose edges a version read names (#3767).
+                // Any OTHER error is a real divergence, never a silent pass.
                 self.facts.temporal_probes_unavailable += 1;
                 return Ok(());
             }
@@ -1499,8 +1499,9 @@ impl WholeDbSim {
 
     /// Forks `source` into `target` (`origin`: at the source's current state,
     /// or at `watermark`) and books the child. `false`
-    /// when the watermark fell below the retained floor (pruning is part of
-    /// the workload), a seeded no-op.
+    /// when the watermark fell outside the source's retained history (below
+    /// the floor once pruning is part of the workload, or outside a timeline a
+    /// lossy reopen cut short), a seeded no-op.
     fn fork_branch(
         &mut self,
         runtime: &mut StorageRuntime<'_>,
@@ -1528,7 +1529,7 @@ impl WholeDbSim {
             Some(BranchGeneration::new(generation)),
         )) {
             Ok(_) => {}
-            Err(crate::api::StorageApiError::RetainedHistoryUnavailable { .. }) => {
+            Err(error) if recovery_probes::is_history_refusal(&error) => {
                 self.facts.forks_unavailable += 1;
                 return Ok(false);
             }

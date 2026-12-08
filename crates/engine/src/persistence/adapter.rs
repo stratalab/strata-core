@@ -1701,11 +1701,11 @@ const fn persistence_code(error: &StorageApiError) -> (&'static str, &'static st
         StorageApiError::OutsideCommitTimeline { edge, .. } => match edge {
             CommitTimelineEdge::BeforeFirstCommit => (
                 "history_unavailable.engine.before_first_commit",
-                "the requested time is before the branch's first commit",
+                "the requested time or version is before the branch's first commit",
             ),
             CommitTimelineEdge::AfterLatestCommit => (
                 "history_unavailable.engine.after_latest_commit",
-                "the requested time is after the branch's latest commit",
+                "the requested time or version is after the branch's latest commit",
             ),
             CommitTimelineEdge::UndatedHistory => (
                 "history_unavailable.engine.undated_history",

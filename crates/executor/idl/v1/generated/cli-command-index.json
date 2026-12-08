@@ -4,7 +4,7 @@
   "generator_version": "strata-executor-cli-idl.3",
   "source": {
     "path": "crates/executor/idl/v1/generated/command-index.json",
-    "checksum_sha256": "ab61869e57d4a993858af5f9b4185f18184e97802a947cbe9969291ef5dee558",
+    "checksum_sha256": "e443dd5fc38919b08011dd767cfbfbb47c386ced9a84e477bcba9c4e7af44ddf",
     "schema_version": "strata.idl.v1",
     "generator_version": "strata-executor-idl.1"
   },
@@ -917,7 +917,7 @@
       "kind": "mutation.create",
       "title": "Fork branch at version",
       "summary": "Fork a new branch from a retained source commit version.",
-      "description": "Forks a new branch anchored at a retained commit version of the source branch, giving time-travel semantics: the new branch sees exactly the data visible at that version. A version outside retained history fails with `history_unavailable.engine.persistence_history`.\n\nThis command has no dedicated CLI verb: the CLI expresses it as `strata branch fork <SOURCE> <BRANCH> --version <VERSION>` (one shared `branch fork` verb routes to all three fork commands, so only `branch.fork` owns the CLI path). It remains fully reachable through the generic wire surface — `strata command run`, MCP, and SDKs.\n\nSuccessful mutations return an acknowledgement of the outcome: for a state-changing write, the affected target with the mutation effect and commit facts; for mutations that produce a domain result (such as a branch or a promotion outcome), that result object.",
+      "description": "Forks a new branch anchored at a retained commit version of the source branch, giving time-travel semantics: the new branch sees exactly the data visible at that version. A version before the source's first commit (version 0, for example) fails with `history_unavailable.engine.before_first_commit`, and one after its latest commit fails with `history_unavailable.engine.after_latest_commit` rather than forking the current state. `history_unavailable.engine.persistence_history` is returned instead when a retention policy pruned the history, when the source has no commits, or when the source's timeline cannot vouch for where the branch began.\n\nThis command has no dedicated CLI verb: the CLI expresses it as `strata branch fork <SOURCE> <BRANCH> --version <VERSION>` (one shared `branch fork` verb routes to all three fork commands, so only `branch.fork` owns the CLI path). It remains fully reachable through the generic wire surface — `strata command run`, MCP, and SDKs.\n\nSuccessful mutations return an acknowledgement of the outcome: for a state-changing write, the affected target with the mutation effect and commit facts; for mutations that produce a domain result (such as a branch or a promotion outcome), that result object.",
       "docs": "/docs/branch/fork_at_version",
       "feature": "core",
       "access": "write",
@@ -954,6 +954,14 @@
         {
           "code": "history_unavailable.engine.persistence_history",
           "docs": "https://stratadb.org/e/history_unavailable.engine.persistence_history"
+        },
+        {
+          "code": "history_unavailable.engine.before_first_commit",
+          "docs": "https://stratadb.org/e/history_unavailable.engine.before_first_commit"
+        },
+        {
+          "code": "history_unavailable.engine.after_latest_commit",
+          "docs": "https://stratadb.org/e/history_unavailable.engine.after_latest_commit"
         }
       ],
       "fixtures": {
@@ -961,6 +969,22 @@
         "response": "responses/v1/branches/fork_at_version.json",
         "setup": [
           "requests/v1/kv/put.json"
+        ],
+        "error_cases": [
+          {
+            "setup": [
+              "requests/v1/kv/put.json"
+            ],
+            "request": "requests/v1/branches/fork_at_version_after_latest_commit.json",
+            "expected_error": "responses/v1/errors/branches/fork_at_version_after_latest_commit.json"
+          },
+          {
+            "setup": [
+              "requests/v1/kv/put.json"
+            ],
+            "request": "requests/v1/branches/fork_at_version_before_first_commit.json",
+            "expected_error": "responses/v1/errors/branches/fork_at_version_before_first_commit.json"
+          }
         ]
       },
       "wire_status": "stable",

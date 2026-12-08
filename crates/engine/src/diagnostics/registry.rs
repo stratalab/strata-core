@@ -399,9 +399,10 @@ fn retry_policy_for_code(code: &str, class: EngineErrorClass) -> RetryPolicy {
         | "conflict.engine.promotion"
         | "failed_precondition.engine.persistence"
         | "failed_precondition.engine.writer_lock"
-        // A later commit can cover a time past the newest one; nothing makes a
-        // time before the first commit, or an undated commit's time, readable,
-        // so those two keep the class default of `Never` (#3588).
+        // A later commit can cover a time or version past the newest one;
+        // nothing makes a point before the first commit, or an undated commit's
+        // time, readable, so those two keep the class default of `Never`
+        // (#3588, #3767).
         | "history_unavailable.engine.after_latest_commit"
         | "history_unavailable.engine.persistence_history"
         | "resource_exhausted.engine.persistence_budget"
@@ -481,10 +482,10 @@ fn class_prefixed_message(code: &str) -> Option<&'static str> {
         }
         "already_exists.engine.persistence" => "The resource already exists.",
         "history_unavailable.engine.before_first_commit" => {
-            "The requested time is before the branch's first commit."
+            "The requested time or version is before the branch's first commit."
         }
         "history_unavailable.engine.after_latest_commit" => {
-            "The requested time is after the branch's latest commit."
+            "The requested time or version is after the branch's latest commit."
         }
         "history_unavailable.engine.undated_history" => {
             "The requested wall-clock time falls among commits that record no wall-clock time."
@@ -503,13 +504,14 @@ fn history_suggested_fix(code: &str) -> Option<&'static str> {
             "Request history inside the retained window."
         }
         "history_unavailable.engine.before_first_commit" => {
-            "Request a time at or after the branch's first commit. `as_of_time` is the wall-clock \
-             time a commit was made, not a time inside your data; to replay history, pass `as_of` \
-             set to a commit's `timestamp`."
+            "Request a time or version at or after the branch's first commit. `as_of_time` is \
+             the wall-clock time a commit was made, not a time inside your data; to replay \
+             history, pass `as_of` set to a commit's `timestamp`."
         }
         "history_unavailable.engine.after_latest_commit" => {
-            "Request a time at or before the branch's latest commit, or omit `as_of` and \
-             `as_of_time` to read the latest state; a later time does not clamp to it."
+            "Request a time or version at or before the branch's latest commit, or use the \
+             latest state instead (omit `as_of` and `as_of_time` on a read, or fork without a \
+             version); a later point does not clamp to it."
         }
         "history_unavailable.engine.undated_history" => {
             "Pass `as_of` set to a commit's `timestamp` instead; these commits have no recorded \

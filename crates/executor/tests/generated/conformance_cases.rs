@@ -432,6 +432,16 @@ fn branch_fork_at_version_request_rejects_unknown_keys_at_closed_objects() {
 }
 
 #[test]
+fn branch_fork_at_version_error_case_0_envelope_matches() {
+    support::error_case_envelope_matches(&["requests/v1/kv/put.json"], "requests/v1/branches/fork_at_version_after_latest_commit.json", "responses/v1/errors/branches/fork_at_version_after_latest_commit.json");
+}
+
+#[test]
+fn branch_fork_at_version_error_case_1_envelope_matches() {
+    support::error_case_envelope_matches(&["requests/v1/kv/put.json"], "requests/v1/branches/fork_at_version_before_first_commit.json", "responses/v1/errors/branches/fork_at_version_before_first_commit.json");
+}
+
+#[test]
 fn branch_fork_at_version_replay_observes_a_declared_output() {
     support::replay_observes_declared(&["requests/v1/kv/put.json"], "requests/v1/branches/fork_at_version.json", &["branch"]);
 }
