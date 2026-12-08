@@ -82,6 +82,7 @@ impl GraphInfo {
 
     #[must_use]
     /// Returns the commit timestamp that created the visible graph metadata row.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn created_timestamp(&self) -> Timestamp {
         self.created_timestamp
     }
@@ -94,6 +95,7 @@ impl GraphInfo {
 
     #[must_use]
     /// Returns the latest commit timestamp that changed visible graph state.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn updated_timestamp(&self) -> Timestamp {
         self.updated_timestamp
     }
@@ -192,6 +194,7 @@ impl GraphNode {
 
     #[must_use]
     /// Returns commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -308,6 +311,7 @@ impl GraphEdge {
 
     #[must_use]
     /// Returns commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -610,6 +614,7 @@ impl GraphBinding {
 
     #[must_use]
     /// Returns commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }

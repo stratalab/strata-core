@@ -60,6 +60,7 @@ impl VectorCollectionInfo {
 
     #[must_use]
     /// Returns the commit timestamp that created the visible config row.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn created_timestamp(&self) -> Timestamp {
         self.created_timestamp
     }
@@ -173,6 +174,7 @@ impl VectorVersionedEntry {
 
     #[must_use]
     /// Returns the commit timestamp that wrote this entry.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -244,6 +246,8 @@ impl VectorHistoryRow {
 
     #[must_use]
     /// Returns the storage commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time;
+    /// [`committed_at`](Self::committed_at) is the commit's wall-clock instant.
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -317,6 +321,7 @@ impl VectorSearchMatch {
 
     #[must_use]
     /// Returns the commit timestamp of the matched row.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }

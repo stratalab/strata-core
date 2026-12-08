@@ -415,7 +415,7 @@ frontier.
 For example:
 
 ```text
-event.list(as_of = 2026-05-10T12:00:00Z, event_timestamp_before = 2026-05-09)
+event.list(as_of_time = 2026-05-10T12:00:00Z, event_timestamp_before = 2026-05-09)
 ```
 
 means:

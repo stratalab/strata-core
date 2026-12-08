@@ -30,6 +30,18 @@ const EVENT_RANGE_RAW_PAGE_MAX: usize = 4096;
 const TYPE_INDEX_VALUE: &[u8] = b"\x01";
 
 /// Service for event log operations.
+///
+/// # Reading the past
+///
+/// The `*_at` reads, and the `as_of` argument of [`list`](Self::list) and
+/// [`list_page`](Self::list_page), take a commit timestamp: a position on the
+/// logical commit clock, such as the `timestamp()` of the commit a write
+/// acknowledged. It is not a wall-clock time; see [`Timestamp`]. To read as
+/// of a wall-clock instant, resolve it first with
+/// [`Database::resolve_wall_clock`](crate::Database::resolve_wall_clock).
+///
+/// [`range_by_time`](Self::range_by_time) is the exception: it filters on each
+/// event's own append time, which is on the wall clock.
 pub struct EventService<'a> {
     persistence: &'a StoragePersistence,
     /// Where this service's reads are answered: live, or one read view
@@ -403,8 +415,10 @@ impl<'a> EventService<'a> {
     /// Reads a range of events by their occurrence timestamps.
     ///
     /// This is the event-domain time API: it filters on each event's own
-    /// append timestamp. It is intentionally distinct from the `*_at` family,
-    /// which selects by the branch commit timeline like every other
+    /// append timestamp ([`EventVersionedRecord::timestamp`]), so `start_ts`
+    /// and `end_ts` are wall-clock microseconds since the Unix epoch. It is
+    /// intentionally distinct from the `*_at` family, which takes a commit
+    /// timestamp and selects by the branch commit timeline like every other
     /// capability's `as_of` reads.
     pub fn range_by_time(
         &mut self,

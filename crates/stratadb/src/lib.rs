@@ -21,6 +21,13 @@
 //! Every write acknowledges a commit. Hand its timestamp back to `get_at` to
 //! read the database as it was at that point.
 //!
+//! That timestamp is a position on the database's logical commit clock, which
+//! orders its commits and never moves backward. It is not a wall-clock time,
+//! even though it has the same [`Timestamp`] type. The commit's wall-clock time,
+//! when known, is its `committed_at()`. To read as of a wall-clock instant,
+//! turn it into a commit timestamp first with
+//! [`Database::resolve_wall_clock`].
+//!
 //! ```
 //! use stratadb::prelude::*;
 //!
@@ -73,7 +80,7 @@
 //! one, at its head or at a given point.
 //!
 //! `fork_at_version` takes a [`CommitVersion`] and `fork_at_timestamp` a
-//! [`Timestamp`] — both come off the commit a write acknowledged.
+//! commit [`Timestamp`] — both come off the commit a write acknowledged.
 //!
 //! `promote` carries KV, JSON, and vector rows. It does **not** carry events
 //! (promotion would break the sequence and hash chain) or graph rows, though

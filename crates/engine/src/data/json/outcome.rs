@@ -81,6 +81,7 @@ impl JsonVersionedValue {
 
     #[must_use]
     /// Returns the commit timestamp that wrote this document version.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -158,6 +159,8 @@ impl JsonHistoryRow {
 
     #[must_use]
     /// Returns the storage commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time;
+    /// [`committed_at`](Self::committed_at) is the commit's wall-clock instant.
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -274,6 +277,7 @@ impl JsonSampleRow {
 
     #[must_use]
     /// Returns the storage commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }

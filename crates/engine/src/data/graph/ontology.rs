@@ -315,6 +315,7 @@ impl GraphOntology {
 
     #[must_use]
     /// Returns the commit timestamp of the visible ontology row.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -435,6 +436,7 @@ impl GraphOntologySummary {
 
     #[must_use]
     /// Returns the commit timestamp of the visible ontology row.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }

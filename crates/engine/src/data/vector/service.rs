@@ -115,6 +115,15 @@ struct VectorSourceSelectedRow {
 }
 
 /// Service for vector collection and exact search operations.
+///
+/// # Reading the past
+///
+/// The `*_at` reads take a commit timestamp: a position on the logical commit
+/// clock, such as the `timestamp()` of the commit a write acknowledged. It is
+/// not a wall-clock time; see [`Timestamp`]. To read as of a wall-clock
+/// instant, resolve it first with
+/// [`Database::resolve_wall_clock`](crate::Database::resolve_wall_clock).
+/// The `*_at_version` reads take a commit version instead.
 pub struct VectorService<'a> {
     persistence: &'a mut StoragePersistence,
     control: &'a mut ControlPlane,
@@ -1001,7 +1010,7 @@ impl<'a> VectorService<'a> {
         self.query_with_selector(collection, query, k, filter, ReadSelector::Latest)
     }
 
-    /// Runs nearest-neighbor search at a timestamp.
+    /// Runs nearest-neighbor search at a commit timestamp.
     pub fn query_at(
         &mut self,
         collection: &VectorCollectionName,
@@ -1069,7 +1078,8 @@ impl<'a> VectorService<'a> {
         )
     }
 
-    /// Searches at a timestamp with the default index policy and returns planner diagnostics.
+    /// Searches at a commit timestamp with the default index policy and returns
+    /// planner diagnostics.
     pub fn query_at_with_index_diagnostics(
         &mut self,
         collection: &VectorCollectionName,

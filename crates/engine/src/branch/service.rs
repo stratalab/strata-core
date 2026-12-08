@@ -203,6 +203,11 @@ impl<'a> BranchService<'a> {
     }
 
     /// Forks a product branch from a retained source timestamp.
+    ///
+    /// `timestamp` is a commit timestamp, such as the `timestamp()` of a
+    /// commit a write acknowledged: a position on the logical commit clock,
+    /// not a wall-clock time. To fork as of a wall-clock instant, resolve it
+    /// first with [`Database::resolve_wall_clock`](crate::Database::resolve_wall_clock).
     pub fn fork_at_timestamp(
         &mut self,
         source: &BranchName,

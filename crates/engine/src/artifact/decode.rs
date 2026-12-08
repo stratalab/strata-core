@@ -21,7 +21,7 @@ pub enum ArtifactRecord {
         key: Vec<u8>,
         /// Value bytes.
         value: Vec<u8>,
-        /// Commit timestamp.
+        /// Commit timestamp (logical commit clock).
         timestamp: Timestamp,
     },
     /// One JSON document.
@@ -30,7 +30,7 @@ pub enum ArtifactRecord {
         id: String,
         /// The document as serialized JSON.
         doc: Vec<u8>,
-        /// Commit timestamp.
+        /// Commit timestamp (logical commit clock).
         timestamp: Timestamp,
     },
     /// One event record.
@@ -41,14 +41,14 @@ pub enum ArtifactRecord {
         event_type: String,
         /// Payload as serialized JSON.
         payload: Vec<u8>,
-        /// Event timestamp (wall clock at append).
+        /// Event append time: wall clock, not a commit timestamp (#3886).
         timestamp: Timestamp,
     },
     /// Vector section header: the collection config.
     VectorConfig {
         /// Collection config as serialized JSON.
         config: Vec<u8>,
-        /// Collection creation timestamp.
+        /// Commit timestamp of the collection's config row (logical commit clock).
         timestamp: Timestamp,
     },
     /// One vector entry.
@@ -59,7 +59,7 @@ pub enum ArtifactRecord {
         embedding: Vec<f32>,
         /// Metadata as serialized JSON, when present.
         metadata: Option<Vec<u8>>,
-        /// Commit timestamp.
+        /// Commit timestamp (logical commit clock).
         timestamp: Timestamp,
     },
     /// Graph section header: graph metadata.
@@ -73,7 +73,7 @@ pub enum ArtifactRecord {
         id: String,
         /// Node data as serialized JSON.
         data: Vec<u8>,
-        /// Commit timestamp.
+        /// Commit timestamp (logical commit clock).
         timestamp: Timestamp,
     },
     /// One graph edge.
@@ -86,7 +86,7 @@ pub enum ArtifactRecord {
         dst: String,
         /// Edge data as serialized JSON.
         data: Vec<u8>,
-        /// Commit timestamp.
+        /// Commit timestamp (logical commit clock).
         timestamp: Timestamp,
     },
 }

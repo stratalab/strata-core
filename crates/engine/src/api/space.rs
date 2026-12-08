@@ -65,6 +65,7 @@ impl SpaceCreateOutcome {
 
     #[must_use]
     /// Returns the commit timestamp when the catalog changed.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Option<Timestamp> {
         match self.commit {
             Some(commit) => Some(commit.timestamp()),
@@ -141,6 +142,7 @@ impl SpaceDeleteOutcome {
 
     #[must_use]
     /// Returns the commit timestamp when the catalog changed.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn timestamp(&self) -> Option<Timestamp> {
         match self.commit {
             Some(commit) => Some(commit.timestamp()),

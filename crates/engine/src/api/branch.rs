@@ -65,6 +65,7 @@ impl BranchParentSummary {
 
     #[must_use]
     /// Returns the source timestamp used to resolve the fork point, when any.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn fork_timestamp(&self) -> Option<Timestamp> {
         self.fork_timestamp
     }
@@ -118,6 +119,7 @@ impl BranchMergeSummary {
 
     #[must_use]
     /// Returns the target commit timestamp, when storage reported it.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn merged_timestamp(&self) -> Option<Timestamp> {
         self.merged_timestamp
     }
@@ -798,6 +800,7 @@ impl PromotionOutcome {
     }
 
     /// The target commit timestamp the promotion wrote, or `None` for a no-op.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     #[must_use]
     pub const fn target_timestamp(&self) -> Option<Timestamp> {
         self.target_timestamp

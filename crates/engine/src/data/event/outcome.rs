@@ -57,6 +57,10 @@ impl EventRecord {
 
     #[must_use]
     /// Returns the event append timestamp.
+    ///
+    /// It is on the wall clock: microseconds since the Unix epoch, read when
+    /// the event was appended and moved forward when needed, so each event in
+    /// a space's log on a branch is later than the one before. It is not the commit timestamp.
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
@@ -121,6 +125,11 @@ impl EventVersionedRecord {
 
     #[must_use]
     /// Returns the event append timestamp.
+    ///
+    /// It is on the wall clock: microseconds since the Unix epoch, read when
+    /// the event was appended and moved forward when needed, so each event in
+    /// a space's log on a branch is later than the one before. The commit timestamp is
+    /// [`commit_timestamp`](Self::commit_timestamp).
     pub const fn timestamp(&self) -> Timestamp {
         self.record.timestamp()
     }
@@ -145,6 +154,7 @@ impl EventVersionedRecord {
 
     #[must_use]
     /// Returns the storage commit timestamp.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn commit_timestamp(&self) -> Timestamp {
         self.commit_timestamp
     }
@@ -245,6 +255,7 @@ impl EventBatchAppendItemOutcome {
 
     #[must_use]
     /// Returns the commit timestamp for successful items.
+    /// It is a position on the logical commit clock, not a wall-clock time; see [`Timestamp`].
     pub const fn commit_timestamp(&self) -> Option<Timestamp> {
         self.commit_timestamp
     }
