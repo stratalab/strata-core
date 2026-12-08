@@ -75,7 +75,9 @@ does not replace that model with per-row concurrency control.
      parallel per-branch group apply.
    - The guard is per-database state (a branch-keyed lock in `StoragePersistence`). It
      is in-process only, which is enough because the writer lock guarantees one engine
-     process per store.
+     process per store. Deleting a branch drops its lock if nothing holds or waits on it,
+     which a delete under `&mut Database` guarantees, so a branch that is gone keeps no
+     lock (#3785).
 2. **Reads are concurrent and answer from one snapshot.**
    - A read operation takes no guard and runs against one loaded view: `#3758`'s scan
      snapshot, generalized with point reads.

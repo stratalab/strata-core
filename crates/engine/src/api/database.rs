@@ -807,6 +807,15 @@ impl Database {
         self.persistence.branch_writer_is_held_for_test(branch_id)
     }
 
+    /// Whether `branch_id` still has a writer lock, held or not (#3785).
+    pub(crate) fn branch_writer_is_tracked_for_test(
+        &self,
+        branch_id: strata_core::BranchId,
+    ) -> bool {
+        self.persistence
+            .branch_writer_is_tracked_for_test(branch_id)
+    }
+
     /// Writes that have waited for a held branch writer so far.
     pub(crate) fn writer_waits_for_test(&self) -> u64 {
         self.persistence.writer_waits_for_test()

@@ -850,8 +850,8 @@ mod tests {
     use crate::diagnostics::{EngineError, EngineErrorClass};
     use crate::persistence::{PersistenceOpenTarget, StoragePersistence};
     use crate::{
-        CacheOpenOptions, Database, ProductSpace, VectorCollectionName, VectorConfig,
-        VectorDistanceMetric, VectorEmbedding, VectorKey, VectorUpsertEntry,
+        CacheOpenOptions, Database, KvKey, KvValue, ProductSpace, VectorCollectionName,
+        VectorConfig, VectorDistanceMetric, VectorEmbedding, VectorKey, VectorUpsertEntry,
     };
     use strata_core::BranchId;
 
@@ -1005,5 +1005,67 @@ mod tests {
             .expect_err("failed control plane rejects list");
         assert_eq!(error.class(), EngineErrorClass::Unavailable);
         assert_eq!(error.code(), "unavailable.engine.control_plane");
+    }
+
+    /// A deleted branch leaves no writer lock behind, so a process that
+    /// writes and deletes many uniquely named branches keeps none of them.
+    /// A name created again gets a working writer.
+    #[test]
+    fn test_a_deleted_branch_leaves_no_writer_lock_behind() {
+        let mut database = Database::open_cache(CacheOpenOptions::new())
+            .expect("cache open succeeds")
+            .into_database();
+        let space = ProductSpace::new("default").expect("valid product space");
+        // Creates `name` and returns its storage id, derived as the catalog
+        // derives it: from the name and the generation the branch was given.
+        let create = |database: &mut Database, name: &BranchName| {
+            let created = database
+                .branches()
+                .expect("branch service opens")
+                .create(name.clone())
+                .expect("branch is created");
+            BranchCatalogRecord::root(name.clone(), created.branch().generation())
+                .storage_branch_id()
+        };
+        let put = |database: &mut Database, name: &BranchName| {
+            database
+                .kv(name.clone(), space.clone())
+                .expect("KV service opens")
+                .put(KvKey::new(b"k").expect("valid key"), KvValue::new(b"v"))
+                .expect("put succeeds");
+        };
+
+        let names = (0..8)
+            .map(|index| BranchName::new(format!("agent-{index}")).expect("valid branch"))
+            .collect::<Vec<_>>();
+        for name in &names {
+            let storage_id = create(&mut database, name);
+            put(&mut database, name);
+            assert!(
+                database.branch_writer_is_tracked_for_test(storage_id),
+                "a written branch has a writer lock"
+            );
+            database
+                .branches()
+                .expect("branch service opens")
+                .delete(name)
+                .expect("branch is deleted");
+            assert!(
+                !database.branch_writer_is_tracked_for_test(storage_id),
+                "a deleted branch's writer lock is dropped"
+            );
+        }
+
+        let again = &names[0];
+        let storage_id = create(&mut database, again);
+        put(&mut database, again);
+        assert!(
+            database.branch_writer_is_tracked_for_test(storage_id),
+            "the branch created again has a writer lock"
+        );
+        assert!(
+            !database.branch_writer_is_held_for_test(storage_id),
+            "and lets it go once its write lands"
+        );
     }
 }

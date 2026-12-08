@@ -963,6 +963,11 @@ between them.
 
 The rules:
 - Writers on different branches never wait for each other.
+- Deleting a branch drops its lock only if nothing holds or waits on it
+  (`BranchWriters::forget_if_idle`, from `StoragePersistence::delete_branch`), so the map
+  does not keep one lock per branch name ever written (#3785). Every `acquire` takes its
+  reference while the map is locked, so the check cannot race one. Dropping a lock in use
+  would hand the next writer a fresh lock beside it: two writers on one branch.
 - A write takes its branch once. Helpers receive the writer as `&BranchWriter`, and a
   public write that another public write calls is split so that only the outer one takes
   it. The lock records its holding thread and panics on same-thread re-entry ("re-entered"),
@@ -1028,12 +1033,19 @@ that it makes one storage read, or reads `read_rows` alone, or runs its body in
 `reads`.
 
 Verify that `commit` still requires `&BranchWriter`, and that the conformance harness
-(`concurrency_conformance/`) lists nothing in `KNOWN_GAPS`.
+(`concurrency_conformance/`) lists nothing in `KNOWN_GAPS`. Verify that nothing removes a
+lock from the writer map except `forget_if_idle`, and that it removes one only when the map
+holds its sole reference.
 
 Tests:
-- `a_branch_has_one_writer_at_a_time_and_branches_do_not_wait_for_each_other` and
-  `a_write_that_takes_its_branch_twice_panics_instead_of_waiting_for_itself`
+- `a_branch_has_one_writer_at_a_time_and_branches_do_not_wait_for_each_other`,
+  `a_write_that_takes_its_branch_twice_panics_instead_of_waiting_for_itself`,
+  `forgetting_an_idle_branch_drops_its_lock_and_the_branch_writes_again`,
+  `forgetting_a_held_branch_keeps_its_writer_exclusive` and
+  `forgetting_a_branch_while_its_writers_come_and_go_never_admits_two_at_once`
   (`persistence/writer.rs`);
+- `test_a_deleted_branch_leaves_no_writer_lock_behind` (`branch/service.rs`): deleted
+  branches keep no lock, and a name created again writes;
 - the `caller_iterator_tests` module (`data/`): kv and json batch writes whose iterator
   appends to the same branch land both writes;
 - the `concurrent_append_tests` module (`data/event/`): a second append, and a replay, wait
