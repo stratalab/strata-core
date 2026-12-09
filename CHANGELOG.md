@@ -4,6 +4,102 @@ All notable changes to StrataDB are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.8] - 2026-12-08
+
+A correctness release for time travel, branch forks and crash recovery.
+Threads sharing one database now take turns writing to a branch, and a read
+made of several lookups answers from one snapshot. A long run of
+crash-recovery fixes keeps forks and pruned history intact across crashes
+and reopens. A read outside a branch's history now says which end it
+missed.
+
+No database-format change: 1.2.8 opens databases written by 1.2.7, and 1.2.7
+can open databases 1.2.8 writes.
+
+### Added
+
+- **`kv batch_get` reads the past.** It takes `as_of` and `as_of_time` like
+  `kv get`, and reads every key from one snapshot (#3581).
+
+### Changed
+
+- **One writer per branch.** Writes to one branch from threads sharing a
+  database now run one at a time: each holds the branch from its first read
+  to its commit. Writes to different branches still run in parallel (#3782).
+- **A read made of several lookups answers from one snapshot.** Before, a
+  commit landing partway through could split the answer. This covers kv and
+  json `batch_get` and the kv, json, event and graph reads (#3582, #3782).
+  It also covers the graph index behind every analytic and traversal, which
+  could fail a healthy database with `data_loss.engine.graph_index` (#3758).
+- **A time or version outside a branch's history names the end it missed.**
+  A read, an `as_of_time` resolution or a fork before the branch's first
+  commit or after its latest used to fail with
+  `history_unavailable.engine.persistence_history`, which says to request
+  history inside the retained window, even when nothing had been pruned.
+  These now fail with `history_unavailable.engine.before_first_commit`,
+  `history_unavailable.engine.after_latest_commit` or
+  `history_unavailable.engine.undated_history`, each with its own remedy
+  (#3588, #3767). History that was really pruned keeps `persistence_history`.
+  The error class is unchanged; a client matching the code should add the
+  three new ones.
+- **`branch fork --timestamp` says what it takes:** a position on the commit
+  timeline (the `timestamp` a write returns), not microseconds (#2569). The
+  Rust API docs now say which clock each `Timestamp` is on (#3769).
+- **`STRATA_HUB_TIMEOUT_SECONDS` sets the connect timeout too**, not just the
+  request timeout (#3308).
+
+### Fixed
+
+- **Concurrent event appends could overwrite an acknowledged event.** Two
+  threads appending to one log could land at one sequence, and the later
+  write replaced the earlier (#3776).
+- **Time travel after a reopen.** Once commits lived only in flushed tables, a
+  clean close restarted commit timestamps below them, so an `as_of` read of
+  earlier history could answer with a newer value (#3803).
+- **Crashes after pruning.**
+  - A crash after a pruning compaction no longer leaves a database that fails
+    to open (#3797, #3804).
+  - Versions a prune removed stay removed (#3800), and a pruning compaction
+    never lowers the published floor (#3801).
+  - A lossy crash no longer leaves the clocks below the floor (#3806).
+  - A prune no longer stalls the flush watermark (#3829).
+- **The retained timeline survives a crash.** Flushed commits stay on it
+  (#3792), and recovery rebuilds a branch's timeline from its rows (#3798).
+- **Branch forks.**
+  - A fork child keeps its inherited history and floor across reopens and
+    crashes (#3766, #3790, #3794, #3795, #3822).
+  - Deleting a fork keeps recovery healthy and version pruning running
+    (#3831).
+  - Deleting a source records an unpublished child's layers first (#3835).
+  - A fork waits for an in-flight publish of its branch's table manifest
+    (#3836), and refuses a table name the sweep is deleting (#3823).
+  - Fork table names include the child's generation (#3845).
+- **Deleted branches free their storage.** A deleted branch's tables are
+  reclaimed (#3834, #3837), and it leaves no writer lock behind (#3785).
+- **Clean close.**
+  - It publishes manifest debt before its checkpoint (#3741).
+  - It locks the runtime only while no table-manifest publish is in flight
+    (#3747).
+  - Its flush claims the branch's publish slot (#3848).
+- **As-of reads.**
+  - An as-of branch compare lists each branch's spaces as they were then
+    (#3589).
+  - A pinned batch read that reads no key still checks its position (#3763).
+- **Concurrent prune.** Creating an object re-walks its parent chain when a
+  concurrent prune removes an ancestor (#3730).
+- **Dependencies.** serde_json is now 1.0.157, which fixes RUSTSEC-2026-0649
+  and RUSTSEC-2026-0650 (#3881).
+
+### Known limits
+
+Recovery cannot yet tell apart:
+- a fork child that lost its retained-history floor from one that never had
+  one (#3874);
+- a timeline an older binary saved with commits missing from a complete one
+  (#3876).
+
+Both need a database-format change, so they wait for a later release.
+
 ## [1.2.7] - 2026-09-30
 
 A storage follow-up to 1.2.6. The headline fix: 1.2.6 left one empty

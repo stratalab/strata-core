@@ -1,7 +1,7 @@
 ---
 title: "Read database info"
 description: "Read database identity and a catalog summary."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: admin
 ---
 

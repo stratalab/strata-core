@@ -1,7 +1,7 @@
 ---
 title: "Read database metrics"
 description: "Read lightweight database metrics."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: admin
 ---
 

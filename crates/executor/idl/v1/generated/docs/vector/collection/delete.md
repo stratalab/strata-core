@@ -1,7 +1,7 @@
 ---
 title: "Delete vector collection"
 description: "Delete a vector collection."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: vector
 ---
 

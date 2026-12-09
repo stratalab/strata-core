@@ -1,7 +1,7 @@
 ---
 title: "Unload cached models"
 description: "Unload cached inference models."
-source: strata-core@1.2.7
+source: strata-core@1.2.8
 section: inference
 ---
 
