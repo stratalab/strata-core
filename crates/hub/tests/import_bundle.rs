@@ -83,6 +83,9 @@ fn build_fixture_db(path: &Path) {
             GraphEdgeData::new(1.0, None).expect("edge"),
         )
         .expect("edge");
+    // Closed, not dropped: the test opens or copies this directory next, and a
+    // dropped handle can still hold it (#3694).
+    db.close().expect("fixture closes");
 }
 
 struct Bundle {
@@ -260,6 +263,9 @@ fn build_two_branch_fixture_db(path: &Path) {
         .expect("kv")
         .put(KvKey::new("k3").expect("key"), KvValue::new(b"v3".to_vec()))
         .expect("put");
+    // Closed, not dropped: the test opens or copies this directory next, and a
+    // dropped handle can still hold it (#3694).
+    db.close().expect("fixture closes");
 }
 
 fn export_two_branch_bundle_at(path: &Path) -> Bundle {

@@ -15,7 +15,7 @@ use stratahub_protocol::{BranchName, DatasetName, Hash};
 use time::OffsetDateTime;
 
 fn build_fixture_db(path: &Path) {
-    let db = Database::open_local(path, DurableLocalOpenOptions::new())
+    let mut db = Database::open_local(path, DurableLocalOpenOptions::new())
         .expect("fixture opens")
         .into_database();
     let mut kv = db
@@ -29,6 +29,9 @@ fn build_fixture_db(path: &Path) {
         KvValue::new(b"engineer".to_vec()),
     )
     .expect("put");
+    // Closed, not dropped: the test opens or copies this directory next, and a
+    // dropped handle can still hold it (#3694).
+    db.close().expect("fixture closes");
 }
 
 /// The clone flow end-to-end: export → import → write ref → read back.

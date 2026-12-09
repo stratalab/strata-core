@@ -10,8 +10,8 @@ use strata_engine::{
     BranchName as EngineBranchName, Database, DurableLocalOpenOptions, KvKey, KvValue, ProductSpace,
 };
 use strata_hub::{
-    clone_dataset, read_remote_tracking_ref, CloneError, CloneProgress, CloneRequest,
-    EngineExportOptions, HubTransport, StrataCoreEngine,
+    clone_dataset, read_remote_tracking_ref, write_remote_tracking_ref, CloneError, CloneProgress,
+    CloneRequest, EngineExportOptions, HubTransport, StrataCoreEngine,
 };
 use stratahub_protocol::{BranchName, DatasetName, Hash, Manifest};
 
@@ -82,8 +82,15 @@ impl HubTransport for FakeHub {
 }
 
 fn build_source() -> tempfile::TempDir {
+    build_source_with_filler(0)
+}
+
+/// A source holding `user:ada` and `filler_rows` rows of `FILLER_BYTES` each.
+/// The source is closed, not dropped, so no worker of its handle is still
+/// writing while the export copies the directory.
+fn build_source_with_filler(filler_rows: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
+    let mut db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
         .expect("opens")
         .into_database();
     let mut kv = db
@@ -97,8 +104,19 @@ fn build_source() -> tempfile::TempDir {
         KvValue::new(b"engineer".to_vec()),
     )
     .expect("put");
+    for row in 0..filler_rows {
+        kv.put(
+            KvKey::new(format!("filler:{row:06}")).expect("key"),
+            KvValue::new(vec![u8::try_from(row % 251).expect("byte"); FILLER_BYTES]),
+        )
+        .expect("put filler");
+    }
+    drop(kv);
+    db.close().expect("clean close");
     dir
 }
+
+const FILLER_BYTES: usize = 64 * 1024;
 
 #[test]
 fn clone_flow_fetches_imports_and_records_origin() {
@@ -158,6 +176,52 @@ fn clone_flow_fetches_imports_and_records_origin() {
     assert_eq!(tracking_ref.hub_url, "https://hub.example.com");
     assert_eq!(tracking_ref.dataset.as_str(), "titanic");
     assert_eq!(tracking_ref.manifest_hash, hub.manifest_hash);
+}
+
+/// A clone, and each tracking-ref read or write, leaves the destination free
+/// to open at once, with no retry. Every step closes the handle it opened: a
+/// dropped handle can leave a detached background worker holding the writer
+/// lock, and the next open is refused with `writer_lock` (#3694). The filler
+/// rows give the import, and the reopen that verifies it, background work that
+/// can still be running when a handle is let go.
+#[test]
+fn a_clone_leaves_its_destination_free_to_open_at_once() {
+    let source = build_source_with_filler(CLONE_FILLER_ROWS);
+    let hub = FakeHub::from_database(source.path());
+    let workdir = tempfile::tempdir().expect("workdir");
+    let dest = workdir.path().join("titanic.strata");
+
+    clone_dataset(
+        &hub,
+        &CloneRequest {
+            dataset: hub.dataset.clone(),
+            branch: Some(hub.branch.clone()),
+            dest: dest.clone(),
+        },
+        &mut |_| {},
+    )
+    .expect("clone succeeds");
+    reopen_at_once(&dest);
+
+    let tracking_ref = read_remote_tracking_ref(&dest)
+        .expect("read ref")
+        .expect("recorded");
+    reopen_at_once(&dest);
+
+    write_remote_tracking_ref(&dest, &tracking_ref).expect("write ref");
+    reopen_at_once(&dest);
+}
+
+const CLONE_FILLER_ROWS: usize = 256;
+
+/// Opens `path` once, with no retry, and closes it.
+#[track_caller]
+fn reopen_at_once(path: &Path) {
+    let mut db = match Database::open_local(path, DurableLocalOpenOptions::new()) {
+        Ok(outcome) => outcome.into_database(),
+        Err(error) => panic!("the destination does not open at once: {}", error.code()),
+    };
+    db.close().expect("clean close");
 }
 
 #[test]

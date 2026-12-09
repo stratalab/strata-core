@@ -44,7 +44,7 @@ pub enum BundleImportError {
         /// Human-readable defect description.
         detail: String,
     },
-    /// The staged database failed to materialize or verify.
+    /// The staged database failed to materialize, close, or verify.
     Engine {
         /// The engine error code (for programmatic handling).
         code: String,
@@ -319,23 +319,35 @@ fn reassemble_section<S: std::hash::BuildHasher>(
 
 /// Builds and verifies the staged database. Returns the engine error code
 /// on failure (the staging directory is discarded by the caller's `Drop`).
+///
+/// Both handles are closed, not dropped. A dropped handle can leave a detached
+/// background worker holding the writer lock, and the next open of the
+/// directory (the verifying reopen here, then the clone's tracking-ref write)
+/// is refused with `writer_lock` (#3772, #3694). `close()` releases the lock
+/// before it returns, and a close failure fails the import.
 fn materialize(staging: &Path, artifacts: &[BranchArtifact]) -> Result<(), (String, String)> {
-    {
-        let mut db = Database::open_local(staging, DurableLocalOpenOptions::new())
-            .map_err(|error| engine_stage_failure(None, &error))?
-            .into_database();
-        // #3070: import every branch as one globally-ordered replay. The
-        // branches share a single interleaved commit stream, so replaying them
-        // one at a time would raise the monotonic floor past a later branch's
-        // history and reject it.
-        db.import_branch_artifacts(artifacts)
-            .map_err(|error| engine_stage_failure(None, &error))?;
-    }
+    let mut db = Database::open_local(staging, DurableLocalOpenOptions::new())
+        .map_err(|error| engine_stage_failure(None, &error))?
+        .into_database();
+    // #3070: import every branch as one globally-ordered replay. The
+    // branches share a single interleaved commit stream, so replaying them
+    // one at a time would raise the monotonic floor past a later branch's
+    // history and reject it.
+    let imported = db.import_branch_artifacts(artifacts);
+    // Closed on the failure path too; the import's error is the one reported.
+    let closed = db.close();
+    imported.map_err(|error| engine_stage_failure(None, &error))?;
+    closed.map_err(|error| engine_stage_failure(None, &error))?;
     // Fresh re-open proves the materialized database recovers cleanly —
     // the §6 "verify the resulting directory opens" step.
     let outcome = Database::open_local(staging, DurableLocalOpenOptions::new())
         .map_err(|error| engine_stage_failure(None, &error))?;
-    if outcome.summary().created() {
+    let created = outcome.summary().created();
+    outcome
+        .into_database()
+        .close()
+        .map_err(|error| engine_stage_failure(None, &error))?;
+    if created {
         return Err((
             "internal.hub.import".to_owned(),
             "staged import produced no durable database".to_owned(),

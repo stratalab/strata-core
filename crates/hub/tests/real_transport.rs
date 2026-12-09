@@ -16,7 +16,7 @@ use strata_hub::{
 use stratahub_protocol::{BranchName, DatasetName, Hash};
 
 fn build_source(path: &Path) {
-    let db = Database::open_local(path, DurableLocalOpenOptions::new())
+    let mut db = Database::open_local(path, DurableLocalOpenOptions::new())
         .expect("source opens")
         .into_database();
     let mut kv = db
@@ -30,6 +30,9 @@ fn build_source(path: &Path) {
         KvValue::new(b"engineer".to_vec()),
     )
     .expect("put");
+    // Closed, not dropped: the test opens or copies this directory next, and a
+    // dropped handle can still hold it (#3694).
+    db.close().expect("fixture closes");
 }
 
 /// Serves the V1 read endpoints the clone flow hits, from a real
