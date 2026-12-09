@@ -12,7 +12,7 @@ use stratahub_ingest::engine::{Engine, EngineError};
 use tokio::io::AsyncReadExt;
 
 fn build_fixture(path: &std::path::Path) {
-    let db = Database::open_local(path, DurableLocalOpenOptions::new())
+    let mut db = Database::open_local(path, DurableLocalOpenOptions::new())
         .expect("fixture opens")
         .into_database();
     let branch = || BranchName::new("default").expect("branch");
@@ -30,6 +30,9 @@ fn build_fixture(path: &std::path::Path) {
         JsonValue::new(json!({"model": "claude"})).expect("value"),
     )
     .expect("set");
+    // Closed, not dropped: the test opens or copies this directory next, and a
+    // dropped handle can still hold it (#3694).
+    db.close().expect("fixture closes");
 }
 
 #[test]

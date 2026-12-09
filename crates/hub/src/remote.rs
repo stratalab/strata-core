@@ -15,7 +15,7 @@ use stratahub_protocol::{BranchName, DatasetName, Hash, Manifest};
 use time::OffsetDateTime;
 
 use strata_engine::artifact::{RemoteOrigin, RemoteOriginFrontierEntry};
-use strata_engine::{Database, DurableLocalOpenOptions};
+use strata_engine::{Database, DurableLocalOpenOptions, EngineError};
 
 /// Where a cloned database came from (M7E2 shape, frontier form).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +73,8 @@ impl RemoteTrackingRef {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RemoteRefError {
-    /// The database failed to open or the write failed.
+    /// The database failed to open, the read or write failed, or the handle
+    /// failed to close.
     Engine {
         /// The engine error code.
         code: String,
@@ -113,7 +114,9 @@ impl Error for RemoteRefError {}
 ///
 /// # Errors
 ///
-/// [`RemoteRefError::Engine`] when the database fails to open or commit.
+/// [`RemoteRefError::Engine`] when the database fails to open, commit, or
+/// close. The commit is synced to disk only by the close, so a close failure
+/// fails the write.
 pub fn write_remote_tracking_ref(
     path: &Path,
     tracking_ref: &RemoteTrackingRef,
@@ -135,25 +138,29 @@ pub fn write_remote_tracking_ref(
             })
             .collect(),
     );
-    db.set_remote_origin(&origin)
-        .map_err(|error| RemoteRefError::Engine {
-            code: error.code().to_owned(),
-        })
+    let set = db.set_remote_origin(&origin);
+    // Closed on the failure path too; the write's error is the one reported.
+    let closed = db.close();
+    set.map_err(|error| engine_error(&error))?;
+    closed.map_err(|error| engine_error(&error))?;
+    Ok(())
 }
 
 /// Reads the tracking ref from the database at `path`, when one exists.
 ///
 /// # Errors
 ///
-/// [`RemoteRefError::Engine`] on open/read failure;
+/// [`RemoteRefError::Engine`] on open, read, or close failure;
 /// [`RemoteRefError::Malformed`] when the stored record does not parse
 /// as hub vocabulary.
 pub fn read_remote_tracking_ref(path: &Path) -> Result<Option<RemoteTrackingRef>, RemoteRefError> {
     let mut db = open_database(path)?;
-    let Some(origin) = db.remote_origin().map_err(|error| RemoteRefError::Engine {
-        code: error.code().to_owned(),
-    })?
-    else {
+    let origin = db.remote_origin();
+    // Closed on the failure path too; the read's error is the one reported.
+    let closed = db.close();
+    let origin = origin.map_err(|error| engine_error(&error))?;
+    closed.map_err(|error| engine_error(&error))?;
+    let Some(origin) = origin else {
         return Ok(None);
     };
 
@@ -183,6 +190,9 @@ pub fn read_remote_tracking_ref(path: &Path) -> Result<Option<RemoteTrackingRef>
     }))
 }
 
+/// Attaches to the database at `path`. The caller closes the handle rather than
+/// dropping it: a dropped handle can leave a detached background worker holding
+/// the writer lock, so the next open of `path` is refused (#3772, #3694).
 fn open_database(path: &Path) -> Result<Database, RemoteRefError> {
     // #2630: a tracking-ref read/write ATTACHES to an existing database; it must
     // not create one. `open_local` is open-or-create, so opening a path that
@@ -196,19 +206,25 @@ fn open_database(path: &Path) -> Result<Database, RemoteRefError> {
             path: path.to_owned(),
         });
     }
-    let outcome = Database::open_local(path, DurableLocalOpenOptions::new()).map_err(|error| {
-        RemoteRefError::Engine {
-            code: error.code().to_owned(),
-        }
-    })?;
+    let outcome = Database::open_local(path, DurableLocalOpenOptions::new())
+        .map_err(|error| engine_error(&error))?;
     // The path existed but was not a database, so the open created one. Still not
     // an attach target: report it missing (typed), not as an engine "not found".
     if outcome.summary().created() {
+        // Closed, not dropped. The missing database is the error to report, so a
+        // close failure on this path is not.
+        let _ = outcome.into_database().close();
         return Err(RemoteRefError::DatabaseMissing {
             path: path.to_owned(),
         });
     }
     Ok(outcome.into_database())
+}
+
+fn engine_error(error: &EngineError) -> RemoteRefError {
+    RemoteRefError::Engine {
+        code: error.code().to_owned(),
+    }
 }
 
 fn malformed(detail: String) -> RemoteRefError {

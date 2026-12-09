@@ -85,6 +85,9 @@ fn build_fixture_db(path: &Path) {
             GraphEdgeData::new(1.0, None).expect("edge data"),
         )
         .expect("edge");
+    // Closed, not dropped: the test opens or copies this directory next, and a
+    // dropped handle can still hold it (#3694).
+    db.close().expect("fixture closes");
 }
 
 fn fixture_dir() -> tempfile::TempDir {
@@ -267,9 +270,11 @@ fn fixture_manifest_hash_is_pinned() {
 fn empty_database_exports_a_control_only_bundle() {
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let _db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
+        let mut db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
             .expect("empty db opens")
             .into_database();
+        // Closed, not dropped: the export copies this directory next (#3694).
+        db.close().expect("fixture closes");
     }
     let mut engine = StrataCoreEngine::open(dir.path()).expect("open");
     let output = engine
@@ -336,7 +341,7 @@ fn emit_schema_preview_false_omits_blobs_and_hashes() {
 fn preview_truncates_long_values() {
     let dir = tempfile::tempdir().expect("tempdir");
     {
-        let db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
+        let mut db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
             .expect("db opens")
             .into_database();
         let mut kv = db
@@ -350,6 +355,8 @@ fn preview_truncates_long_values() {
             KvValue::new(vec![b'x'; 5_000]),
         )
         .expect("put");
+        // Closed, not dropped: the export copies this directory next (#3694).
+        db.close().expect("fixture closes");
     }
     let mut engine = StrataCoreEngine::open(dir.path()).expect("open");
     let output = engine

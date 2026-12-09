@@ -143,7 +143,7 @@ impl HubTransport for FaultHub {
 
 fn build_source() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
+    let mut db = Database::open_local(dir.path(), DurableLocalOpenOptions::new())
         .expect("opens")
         .into_database();
     let mut kv = db
@@ -157,6 +157,9 @@ fn build_source() -> tempfile::TempDir {
         KvValue::new(b"engineer".to_vec()),
     )
     .expect("put");
+    // Closed, not dropped: the test opens or copies this directory next, and a
+    // dropped handle can still hold it (#3694).
+    db.close().expect("fixture closes");
     dir
 }
 
