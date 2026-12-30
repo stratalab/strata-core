@@ -6293,13 +6293,16 @@ fn foreground_lanes_cancel_tasks_whose_branch_was_deleted_after_enqueue() {
     );
 }
 
-/// #2863 foreground-lane kill: a checkpoint over a snapshot-recovered base —
-/// whose rows live in a VOLATILE owned L0 with no durable catalog entry — must
-/// publish a SELF-CONTAINED snapshot (the volatile rows captured) and must not
-/// record the volatile coverage as a flushed base. Driven through the sync
-/// checkpoint lane so the arm is deterministically exercised.
+/// A checkpoint after a reopen from a snapshot alone must publish a
+/// SELF-CONTAINED snapshot (the recovered rows carried with the new commit) and
+/// must record no flushed base, since no table holds those rows. The reopen puts
+/// them in the memtable (#3903); #2863's rule for an owned table with no catalog
+/// entry is pinned by
+/// `test_checkpoint_collection_captures_volatile_table_rows_and_skips_durable_ones`.
+/// Driven through the sync checkpoint lane so the arm is deterministically
+/// exercised.
 #[test]
-fn sync_checkpoint_captures_volatile_base_rows_and_records_no_flush_floor() {
+fn sync_checkpoint_after_a_snapshot_only_reopen_carries_every_row_and_no_flush_floor() {
     use crate::format::SNAPSHOT_ROW_SECTION_KIND;
     use crate::service::{DatabaseManifestService, SnapshotService};
 
@@ -6322,8 +6325,8 @@ fn sync_checkpoint_captures_volatile_base_rows_and_records_no_flush_floor() {
     // The close writes a delta checkpoint carrying both rows.
     runtime.close().expect("first close");
 
-    // The reopen installs the snapshot's rows as a volatile owned L0 (no table
-    // manifest exists), then one more commit lands in the memtable.
+    // No table manifest exists, so the reopen puts the snapshot's rows in the
+    // memtable; one more commit lands beside them.
     let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
     runtime
         .execute_durable_commit(
@@ -6346,7 +6349,7 @@ fn sync_checkpoint_captures_volatile_base_rows_and_records_no_flush_floor() {
     assert_eq!(
         manifest.flushed_through_commit_id(),
         None,
-        "a volatile snapshot-install L0 is not a flushed base",
+        "rows recovered from the snapshot alone are not a flushed base",
     );
     let snapshot_id = manifest.snapshot_id().expect("published snapshot id");
     let container = SnapshotService::new(backend)
@@ -6366,7 +6369,7 @@ fn sync_checkpoint_captures_volatile_base_rows_and_records_no_flush_floor() {
     assert_eq!(
         versions,
         vec![1, 2, 3],
-        "the snapshot must be self-contained: volatile-base rows captured alongside the delta",
+        "the snapshot must be self-contained: recovered rows carried with the new commit",
     );
 }
 

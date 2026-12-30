@@ -3490,7 +3490,7 @@ fn install_non_seeded_checkpoint_state(
             .collect::<Vec<_>>();
         &retained_rows
     };
-    install_non_seeded_checkpoint_rows(branch_catalog, rows, checkpoint.install_identity_seed())?;
+    install_non_seeded_checkpoint_rows(branch_catalog, rows)?;
     seed_non_seeded_branch_timelines(
         branch_catalog,
         checkpoint.timeline_groups(),
@@ -3921,7 +3921,6 @@ fn seed_non_seeded_branch_timelines(
 fn install_non_seeded_checkpoint_rows(
     branch_catalog: &mut LifecycleBranchCatalog,
     rows: &[crate::row::StorageRow],
-    identity_seed: Option<&crate::table::TableIdentity>,
 ) -> LifecycleResult<()> {
     use crate::lifecycle::LifecycleBranchStatus;
     if rows.is_empty() {
@@ -3965,22 +3964,17 @@ fn install_non_seeded_checkpoint_rows(
     if active_affected.is_empty() {
         return Ok(());
     }
-    let Some(identity_seed) = identity_seed else {
-        return Err(LifecycleError::RecoveryFailed {
-            reason: "non-seeded checkpoint rows require an install identity seed",
-        });
-    };
-    // #2847: partition the affected branches by what recovery already holds
-    // for them. A branch recovered EMPTY takes the snapshot-install path
-    // (its checkpoint rows become fresh owned L0 tables). A branch recovered
-    // OCCUPIED — a flush published its table manifest AFTER the live
-    // snapshot recorded the same rows, the direction the checkpoint-side
-    // `non_seeded_branch_has_durable_base` guard cannot see — takes the
-    // COMBINE arm instead: Recovery Protocol rule 9 extended to non-seeded
-    // branches. Refusing (the old behavior) left the store permanently
-    // unopenable.
-    let mut snapshot_states: Vec<BranchLocalState> = Vec::new();
-    let mut snapshot_rows: Vec<crate::row::StorageRow> = Vec::new();
+    // Every affected branch takes the COMBINE arm: Recovery Protocol rule 9
+    // extended to non-seeded branches. A branch recovered OCCUPIED (#2847) —
+    // a flush published its table manifest AFTER the live snapshot recorded
+    // the same rows, the direction the checkpoint-side
+    // `non_seeded_branch_has_durable_base` guard cannot see — dedups against
+    // that base; refusing (the old behavior) left the store permanently
+    // unopenable. A branch recovered EMPTY combines with an empty base, so its
+    // rows go to the active memtable and the next flush seals them into a
+    // cataloged table (#3903). Installing them as an owned table with no
+    // durable catalog entry made every later manifest publish for the branch
+    // refuse, so nothing it flushed ever became durable.
     for (id, created_at) in &fences {
         // #2830/#2833: NO branch installs checkpoint rows at or below its
         // creation point — the same band the WAL fence drops (#2826). For a
@@ -4004,42 +3998,23 @@ fn install_non_seeded_checkpoint_rows(
             continue;
         }
         let staged = branch_catalog.branch_state(*id)?.clone();
-        if staged.is_empty() {
-            snapshot_states.push(staged);
-            snapshot_rows.extend(branch_rows);
-        } else {
-            // #3800 (R4): an occupied branch's manifest carries its floor;
-            // rows it has pruned since the checkpoint stay pruned.
-            let branch_rows =
-                crate::lifecycle::recovery::drop_pruned_checkpoint_rows(&staged, branch_rows)?;
-            let mut combined = staged;
-            combine_non_seeded_checkpoint_rows(&mut combined, branch_rows)?;
-            let descriptor = branch_catalog.lookup(*id)?;
-            branch_catalog.replace_active_branch_state_with_descriptor(descriptor, combined)?;
-        }
-    }
-    if !snapshot_rows.is_empty() {
-        let request = crate::branch::state::snapshot::BranchSnapshotInstallRequest::from_rows(
-            identity_seed.as_str(),
-            snapshot_rows,
-        )
-        .map_err(branch_error)?;
-        crate::branch::state::snapshot::install_snapshot_rows_into_branches(
-            &mut snapshot_states,
-            &request,
-        )
-        .map_err(branch_error)?;
-        for branch in snapshot_states {
-            let branch_id = branch.branch_id();
-            let descriptor = branch_catalog.lookup(branch_id)?;
-            branch_catalog.replace_active_branch_state_with_descriptor(descriptor, branch)?;
-        }
+        // #3800 (R4): an occupied branch's manifest carries its floor; rows
+        // it has pruned since the checkpoint stay pruned. An empty branch has
+        // no floor, so this keeps every row.
+        let branch_rows =
+            crate::lifecycle::recovery::drop_pruned_checkpoint_rows(&staged, branch_rows)?;
+        let mut combined = staged;
+        combine_non_seeded_checkpoint_rows(&mut combined, branch_rows)?;
+        let descriptor = branch_catalog.lookup(*id)?;
+        branch_catalog.replace_active_branch_state_with_descriptor(descriptor, combined)?;
     }
     Ok(())
 }
 
-/// #2847: COMBINE arm for a non-seeded branch that recovery found occupied.
-/// The occupied state exists because a flush published the branch's table
+/// #2847: COMBINE arm for a non-seeded branch's checkpoint rows. A branch
+/// recovered empty (no table manifest) combines with an empty base, so every
+/// row appends to the active memtable (#3903). An occupied branch exists
+/// because a flush published the branch's table
 /// manifest after a live snapshot had already recorded the branch's rows —
 /// the reverse direction of the checkpoint's structural guard, which can
 /// defer a checkpoint over an existing base but cannot defer a future
@@ -4063,8 +4038,7 @@ pub(crate) fn combine_non_seeded_checkpoint_rows(
         let key = crate::table::TableInternalKeyBytes::from_row(&row)
             .as_slice()
             .to_vec();
-        // Fail closed on a duplicated internal key in the snapshot itself,
-        // matching the empty-target path (the table builder rejects it) —
+        // Fail closed on a duplicated internal key in the snapshot itself:
         // silent last-wins would drop a row from a corrupt checkpoint.
         if pending.insert(key, row).is_some() {
             return Err(LifecycleError::RecoveryFailed {
@@ -4457,8 +4431,8 @@ fn flush_replayed_state_if_over_threshold(
         )?;
         // Record each flushed table in the durable catalog, but leave the
         // MANIFEST publish to the post-open machinery: a mid-recovery
-        // publish walks the branch and refuses on the checkpoint-recovered
-        // volatile base (#2855's class), and the catalog's
+        // publish walked the branch and refused on the checkpoint-recovered
+        // volatile base before #3903 (#2855's class), and the catalog's
         // `manifest_publish_pending` debt is exactly the state the runtime
         // already reconciles after open. A crash before that publish is
         // sound: the unlisted objects are sweep fodder and the WAL replays

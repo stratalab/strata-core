@@ -1318,12 +1318,12 @@ fn durable_layerless_fork_rebuild_elides_rows_already_flushed_durable() {
 }
 
 /// A checkpoint over a snapshot-recovered base must stay self-contained. Reopening from a
-/// checkpoint (with no table manifest) installs the snapshot's rows as a VOLATILE owned
-/// table — no durable catalog entry backs it. A later checkpoint must capture those rows
-/// (they have no durable home outside the superseded snapshot) and must not record the
-/// volatile table as a flushed base; deltaing over it and truncating the WAL durably
-/// loses the rows, and the next recovery either gaps or (correctly) refuses the orphaned
-/// delta and recovers an empty prefix.
+/// checkpoint with no table manifest puts the snapshot's rows in the active memtable
+/// (#3903; they used to become an owned table with no durable catalog entry). A later
+/// checkpoint must carry those rows, since their only durable home is the snapshot it
+/// supersedes; leaving them out and truncating the WAL durably loses them. #2863's rule
+/// for an owned table with no catalog entry is pinned directly by
+/// `test_checkpoint_collection_captures_volatile_table_rows_and_skips_durable_ones`.
 #[cfg(feature = "localfs")]
 #[test]
 fn checkpoint_over_a_snapshot_recovered_base_stays_self_contained() {
@@ -1350,9 +1350,9 @@ fn checkpoint_over_a_snapshot_recovered_base_stays_self_contained() {
         runtime.close().expect("first close");
     }
     {
-        // Reopen #1: no table manifest exists, so the snapshot's rows install as a
-        // volatile owned table. Commit one more row and checkpoint again — the new
-        // snapshot must carry ALL three rows' content.
+        // Reopen #1: no table manifest exists, so the snapshot's rows go to the
+        // memtable. Commit one more row and checkpoint again — the new snapshot
+        // must carry ALL three rows' content.
         let backend = StorageBackend::local_fs(root.clone());
         let mut runtime = StorageRuntime::open_with_backend(
             StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard),
@@ -1394,6 +1394,172 @@ fn checkpoint_over_a_snapshot_recovered_base_stays_self_contained() {
         read_value(&runtime, branch(), b"ckpt-c"),
         Some(b"three".to_vec()),
         "the delta row must survive alongside the recovered base",
+    );
+}
+
+/// Open `backend` as a durable local store, Standard durability. Maintenance
+/// runs only when the test drains it, on the test's thread, so a drained
+/// flush has published its manifest by the time `drain_maintenance` returns.
+#[cfg(feature = "localfs")]
+fn open_durable_at(backend: &StorageBackend) -> StorageRuntime<'_> {
+    StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                crate::api::StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            ),
+        backend,
+    )
+    .expect("durable open")
+    .into_runtime()
+}
+
+/// Flush `branch_id` through the maintenance queue and drain it.
+#[cfg(feature = "localfs")]
+fn flush_branch(runtime: &mut StorageRuntime<'_>, branch_id: BranchId) {
+    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
+    runtime
+        .enqueue_maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch_id),
+        ))
+        .expect("enqueue flush");
+    runtime.drain_maintenance().expect("drain flush");
+}
+
+/// A session that writes too little for the close to flush leaves a branch
+/// with no table manifest: its rows live only in the close checkpoint's
+/// snapshot. The next session's flush must still publish the branch's table
+/// manifest. When recovery installed the snapshot's rows as an owned table
+/// with no durable catalog entry, every later manifest publish for the branch
+/// refused, so the flushed rows never became durable tables and every open
+/// decoded them from the snapshot again.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_branch_recovered_from_its_snapshot_alone_publishes_its_next_flush() {
+    let root = temp_dir_for_api_test("snapshot-only-branch-publishes-next-flush");
+    let backend = StorageBackend::local_fs(root.clone());
+    {
+        let mut runtime = open_durable_at(&backend);
+        put_at(&mut runtime, branch(), b"first", b"1", 10);
+        runtime.close().expect("first close");
+    }
+    assert!(
+        !table_manifest_path(&root, branch()).exists(),
+        "precondition: a session this small closes without a flush, so no table manifest exists",
+    );
+    {
+        let mut runtime = open_durable_at(&backend);
+        put_at(&mut runtime, branch(), b"second", b"2", 20);
+        flush_branch(&mut runtime, branch());
+        assert!(
+            table_manifest_path(&root, branch()).exists(),
+            "the flush must publish the branch's table manifest",
+        );
+        runtime.close().expect("second close");
+    }
+    let runtime = open_durable_at(&backend);
+    assert_eq!(
+        read_value(&runtime, branch(), b"first"),
+        Some(b"1".to_vec())
+    );
+    assert_eq!(
+        read_value(&runtime, branch(), b"second"),
+        Some(b"2".to_vec())
+    );
+}
+
+/// The same for a branch other than the one the store opens with: its
+/// snapshot rows take the non-seeded install path at recovery.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_created_branch_recovered_from_its_snapshot_alone_publishes_its_next_flush() {
+    let root = temp_dir_for_api_test("snapshot-only-created-branch-publishes-next-flush");
+    let backend = StorageBackend::local_fs(root.clone());
+    let created = branch_with(0x91);
+    {
+        let mut runtime = open_durable_at(&backend);
+        runtime
+            .branch(&create_request(created))
+            .expect("create branch");
+        put_at(&mut runtime, created, b"first", b"1", 10);
+        runtime.close().expect("first close");
+    }
+    assert!(
+        !table_manifest_path(&root, created).exists(),
+        "precondition: a session this small closes without a flush, so no table manifest exists",
+    );
+    {
+        let mut runtime = open_durable_at(&backend);
+        put_at(&mut runtime, created, b"second", b"2", 20);
+        flush_branch(&mut runtime, created);
+        assert!(
+            table_manifest_path(&root, created).exists(),
+            "the flush must publish the created branch's table manifest",
+        );
+        runtime.close().expect("second close");
+    }
+    let runtime = open_durable_at(&backend);
+    assert_eq!(read_value(&runtime, created, b"first"), Some(b"1".to_vec()));
+    assert_eq!(
+        read_value(&runtime, created, b"second"),
+        Some(b"2".to_vec())
+    );
+}
+
+/// The new-user path end to end, through the close's own flush: one small
+/// session, then a session large enough for the close to flush, then a fork.
+/// The fork must share the source's tables. When the source still held its
+/// snapshot rows in an owned table with no durable catalog entry, the fork
+/// copied every row instead, and every later open rebuilt that copy from the
+/// source.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_fork_after_a_small_first_session_shares_the_source_tables() {
+    let root = temp_dir_for_api_test("fork-after-small-first-session-shares-tables");
+    let backend = StorageBackend::local_fs(root.clone());
+    let child = branch_with(0x92);
+    {
+        let mut runtime = open_durable_at(&backend);
+        put_at(&mut runtime, branch(), b"first", b"1", 10);
+        runtime.close().expect("first close");
+    }
+    {
+        let mut runtime = open_durable_at(&backend);
+        // Past the close's flush threshold (CLOSE_FLUSH_MIN_DELTA_BYTES), so
+        // the close flushes the branch before its checkpoint.
+        let value = vec![b'v'; 1024];
+        for index in 0..128_u64 {
+            let key = format!("bulk-{index:04}");
+            put_at(&mut runtime, branch(), key.as_bytes(), &value, 20 + index);
+        }
+        runtime.close().expect("second close");
+    }
+    assert!(
+        table_manifest_path(&root, branch()).exists(),
+        "the close's flush must publish the branch's table manifest",
+    );
+    {
+        let mut runtime = open_durable_at(&backend);
+        runtime
+            .branch(&branch_request(
+                child,
+                BranchAction::ForkCurrent { source: branch() },
+            ))
+            .expect("fork");
+        let layout = runtime
+            .branch_source_layout_for_test(child)
+            .expect("child layout");
+        assert!(
+            layout.inherited_layers() > 0,
+            "the fork must share the source's durable tables, not copy its rows: {layout:?}",
+        );
+        runtime.close().expect("fork close");
+    }
+    let runtime = open_durable_at(&backend);
+    assert_eq!(read_value(&runtime, child, b"first"), Some(b"1".to_vec()));
+    assert_eq!(
+        read_value(&runtime, child, b"bulk-0127"),
+        Some(vec![b'v'; 1024]),
     );
 }
 

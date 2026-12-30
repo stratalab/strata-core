@@ -888,10 +888,13 @@ fails the rule replays: it may never have been flushed. One that meets it was fl
 survivors are in the tables, and flushes seal commits in version order. The rule matches
 `DropOlderVersions`, the only policy production prunes with; a policy whose survivor can sit
 at or above the floor (`DropExpired`) would need its own. The checkpoint delta holds the same hazard (rows still volatile when
-the checkpoint was taken, pruned from the tables since), and both delta install points drop a
-row under the same rule against the manifest-recovered state (`drop_pruned_checkpoint_rows`,
-`lifecycle/recovery.rs`: the seeded branch's checkpoint-and-manifest combine and the non-seeded
-combine arm in `install_non_seeded_checkpoint_rows`). The rule's two halves are shared:
+the checkpoint was taken, pruned from the tables since), and every delta install point that can
+meet a floor drops a row under the same rule against the manifest-recovered state
+(`drop_pruned_checkpoint_rows`, `lifecycle/recovery.rs`: the seeded branch's
+checkpoint-and-manifest combine and the non-seeded combine in
+`install_non_seeded_checkpoint_rows`, which every recovered non-seeded branch takes since #3903).
+The seeded branch with no table manifest has no floor, so its arm installs every row. The rule's
+two halves are shared:
 `below_retained_floors` and `pruned_row_has_survivor` (`commit/replay.rs`). One route back
 remains: the fork rebuild re-adds a copy-mode child's pruned versions from its source on
 every reopen (`rebuild_fork_snapshot_rows`, #3824).
@@ -900,8 +903,9 @@ every reopen (`rebuild_fork_snapshot_rows`, #3824).
 (`commit/replay.rs`). Verify all four arms, that the fail-closed arms are reachable from the
 recovery path, and that only a Partial or Absent commit strictly below both of the view's
 floors with a survivor for every missing row settles. Verify every checkpoint-delta install
-into a branch that has a floor passes through `drop_pruned_checkpoint_rows`; a branch recovered
-empty (the snapshot-install path) has no floor and no survivor, so it needs none. Tests:
+into a branch that has a floor passes through `drop_pruned_checkpoint_rows`; the seeded branch
+recovered with no table manifest has no floor and no survivor, so its arm needs none (the
+non-seeded path filters every branch, empty or not). Tests:
 `commit/tests/replay.rs` (`replay_takes_a_partly_pruned_commit_below_the_floor_as_applied`
 with its at-floor control, `replay_takes_a_fully_pruned_commit_below_the_floor_as_applied`
 with its no-survivor control), `settle_pruned_replay_truth_table` and
@@ -2248,7 +2252,7 @@ not break mirroring: the deferral chains exactly one flush per active branch and
 one retried checkpoint (`chain_flush_and_checkpoint_after_delta_cap`), each of
 which the registry admits normally.
 
-### DUR-010: Recovery combines a non-seeded checkpoint with a flush-published base
+### DUR-010: Recovery combines a checkpoint with whatever base the branch has
 
 A snapshot MAY legitimately coexist with a non-seeded branch's durable table-manifest
 base — since the space-reclamation contract §3.2 (slice 12) a checkpoint completes
@@ -2264,6 +2268,15 @@ version retention a later prune can drop a delta row and keep a newer survivor i
 manifest; `drop_pruned_checkpoint_rows` removes such rows first, so the claim still holds
 (#3800, ACID-005).
 
+The base may be EMPTY, and the rule is the same (#3903): a branch with no table manifest
+(seeded or not) combines its checkpoint with an empty base, so its rows append to the
+active memtable and the next flush seals them into a cataloged table. No recovered
+branch keeps its checkpoint rows in owned tables (the seeded path still builds temporary
+tables to compute the delta, then discards them). It used to, for a branch recovered
+empty, and those tables had no durable catalog entry: every later manifest publish for the branch
+refused, every table it flushed was orphaned on the next open, and each checkpoint
+re-captured the whole branch into the snapshot.
+
 Before any install, checkpoint rows are generation-fenced exactly like WAL records
 (#2826/#2833): NO branch — parentless or fork child — installs a row at
 `version <= created_at`. A stale pre-delete checkpoint for a re-created name is
@@ -2275,11 +2288,16 @@ tables), so the whole `<= created_at` band drops.
 
 The checkpoint's delta premise — "owned-table rows may be skipped because a durable
 manifest covers them" — is enforced at CAPTURE time (#2863): a VOLATILE owned table
-(a snapshot-install L0, no durable catalog entry) is not a base. Its rows are
+(one no confirmed manifest of its branch lists, `is_durable_base`: a table with no
+durable catalog entry, or a flush or compaction output whose manifest has not landed) is
+not a base. Recovery no longer builds a table with no catalog entry (#3903); the
+in-memory eager fork child still does, when its tables could not be written
+(`materialized_fork_child`, #3795), and while it exists every manifest publish for its
+branch refuses (`LifecycleDurableTableCatalog::entry_for`). Its rows are
 captured into the snapshot (their only durable home is the snapshot being
 superseded), and it contributes to neither `has_durable_rows` nor the recorded
-`flushed_through` floor. Without this, a checkpoint over a snapshot-recovered
-branch deltas over coverage no manifest holds, the WAL truncates, and the rows are
+`flushed_through` floor. Without this, a checkpoint over a volatile base
+deltas over coverage no manifest holds, the WAL truncates, and the rows are
 durably lost — the reopen then correctly refuses the orphaned delta (strict) or
 recovers an empty prefix (lossy). The recorded `flushed_through` floor is the
 highest durable-only floor across branches; a snapshot that carries the
@@ -2287,17 +2305,22 @@ durable-base set (section kind 4) decides the seeded branch's orphan case from
 that set, and only a pre-section snapshot falls back to the seeded-only floor
 heuristic (space-reclamation contract §3.2, slice 12).
 
-**Audit**: `combine_non_seeded_checkpoint_rows`, the partition, and the
+**Audit**: `combine_non_seeded_checkpoint_rows` and the
 `record_predates_current_generation` row fence in
-`install_non_seeded_checkpoint_rows` (`lifecycle/durable/bootstrap.rs`);
+`install_non_seeded_checkpoint_rows` (`lifecycle/durable/bootstrap.rs`), and the seeded
+branch's `(Some(recovered_branch), None)` arm in `lifecycle/recovery.rs` — neither may
+install checkpoint rows as owned tables;
 capture-side: `branch_checkpoint_collection` + the durability predicate on
 `branch_checkpoint_flush_boundary` (`lifecycle/checkpoint.rs`), threaded from the
 table catalog by all three collectors (sync runtime, close drain, background
 starter's per-branch durable-identity sets);
 `checkpoint_over_a_snapshot_recovered_base_stays_self_contained` (api/tests/branch.rs)
 pins the strict-reopen choreography end to end,
-`sync_checkpoint_captures_volatile_base_rows_and_records_no_flush_floor`
-(lifecycle/tests/durable.rs) pins both capture halves through the foreground lane;
+`sync_checkpoint_after_a_snapshot_only_reopen_carries_every_row_and_no_flush_floor`
+(lifecycle/tests/durable.rs) pins it through the foreground lane;
+`test_checkpoint_collection_captures_volatile_table_rows_and_skips_durable_ones`
+(lifecycle/tests/flush_watermark.rs) pins both capture halves for an owned table with no
+catalog entry;
 the whole-DB DST seeds 483/1655 are the volume lane;
 `checkpoint_then_flush_of_non_seeded_branch_survives_reopen` (api/tests/branch.rs) pins
 the choreography end to end, `non_seeded_checkpoint_combine_dedups_appends_and_fails_closed`
@@ -2305,6 +2328,11 @@ the choreography end to end, `non_seeded_checkpoint_combine_dedups_appends_and_f
 `test_a_close_flush_defers_while_an_older_manifest_publish_is_in_flight`
 (lifecycle/tests/close_checkpoint.rs) pins the seeded branch's rule 9 case: a manifest
 that lands after the close checkpoint lists a table that checkpoint captured as volatile.
+`test_a_branch_recovered_from_its_snapshot_alone_publishes_its_next_flush`, its
+created-branch twin, and `test_a_fork_after_a_small_first_session_shares_the_source_tables`
+(api/tests/branch.rs) pin the empty-base combine for the seeded and non-seeded paths;
+`committed_at_survives_a_durable_reopen_through_the_checkpoint_section` (api/tests/read.rs)
+pins the seeded arm's timeline re-seed.
 `refork_of_a_deleted_name_does_not_resurrect_dead_generation_checkpoint_rows` and
 `fork_child_own_rows_survive_reopen_through_the_checkpoint` (api/tests/branch.rs) pin
 both directions of the fence. The whole-DB DST sweep (seeds 52 72 76 86 120 150 152
@@ -2563,8 +2591,9 @@ generated-artifact budget — the #2541 tension) and drains the frozen
 backlog to disk-resident L0 tables immediately
 (`flush_replayed_state_if_over_threshold`, `lifecycle/durable/bootstrap.rs`).
 Flushed tables are RECORDED in the durable catalog but the manifest publish
-is deferred to the post-open machinery (a mid-recovery publish walks the
-checkpoint-recovered volatile base and refuses — #2855's class). Both
+is deferred to the post-open machinery (a mid-recovery publish walked the
+checkpoint-recovered volatile base and refused — #2855's class; recovery has
+built no such base since #3903, and the deferral stands). Both
 crash-window legs are sound: live, the sweep's in-memory-reachability
 mapping (`object_for_identity`) pins the recorded objects; after a crash,
 the unlisted objects are unreferenced sweep fodder and the intact WAL
