@@ -5026,3 +5026,97 @@ fn warm_from_source_rejects_corrupt_frame_and_continues() {
         assert_eq!(perf.table_warm_insert_rejects(), 1);
     }
 }
+
+/// `try_contains_exact_keys` answers exactly as `try_get_exact` does, key by
+/// key, on an eager and a lazy reader and in any key order. Keys in sorted
+/// order read each data block from the source once, not once per key.
+#[test]
+fn test_batched_exact_lookup_agrees_with_point_lookup_and_reads_each_block_once() {
+    let rows = (0..12_u64)
+        .map(|index| put_row(format!("key-{index:02}").into_bytes(), index + 1))
+        .collect::<Vec<_>>();
+    let (artifact, table_rows) = build_artifact(
+        "reader-batched-exact",
+        &rows,
+        2,
+        TableCompression::Uncompressed,
+    );
+    assert_eq!(artifact.facts().data_block_count(), 6);
+    // Absent keys inside a block (a missing user key, and a present user key
+    // at another version), between two blocks, and past both ends.
+    let absent = [
+        put_row(b"key-00a".to_vec(), 1),
+        put_row(b"key-03".to_vec(), 99),
+        put_row(b"key-05a".to_vec(), 1),
+        put_row(b"a".to_vec(), 1),
+        put_row(b"z".to_vec(), 1),
+    ];
+    let mut keys = table_rows
+        .iter()
+        .map(|row| row.key().clone())
+        .chain(absent.iter().map(TableInternalKeyBytes::from_row))
+        .collect::<Vec<_>>();
+    keys.sort();
+
+    let eager = ImmutableTableReader::open_bytes(
+        identity("reader-batched-exact"),
+        artifact.bytes().to_vec(),
+        TableReaderConfig::default(),
+    )
+    .expect("open eager reader");
+    let expected = keys
+        .iter()
+        .map(|key| {
+            eager
+                .try_get_exact(key)
+                .expect("eager point lookup")
+                .is_some()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expected.iter().filter(|hit| **hit).count(), 12);
+    assert_eq!(
+        eager
+            .try_contains_exact_keys(&keys)
+            .expect("eager batched lookup"),
+        expected,
+    );
+
+    let source = TestSource::exact(artifact.bytes().to_vec());
+    let source_probe = source.clone();
+    let lazy = ImmutableTableReader::open_source(
+        identity("reader-batched-exact"),
+        source,
+        TableReaderConfig::default(),
+    )
+    .expect("open lazy reader");
+    let opened = source_probe.calls();
+    assert_eq!(
+        lazy.try_contains_exact_keys(&keys)
+            .expect("lazy batched lookup"),
+        expected,
+    );
+    assert_eq!(
+        source_probe.calls() - opened,
+        6,
+        "sorted keys must read each of the six data blocks once",
+    );
+
+    let reversed = keys.iter().rev().collect::<Vec<_>>();
+    let mut reversed_expected = expected.clone();
+    reversed_expected.reverse();
+    assert_eq!(
+        lazy.try_contains_exact_keys(reversed)
+            .expect("lazy batched lookup, reversed"),
+        reversed_expected,
+    );
+
+    // A lazy reader that has materialized its rows answers from them.
+    assert_eq!(lazy.rows(), table_rows.as_slice());
+    let materialized = source_probe.calls();
+    assert_eq!(
+        lazy.try_contains_exact_keys(&keys)
+            .expect("materialized batched lookup"),
+        expected,
+    );
+    assert_eq!(source_probe.calls(), materialized);
+}

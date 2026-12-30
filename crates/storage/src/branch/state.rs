@@ -412,33 +412,54 @@ impl BranchLocalState {
         Ok(())
     }
 
-    /// Whether `key` is present anywhere in this branch's local stack — active
-    /// memtable, frozen memtables, or owned tables. Inherited layers are NOT
-    /// probed: installs into branch-local state may legitimately carry rows
-    /// that also exist in a layer (inheritance materialization copies them).
+    /// Whether `key` is present anywhere in this branch's local stack: the
+    /// one-key form of [`contains_internal_keys`](Self::contains_internal_keys).
     pub(crate) fn contains_internal_key(
         &self,
         key: &TableInternalKeyBytes,
     ) -> BranchRuntimeResult<bool> {
-        perf_trace::record_append_absent_internal_key_check();
-        if self.active.get(key).is_some()
-            || self.frozen.iter().any(|table| table.get(key).is_some())
-        {
-            return Ok(true);
-        }
-        // BS4.4d: the owned-side probe is fallible (a lazy reader can fail its targeted read), so thread
-        // the error out of the `.any()` via an explicit loop.
+        Ok(self.contains_internal_keys(std::slice::from_ref(key))? == [true])
+    }
+
+    /// Whether each key is present anywhere in this branch's local stack —
+    /// active memtable, frozen memtables, or owned tables — one answer per key
+    /// in the order given. Inherited layers are NOT probed: installs into
+    /// branch-local state may legitimately carry rows that also exist in a
+    /// layer (inheritance materialization copies them). Each owned table is
+    /// asked once, for the keys no newer home holds, so keys in sorted order
+    /// decode each of its data blocks at most once (#3906).
+    pub(crate) fn contains_internal_keys(
+        &self,
+        keys: &[TableInternalKeyBytes],
+    ) -> BranchRuntimeResult<Vec<bool>> {
+        let mut present = keys
+            .iter()
+            .map(|key| {
+                perf_trace::record_append_absent_internal_key_check();
+                self.active.get(key).is_some()
+                    || self.frozen.iter().any(|table| table.get(key).is_some())
+            })
+            .collect::<Vec<_>>();
+        // BS4.4d: the owned-side probe is fallible (a lazy reader can fail its
+        // targeted read), so the error leaves through `?` per table.
         for table in self.owned_levels().iter().flatten() {
-            if table
+            let pending = (0..keys.len())
+                .filter(|&index| !present[index])
+                .collect::<Vec<_>>();
+            // Once every key has a home, no older table is asked: as with one
+            // key, a table past the first hit is never read.
+            if pending.is_empty() {
+                break;
+            }
+            let found = table
                 .reader()
-                .try_get_exact(key)
-                .map_err(|source| BranchRuntimeError::TableRuntime { source })?
-                .is_some()
-            {
-                return Ok(true);
+                .try_contains_exact_keys(pending.iter().map(|&index| &keys[index]))
+                .map_err(|source| BranchRuntimeError::TableRuntime { source })?;
+            for (index, hit) in pending.into_iter().zip(found) {
+                present[index] = hit;
             }
         }
-        Ok(false)
+        Ok(present)
     }
 
     fn validate_install(

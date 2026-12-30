@@ -226,3 +226,69 @@ fn contains_internal_key_probes_the_whole_local_stack() {
         "a key absent from every home must probe false",
     );
 }
+
+/// The batched probe gives one answer per key, in the order given, across
+/// every home of the local stack (active, frozen, each owned table), and
+/// agrees with the one-key probe on each.
+#[test]
+fn contains_internal_keys_answers_each_key_across_the_whole_local_stack() {
+    let branch = branch_id(236);
+    let row = |key: &[u8], version: u64| {
+        storage_row_with(
+            branch,
+            key.to_vec(),
+            version,
+            version * 10,
+            Timestamp::EPOCH,
+            b"v".to_vec(),
+        )
+    };
+    let owned_a = row(b"owned-a", 1);
+    let owned_b = row(b"owned-b", 2);
+    let frozen = row(b"frozen", 3);
+    let active = row(b"active", 4);
+    let absent = row(b"absent", 5);
+
+    let mut state = BranchLocalState::empty(branch);
+    for (name, owned) in [("batch-owned-a", &owned_a), ("batch-owned-b", &owned_b)] {
+        state
+            .install_l0_table(branch_owned_table(
+                branch,
+                BranchLevel::ZERO,
+                name,
+                vec![owned.clone()],
+            ))
+            .expect("install an owned table");
+    }
+    state.append_committed_row(frozen.clone()).expect("append");
+    assert!(matches!(
+        state.rotate_active(),
+        BranchRotationOutcome::Rotated { .. }
+    ));
+    state.append_committed_row(active.clone()).expect("append");
+
+    let key = crate::table::TableInternalKeyBytes::from_row;
+    // Not in key order: the answers follow the order given.
+    let keys = [
+        key(&absent),
+        key(&owned_b),
+        key(&active),
+        key(&owned_a),
+        key(&frozen),
+    ];
+    let expected = [false, true, true, true, true];
+    assert_eq!(
+        state.contains_internal_keys(&keys).expect("batched probe"),
+        expected,
+    );
+    for (key, expected) in keys.iter().zip(expected) {
+        assert_eq!(
+            state.contains_internal_key(key).expect("one-key probe"),
+            expected,
+        );
+    }
+    assert!(state
+        .contains_internal_keys(&[])
+        .expect("empty batch")
+        .is_empty());
+}
