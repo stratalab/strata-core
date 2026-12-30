@@ -26,7 +26,8 @@ use super::format_fuzz::{decode_format_bytes, FormatDecodeOutcome, FormatDecoder
 use super::recovery_oracle::workload::{default_branch, oracle_key, oracle_space};
 use crate::api::{
     CommitBatch, CommitMutation, CommitOptions, MaintenanceRequest, MaintenanceScope,
-    MaintenanceTask, StorageDurabilityPolicy, StorageOpenOptions, StorageRuntime, StorageValue,
+    MaintenanceTask, StorageDurabilityPolicy, StorageMaintenanceSchedulingPolicy,
+    StorageOpenOptions, StorageRuntime, StorageValue,
 };
 use crate::format::{
     encode_internal_key, encode_physical_key, encode_segment_metadata, encode_snapshot_watermark,
@@ -137,7 +138,13 @@ const FLUSH_ROUND_PUTS: &[&[(u8, u8, usize)]] = &[
 /// delete, flush, and checkpoint, closed cleanly so every object is durable
 /// and quiescent.
 fn build_harvest_store(root: &Path) -> Result<(), TestkitError> {
-    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    // Enqueue-only: no background worker runs maintenance, so each round's
+    // flush runs in the drain below and lands as its own table. With
+    // background workers a round's flush could lose its lane to them and stay
+    // queued, and a close cancels queued work (DUR-022), so both rounds' rows
+    // reached only the close checkpoint, in no table at all (#3283).
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+        .with_maintenance_scheduling_policy(StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue);
     let outcome = StorageRuntime::open_durable_local_with_options(root.to_path_buf(), options)
         .map_err(|err| TestkitError::new(format!("harvest open: {err:?}")))?;
     let mut runtime = outcome.into_runtime();
@@ -181,25 +188,10 @@ fn build_harvest_store(root: &Path) -> Result<(), TestkitError> {
         }
         for task in [MaintenanceTask::Flush, MaintenanceTask::Checkpoint] {
             let request = MaintenanceRequest::new(task, MaintenanceScope::Branch(branch));
-            // The manual drain can lose the enqueued task to the runtime's
-            // background lane (`MaintenanceRejected` "no longer startable" —
-            // the dual-mutation harness's scheduling race). Retry, then
-            // tolerate: the graceful close below joins the background lane,
-            // so the work lands before harvesting either way.
-            for _ in 0..4u8 {
-                match runtime
-                    .enqueue_maintenance(&request)
-                    .and_then(|_| runtime.drain_maintenance())
-                {
-                    Ok(_) => break,
-                    // Retry; a rejection on the final try falls out of the
-                    // loop tolerated (the close joins the background lane).
-                    Err(crate::api::StorageApiError::MaintenanceRejected { .. }) => {}
-                    Err(err) => {
-                        return Err(TestkitError::new(format!("harvest maintenance: {err:?}")));
-                    }
-                }
-            }
+            runtime
+                .enqueue_maintenance(&request)
+                .and_then(|_| runtime.drain_maintenance())
+                .map_err(|err| TestkitError::new(format!("harvest {task:?}: {err:?}")))?;
         }
     }
     runtime

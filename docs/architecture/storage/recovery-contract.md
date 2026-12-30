@@ -318,9 +318,8 @@ over-budget fork's fallback copy, the crash window, children forked before
   - a held reader or the close's reclaim budget, either of which records a
     deferral;
   - a manifest the in-flight publish's record could not remove (its persist
-    ended uncertain), or a publish that outlives the close's 30 s wait for it.
-    The next open removes the manifest, unless a reopen in the same process
-    runs before that publish lands (#3869).
+    ended uncertain). The next open removes it. A clean close joins its
+    workers, so no publish lands after it (DUR-022, #3869).
 
   That settles #3805.
 

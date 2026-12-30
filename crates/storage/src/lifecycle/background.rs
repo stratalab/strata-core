@@ -244,6 +244,19 @@ struct SchedulerInner {
 ///
 /// Tasks are executed by a fixed worker pool. Higher-priority tasks run first;
 /// tasks with the same priority run in FIFO submission order.
+/// How long a shutdown with no deadline waits for running tasks before it
+/// logs that it is still waiting (DUR-022). It goes on waiting after.
+const SHUTDOWN_WAIT_WARN_AFTER: Duration = Duration::from_secs(30);
+
+/// Whether a shutdown wait with no deadline logs its one warning now.
+const fn quiescence_wait_should_warn(
+    already_warned: bool,
+    waited: Duration,
+    warn_after: Duration,
+) -> bool {
+    !already_warned && waited.as_nanos() >= warn_after.as_nanos()
+}
+
 pub(crate) struct BackgroundScheduler {
     inner: Arc<SchedulerInner>,
     workers: ParkingMutex<Vec<JoinHandle<()>>>,
@@ -421,8 +434,14 @@ impl BackgroundScheduler {
         first_shutdown
     }
 
-    fn wait_for_quiescence(&self, timeout: Option<Duration>, active_task_allowance: usize) -> bool {
+    fn wait_for_quiescence(
+        &self,
+        timeout: Option<Duration>,
+        active_task_allowance: usize,
+        warn_after: Duration,
+    ) -> bool {
         let started = Instant::now();
+        let mut warned = false;
         let mut queue = self.inner.queue.lock();
         loop {
             if self.inner.queue_depth.load(AtomicOrdering::Acquire) == 0
@@ -431,7 +450,26 @@ impl BackgroundScheduler {
                 return true;
             }
             let Some(timeout) = timeout else {
-                self.inner.drain_cond.wait(&mut queue);
+                let waited = started.elapsed();
+                if quiescence_wait_should_warn(warned, waited, warn_after) {
+                    warned = true;
+                    tracing::warn!(
+                        waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                        active_tasks = self.inner.active_tasks.load(AtomicOrdering::Acquire),
+                        queued_tasks = self.inner.queue_depth.load(AtomicOrdering::Acquire),
+                        "background shutdown is still waiting for a maintenance task to finish"
+                    );
+                }
+                if warned {
+                    self.inner.drain_cond.wait(&mut queue);
+                } else {
+                    // Rationale: a timed-out wait only re-checks for the warning; each task that
+                    // finishes wakes this wait at once (DUR-006).
+                    let _ = self
+                        .inner
+                        .drain_cond
+                        .wait_for(&mut queue, warn_after.saturating_sub(waited));
+                }
                 continue;
             };
             let elapsed = started.elapsed();
@@ -450,8 +488,13 @@ impl BackgroundScheduler {
     ///
     /// Repeated shutdown calls are allowed. When `timeout` is supplied, worker
     /// threads that do not reach quiescence before the deadline are detached so
-    /// public runtime close/drop paths cannot hang indefinitely.
+    /// a runtime drop cannot hang indefinitely. With no `timeout` the workers
+    /// are always joined, and a wait that passes 30 s logs one warning.
     pub(crate) fn shutdown(&self, timeout: Option<Duration>) {
+        self.shutdown_warning_after(timeout, SHUTDOWN_WAIT_WARN_AFTER);
+    }
+
+    fn shutdown_warning_after(&self, timeout: Option<Duration>, warn_after: Duration) {
         let first_shutdown = self.request_shutdown();
 
         let (current_worker, workers_to_join) = {
@@ -478,7 +521,7 @@ impl BackgroundScheduler {
             drain_ready_tasks_on_current_thread(&self.inner);
         }
         let active_task_allowance = usize::from(current_worker);
-        let quiesced = self.wait_for_quiescence(timeout, active_task_allowance);
+        let quiesced = self.wait_for_quiescence(timeout, active_task_allowance, warn_after);
         let joined_workers = if quiesced {
             let joined_workers = workers_to_join.len();
             for handle in workers_to_join {
@@ -1678,5 +1721,99 @@ mod tests {
         assert_eq!(counter.load(AtomicOrdering::Relaxed), 2);
 
         scheduler.shutdown(None);
+    }
+
+    #[test]
+    fn quiescence_wait_should_warn_truth_table() {
+        let warn_after = Duration::from_secs(30);
+        let just_short = Duration::from_nanos(29_999_999_999);
+        for (already_warned, waited, expected) in [
+            (false, Duration::ZERO, false),
+            (false, just_short, false),
+            (false, warn_after, true),
+            (false, warn_after * 2, true),
+            (true, just_short, false),
+            (true, warn_after, false),
+            (true, warn_after * 2, false),
+        ] {
+            assert_eq!(
+                quiescence_wait_should_warn(already_warned, waited, warn_after),
+                expected,
+                "already_warned={already_warned} waited={waited:?}"
+            );
+        }
+    }
+
+    /// Counts the WARN events on the thread it is the default subscriber of.
+    struct WarnCounter(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for WarnCounter {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// A shutdown with no deadline joins a task that outlasts the warning
+    /// threshold: it logs one warning, however long it goes on waiting, and
+    /// returns only once the task has finished. A task that finishes before
+    /// the threshold logs none.
+    #[test]
+    fn a_shutdown_with_no_deadline_warns_once_and_waits_for_a_slow_task() {
+        for (warn_after, expected_warnings) in
+            [(Duration::from_millis(20), 1), (Duration::from_secs(60), 0)]
+        {
+            let scheduler = BackgroundScheduler::new(1, 4096);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+            let finished = Arc::new(AtomicBool::new(false));
+            let task_finished = Arc::clone(&finished);
+            scheduler
+                .submit(BackgroundTaskPriority::Normal, move || {
+                    started_tx.send(()).expect("signal the task started");
+                    // Rationale: a closed channel also lets the task finish.
+                    let _ = proceed_rx.recv();
+                    task_finished.store(true, AtomicOrdering::Release);
+                })
+                .expect("submit task");
+            started_rx.recv().expect("the task is running");
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                // Rationale: the task stops listening only once it has finished.
+                let _ = proceed_tx.send(());
+            });
+
+            let warnings = Arc::new(AtomicUsize::new(0));
+            tracing::subscriber::with_default(WarnCounter(Arc::clone(&warnings)), || {
+                scheduler.shutdown_warning_after(None, warn_after);
+            });
+            assert!(
+                finished.load(AtomicOrdering::Acquire),
+                "warn_after={warn_after:?}: the shutdown returned before its task finished"
+            );
+            assert_eq!(
+                warnings.load(AtomicOrdering::Relaxed),
+                expected_warnings,
+                "warn_after={warn_after:?}"
+            );
+            releaser.join().expect("releaser thread");
+        }
     }
 }

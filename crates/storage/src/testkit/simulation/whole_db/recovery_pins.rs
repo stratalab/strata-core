@@ -116,8 +116,10 @@ const KNOWN_GAPS: [KnownGap; 6] = [
         class: GapClass::Finding("version.answered_off_timeline[fork_at_version+reopened]"),
         issue: 3818,
     },
-    // `pin_3864_a_clean_close_leaves_a_flush_object_unreferenced`, under the
-    // four profiles that reach it in seeds 0-1999.
+    // #3864, under the four profiles that reached it in seeds 0-1999. Every
+    // known seed's leak came from a flush the close's shutdown ran, which
+    // DUR-022 removed (`test_a_clean_close_runs_no_flush_queued_before_it`);
+    // the mechanism stays reachable from a flush just before the close.
     KnownGap {
         profile: "classic+probes+held",
         class: CLOSE_DRAIN_LEAK,
@@ -575,22 +577,23 @@ fn pin_3818_a_recreated_parent_lends_its_history_to_a_fork_at_version_child() {
     );
 }
 
-/// Gate-7 pin (#3864). A clean close leaves the close drain's flush object of
-/// `default` on disk with no live manifest naming it, so the durable-name
-/// audit's leak side aborts the trajectory at the close. The rows are not
-/// lost: with the leak checks off, the trajectory runs clean to its end.
-/// Reached by the #3857 gate at 2,000 seeds. The fix flips this pin.
+/// The #3864 trajectory: a flush of `default` is queued just before a clean
+/// close. Its manifest publish would fail, because the branch holds a table
+/// with no durable catalog entry, and leave the flushed object on disk with
+/// no manifest naming it. The close's shutdown used to run that flush on the
+/// closing thread, and the durable-name audit's leak side aborted the
+/// trajectory at the close. The close's cancel flag now stops it (DUR-022),
+/// so the trajectory runs clean to its end with every audit on. #3864 stays
+/// open: a flush that fails the same way just before the close still leaves
+/// its object.
 #[test]
-fn pin_3864_a_clean_close_leaves_a_flush_object_unreferenced() {
+fn test_a_clean_close_runs_no_flush_queued_before_it() {
     let dir = tempfile::tempdir().expect("tmp");
-    let Err((abort, _)) = run_whole_db_sim_classified(dir.path(), 1094, 3, 24, profile("pruning"))
-    else {
-        panic!("the trajectory completes");
-    };
-    assert_eq!(
-        abort,
-        Some(SimAbort::NameAudit(NameAuditFinding::LeakedObject))
-    );
+    if let Err((abort, error)) =
+        run_whole_db_sim_classified(dir.path(), 1094, 3, 24, profile("pruning"))
+    {
+        panic!("the trajectory aborts with {abort:?}: {error:?}");
+    }
 }
 
 /// A hand-built sweep table: each (profile, signature, seed) is one hit.

@@ -781,12 +781,12 @@ impl MaintenanceTaskRunner for DurableCloseMaintenanceRunner<'_, '_> {
         match task.kind() {
             MaintenanceTaskKind::Flush => {
                 let request = flush_drain_request_from_maintenance_task(task)?;
-                // #3848: past the close's wait, a detached worker's off-lock persist for this
-                // branch (a flush, compaction or materialization) may still hold its slot. Its
-                // older manifest would land over one published here and drop this flush's
-                // table, which the close checkpoint skips as a durable base. Defer before
-                // changing anything, as a foreground flush does: the close checkpoint carries
-                // the rows, or the WAL stays their record.
+                // #3848: an off-lock persist for this branch (a flush, compaction or
+                // materialization) holding its slot would land its older manifest over one
+                // published here and drop this flush's table, which the close checkpoint skips
+                // as a durable base. The close joins its workers first, so none should (DUR-022);
+                // if one does, defer before changing anything, as a foreground flush does: the
+                // close checkpoint carries the rows, or the WAL stays their record.
                 let Some(_publish_guard) =
                     BranchPublishSlots::try_acquire(&self.publish_slots, request.branch_id())
                 else {

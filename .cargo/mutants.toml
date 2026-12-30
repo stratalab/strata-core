@@ -355,4 +355,12 @@ exclude_re = [
     # stubbing it is unobservable. The seam's behavior is checked by the
     # held-sweep simulator tests (`held_sweeps_reach_a_fork_into_a_staged_id`).
     "replace <impl std::fmt::Debug for HeldTableObjectSweep>::fmt -> std::fmt::Result with Ok\\(Default::default\\(\\)\\)",
+    # The cancel test's clock (`CancellingClock`, `api/runtime/mod.rs`, compiled
+    # only under `test` with `localfs`). It exists for `now()`, which sets the
+    # close's cancel flag once a drain round has started (DUR-022). The other
+    # three `MaintenanceClock` methods only satisfy the trait: the drain round
+    # that clock is handed to never sleeps, advances or schedules, so stubbing
+    # them is unobservable. `now()` stays mutated, and
+    # `test_a_cancelled_drain_round_starts_no_task` kills it.
+    "replace <impl MaintenanceClock for CancellingClock>::(sleep|advance|schedule) with \\(\\)",
 ]

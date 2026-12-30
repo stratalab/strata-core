@@ -986,77 +986,6 @@ fn background_repeated_close_preserves_prior_background_facts() {
 #[cfg(feature = "perf-trace")]
 #[ignore = "L8G: cache has no background/inline maintenance executor or source-shape admission; durable executor/admission coverage is owned by L8H"]
 #[test]
-fn background_close_with_active_task_obeys_shutdown_deadline() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
-
-    let _capture = crate::observability::perf_trace::begin_test_capture();
-    let mut runtime = StorageRuntime::open_cache()
-        .expect("background cache open")
-        .into_runtime();
-    let ready = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    let observed_open = Arc::new(AtomicBool::new(false));
-    assert!(
-        runtime.submit_runtime_state_background_probe_for_test(
-            Arc::clone(&ready),
-            Arc::clone(&release),
-            Arc::clone(&observed_open),
-        ),
-        "background runtime should accept probe"
-    );
-    ready.wait();
-
-    let start = std::time::Instant::now();
-    let close = runtime
-        .close_with_options(
-            StorageCloseOptions::graceful()
-                .with_background_shutdown_timeout(std::time::Duration::from_millis(1)),
-        )
-        .expect("close detaches stuck background worker after deadline");
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(1),
-        "close must not hang behind an active background worker"
-    );
-    assert_eq!(close.state(), StorageRuntimeState::Closed);
-    assert_eq!(
-        close.background_worker_count(),
-        default_background_worker_count()
-    );
-    assert_eq!(close.background_active_tasks(), 1);
-    release.wait();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while crate::observability::perf_trace::snapshot()
-        .lifecycle_background_shutdown_executor_tasks_completed()
-        == 0
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "detached background task completion was not counted after shutdown"
-        );
-        std::thread::yield_now();
-    }
-
-    let perf = crate::observability::perf_trace::snapshot();
-    assert_eq!(perf.lifecycle_background_shutdowns(), 1);
-    assert_eq!(perf.lifecycle_background_shutdown_joined_workers(), 0);
-    assert_eq!(
-        perf.lifecycle_background_shutdown_detached_workers(),
-        default_background_worker_count() as u64
-    );
-    assert_eq!(
-        perf.lifecycle_background_shutdown_executor_tasks_completed(),
-        1
-    );
-    assert!(
-        !observed_open.load(Ordering::Acquire),
-        "detached probe must observe the lifecycle runtime closed after timeout close returns"
-    );
-}
-
-#[cfg(feature = "perf-trace")]
-#[ignore = "L8G: cache has no background/inline maintenance executor or source-shape admission; durable executor/admission coverage is owned by L8H"]
-#[test]
 fn background_close_succeeds_after_pre_shutdown_background_panic() {
     use std::sync::{Arc, Barrier};
 
@@ -1519,19 +1448,20 @@ fn background_block_pressure_wait_has_deadline_when_worker_is_busy() {
     assert!(observed_open.load(Ordering::Acquire));
 }
 
-/// The writer-lock release contract of drop versus close (#2837, #3546).
+/// The writer-lock release contract of drop versus close (#2837, #3546,
+/// DUR-022).
 ///
-/// Dropping a durable runtime bounds background shutdown (the 250 ms close
-/// timeout) and detaches a worker that misses it; the detached worker holds
-/// the runtime, and with it the writer lock, until its task finishes. `close`
-/// releases the writer lock explicitly before it returns, whatever the workers
-/// are doing. A same-process reopen after a DROP must therefore wait for the
-/// release; a reopen after a CLOSE never has to. The worker is parked on a
+/// Dropping a durable runtime bounds background shutdown (250 ms) and detaches
+/// a worker that misses it; the detached worker holds the runtime, and with it
+/// the writer lock, until its task finishes (#3694). A same-process reopen
+/// after a DROP must therefore wait for the release. `close` waits for every
+/// worker to finish, so the worker still finds the runtime open, and the
+/// writer lock is free when the close returns. The worker is parked on a
 /// barrier, so both halves are deterministic.
 #[cfg(feature = "localfs")]
 #[test]
-fn a_detached_worker_holds_the_writer_lock_past_drop_but_not_past_close() {
-    use std::sync::atomic::AtomicBool;
+fn a_parked_worker_holds_the_writer_lock_past_drop_and_close_waits_for_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
@@ -1543,14 +1473,17 @@ fn a_detached_worker_holds_the_writer_lock_past_drop_but_not_past_close() {
         .map(StorageOpenOutcome::into_runtime)
     }
 
-    fn park_a_worker(runtime: &StorageRuntime<'static>) -> Arc<Barrier> {
+    fn park_a_worker(
+        runtime: &StorageRuntime<'static>,
+        observed_open: Arc<AtomicBool>,
+    ) -> Arc<Barrier> {
         let ready = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         assert!(
             runtime.submit_runtime_state_background_probe_for_test(
                 Arc::clone(&ready),
                 Arc::clone(&release),
-                Arc::new(AtomicBool::new(false)),
+                observed_open,
             ),
             "the durable runtime runs a background worker"
         );
@@ -1565,7 +1498,7 @@ fn a_detached_worker_holds_the_writer_lock_past_drop_but_not_past_close() {
     // Drop: the parked worker is detached and still holds the lock.
     let release = {
         let runtime = open(backend).expect("durable open");
-        park_a_worker(&runtime)
+        park_a_worker(&runtime, Arc::new(AtomicBool::new(false)))
     };
     let error = open(backend)
         .map(drop)
@@ -1587,13 +1520,20 @@ fn a_detached_worker_holds_the_writer_lock_past_drop_but_not_past_close() {
         }
     };
 
-    // Close: the same parked worker, but the lock is released on return.
-    let release = park_a_worker(&runtime);
-    runtime
-        .close()
-        .expect("close detaches the parked worker after its deadline");
+    // Close: the same parked worker, let go 500 ms after the close starts.
+    let observed_open = Arc::new(AtomicBool::new(false));
+    let release = park_a_worker(&runtime, Arc::clone(&observed_open));
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        release.wait();
+    });
+    runtime.close().expect("close waits for the parked worker");
+    assert!(
+        observed_open.load(Ordering::Acquire),
+        "the close returned before its worker finished, or the worker found it closed"
+    );
     let reopened = open(backend).expect("close released the writer lock before returning");
-    release.wait();
+    releaser.join().expect("releaser thread");
     drop(reopened);
 }
 

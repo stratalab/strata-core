@@ -35,9 +35,9 @@ use crate::lifecycle::{
     MaintenanceTaskPriority as LifecycleMaintenanceTaskPriority,
     MaintenanceTaskRequest as LifecycleMaintenanceTaskRequest,
     MaintenanceTaskScope as LifecycleMaintenanceTaskScope, ManualMaintenanceClock,
-    ModeLifecyclePolicy, PreparedPublishStep, PublishSlotsWait, RealMaintenanceClock,
-    ReclaimWakeOrigin, RecoveryDegradationClass, RecoveryFaultKind, RecoveryHealth,
-    RecoveryStrictness, StorageBudgetPool, StorageBudgetPressureSeverity, StorageBudgetSnapshot,
+    ModeLifecyclePolicy, PreparedPublishStep, RealMaintenanceClock, ReclaimWakeOrigin,
+    RecoveryDegradationClass, RecoveryFaultKind, RecoveryHealth, RecoveryStrictness,
+    StorageBudgetPool, StorageBudgetPressureSeverity, StorageBudgetSnapshot,
     StorageMode as LifecycleStorageMode, StorageOpenOutcome as LifecycleStorageOpenOutcome,
     StorageOpenPlan, StorageRuntimeBudget, ThreadedMaintenanceExecutor,
 };
@@ -135,9 +135,9 @@ use maintenance::{
     run_next_durable_maintenance, unsupported_maintenance_summary, validate_maintenance_request,
 };
 use open_close::{
-    background_executor_mode, background_shutdown_panic_error, durable_backend_handle_for_open,
-    lifecycle_plan, map_close_reclaim_budget, map_close_summary, map_open_summary,
-    record_background_close_maintenance_facts, with_background_close_facts,
+    background_executor_mode, background_shutdown_panic_error, background_worker_panics,
+    durable_backend_handle_for_open, lifecycle_plan, map_close_reclaim_budget, map_close_summary,
+    map_open_summary, record_background_close_maintenance_facts, with_background_close_facts,
 };
 
 const DEFAULT_DATABASE_ID: [u8; 16] = [0x53; 16];
@@ -148,11 +148,9 @@ const API_PHYSICAL_SPACE: &str = "api";
 const DEFAULT_BACKGROUND_BLOCK_WAIT_SLICE: Duration = Duration::from_millis(250);
 const DEFAULT_BACKGROUND_BLOCK_STALL_DEADLINE: Duration = Duration::from_secs(30);
 const DEFAULT_BACKGROUND_BLOCK_NO_RELIEF_ROUNDS: usize = 4;
+/// How long dropping a runtime waits for its background workers before detaching them (#3694).
+/// A close waits for them with no deadline (DUR-022).
 pub(super) const DEFAULT_BACKGROUND_CLOSE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
-/// #3747: the longest a durable close waits for table-manifest publishes that workers the
-/// background shutdown detached still have in flight. A safety net only: each publish's
-/// release wakes the close.
-const CLOSE_IN_FLIGHT_PUBLISH_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How the in-flight publish of [`StorageRuntime::flush_publish_in_flight_worker_for_test`]
 /// ends (#3747).
@@ -163,6 +161,64 @@ pub(crate) enum InFlightPublishEnd {
     Persist,
     /// Panic with the publish still in flight.
     Panic,
+}
+
+/// The background task [`StorageRuntime::built_worker_for_test`] builds (#3753).
+#[cfg(all(test, feature = "localfs"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ParkedBuild {
+    /// A flush of the default branch.
+    Flush,
+    /// A checkpoint.
+    Checkpoint,
+}
+
+/// Rotates `branch_id`'s active table, starts its flush as a background build, and builds it
+/// with the runtime lock released, as a background worker does.
+#[cfg(all(test, feature = "localfs"))]
+fn build_background_flush_for_test(
+    runtime: &ParkingMutex<LifecycleDurableLocalRuntime<'static, ApiTimestampSource>>,
+    branch_id: BranchId,
+) -> crate::lifecycle::DurableBackgroundMaintenanceBuilt {
+    let pending = {
+        let mut runtime = runtime.lock();
+        runtime
+            .rotate_active_for_branch_for_maintenance(branch_id)
+            .expect("rotate the active table");
+        runtime
+            .enqueue_maintenance(LifecycleMaintenanceTaskRequest::flush(branch_id))
+            .expect("enqueue the flush");
+        match runtime
+            .start_next_background_flush_maintenance()
+            .expect("start the flush")
+        {
+            Some(DurableBackgroundMaintenanceStep::Build(pending)) => pending,
+            _ => panic!("the flush must start as a background build"),
+        }
+    };
+    pending.build().expect("build the flush")
+}
+
+/// Starts a checkpoint as a background build and builds it with the runtime lock released, as
+/// a background worker does.
+#[cfg(all(test, feature = "localfs"))]
+fn build_background_checkpoint_for_test(
+    runtime: &ParkingMutex<LifecycleDurableLocalRuntime<'static, ApiTimestampSource>>,
+) -> crate::lifecycle::DurableBackgroundMaintenanceBuilt {
+    let pending = {
+        let mut runtime = runtime.lock();
+        runtime
+            .enqueue_maintenance(LifecycleMaintenanceTaskRequest::checkpoint())
+            .expect("enqueue the checkpoint");
+        match runtime
+            .start_next_background_checkpoint_maintenance()
+            .expect("start the checkpoint")
+        {
+            Some(DurableBackgroundMaintenanceStep::Build(pending)) => pending,
+            _ => panic!("the checkpoint must start as a background build"),
+        }
+    };
+    pending.build().expect("build the checkpoint")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -242,7 +298,6 @@ impl ReclaimBudget {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageCloseOptions {
-    background_shutdown_timeout: Duration,
     reclaim_budget: ReclaimBudget,
 }
 
@@ -250,22 +305,8 @@ impl StorageCloseOptions {
     #[must_use]
     pub const fn graceful() -> Self {
         Self {
-            background_shutdown_timeout: DEFAULT_BACKGROUND_CLOSE_SHUTDOWN_TIMEOUT,
             reclaim_budget: ReclaimBudget::DEFAULT,
         }
-    }
-
-    /// How long the close waits for background workers before detaching them. A durable
-    /// close then also waits, for at most 30 s, for any table-manifest publish a detached
-    /// worker still has in flight, so the publish records before the close checkpoint
-    /// (normally one fsync; #3747).
-    #[must_use]
-    pub const fn with_background_shutdown_timeout(
-        mut self,
-        background_shutdown_timeout: Duration,
-    ) -> Self {
-        self.background_shutdown_timeout = background_shutdown_timeout;
-        self
     }
 
     /// Bound (or disable) the close-time reclaim drive; `graceful()` uses
@@ -274,10 +315,6 @@ impl StorageCloseOptions {
     pub const fn with_reclaim_budget(mut self, reclaim_budget: ReclaimBudget) -> Self {
         self.reclaim_budget = reclaim_budget;
         self
-    }
-
-    const fn background_shutdown_timeout(self) -> Duration {
-        self.background_shutdown_timeout
     }
 
     const fn reclaim_budget(self) -> ReclaimBudget {
@@ -604,7 +641,7 @@ impl StorageRuntime<'static> {
     }
 
     /// #3747: a worker that holds a flush of the default branch mid-publish, the state a
-    /// worker detached by the close-time background shutdown is in. Run on another thread, it
+    /// background worker is in when the close starts. Run on a background worker, it
     /// builds the flush and claims the branch's publish slot under the runtime lock, then
     /// signals `held`. What `proceed` sends decides the rest: persist the table manifest
     /// with the lock released and record it under the lock, returning whether that record
@@ -635,25 +672,7 @@ impl StorageRuntime<'static> {
         };
         let runtime = slot.runtime_handle();
         Some(Box::new(move || {
-            let pending = {
-                let mut runtime = runtime.lock();
-                runtime
-                    .rotate_active_for_branch_for_maintenance(branch_id)
-                    .expect("rotate the active table");
-                runtime
-                    .enqueue_maintenance(LifecycleMaintenanceTaskRequest::flush(branch_id))
-                    .expect("enqueue the flush");
-                match runtime
-                    .start_next_background_flush_maintenance()
-                    .expect("start the flush")
-                {
-                    Some(crate::lifecycle::DurableBackgroundMaintenanceStep::Build(pending)) => {
-                        pending
-                    }
-                    _ => panic!("the flush must start as a background build"),
-                }
-            };
-            let built = pending.build().expect("build the flush");
+            let built = build_background_flush_for_test(&runtime, branch_id);
             let step = runtime
                 .lock()
                 .begin_publish_phase(built)
@@ -676,6 +695,84 @@ impl StorageRuntime<'static> {
                 .finish_publish_phase(prepared, write_result)
                 .is_ok()
         }))
+    }
+
+    /// #3753: a worker that has built a background task and not yet begun its publish, the
+    /// state of a background worker the close finds mid-build. It builds
+    /// the task and signals `held`. Once `proceed` fires it publishes what it built, as a
+    /// background worker does; a refused or deferred publish ends there.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn built_worker_for_test(
+        &self,
+        task: ParkedBuild,
+        held: std::sync::mpsc::Sender<()>,
+        proceed: std::sync::mpsc::Receiver<()>,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        let StorageRuntimeInner::DurableOwned(slot) = &self.inner else {
+            return None;
+        };
+        let runtime = slot.runtime_handle();
+        let branch_id = Self::default_branch_id_for_test();
+        Some(Box::new(move || {
+            let built = match task {
+                ParkedBuild::Flush => build_background_flush_for_test(&runtime, branch_id),
+                ParkedBuild::Checkpoint => build_background_checkpoint_for_test(&runtime),
+            };
+            held.send(()).expect("signal the task is built");
+            proceed.recv().expect("wait for the signal to publish");
+            let step = runtime.lock().begin_publish_phase(built);
+            if let Ok(PreparedPublishStep::OffLock(prepared)) = step {
+                let (prepared, write_result) = prepared.persist_off_lock();
+                // Rationale: the tests judge the publish by the files it leaves, not by what
+                // the worker reports.
+                let _ = runtime.lock().finish_publish_phase(prepared, write_result);
+            }
+        }))
+    }
+
+    /// Runs `work` as a task on one of the runtime's background workers, so the close joins it
+    /// as it joins maintenance (DUR-022). Returns whether a worker accepted it.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn run_on_background_worker_for_test(&self, work: Box<dyn FnOnce() + Send>) -> bool {
+        let StorageRuntimeInner::DurableOwned(slot) = &self.inner else {
+            return false;
+        };
+        slot.submit_background(BackgroundTaskPriority::High, move |_runtime| work())
+            .is_ok()
+    }
+
+    /// Runs one durable background drain round on the calling thread, as a worker runs it when
+    /// woken by `origin`, with the close's cancel flag set as `cancel` says. Returns how many
+    /// tasks it completed.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn run_durable_drain_round_for_test(
+        &self,
+        cancel: DrainCancel,
+        origin: ReclaimWakeOrigin,
+    ) -> Option<usize> {
+        let StorageRuntimeInner::DurableOwned(slot) = &self.inner else {
+            return None;
+        };
+        let close_requested = Arc::new(std::sync::atomic::AtomicBool::new(
+            cancel == DrainCancel::BeforeTheRound,
+        ));
+        let clock: Arc<dyn MaintenanceClock> = Arc::new(CancellingClock {
+            inner: RealMaintenanceClock::new(),
+            close_requested: (cancel == DrainCancel::OnceTheRoundStarts)
+                .then(|| Arc::clone(&close_requested)),
+        });
+        let round = maintenance::drain_durable_background_round(
+            &slot.runtime_handle(),
+            &std::sync::atomic::AtomicUsize::new(0),
+            &close_requested,
+            background::BackgroundDrainLimits {
+                max_tasks: 64,
+                max_runtime: Duration::from_secs(30),
+            },
+            &clock,
+            origin,
+        );
+        Some(round.tasks_completed)
     }
 
     #[cfg(test)]
@@ -973,6 +1070,11 @@ impl<'a> StorageRuntime<'a> {
 
     /// Closes the runtime using the supplied close policy.
     ///
+    /// The close first stops the background workers and waits for them to finish, with no
+    /// deadline: a task already running goes on through its publish, and none starts after.
+    /// When the close returns, no runtime thread touches the directory and the writer lock is
+    /// free (DUR-022).
+    ///
     /// If a background worker panic is discovered during shutdown, this method
     /// returns that error and leaves the runtime open so callers can inspect the
     /// failure and retry close. Dropping the runtime after such an error only
@@ -982,11 +1084,14 @@ impl<'a> StorageRuntime<'a> {
         &mut self,
         options: StorageCloseOptions,
     ) -> StorageApiResult<StorageCloseSummary> {
-        let background_shutdown_timeout = Some(options.background_shutdown_timeout());
         match &mut self.inner {
             StorageRuntimeInner::Cache(runtime) => {
-                let background_shutdown = runtime.shutdown_background(background_shutdown_timeout);
-                if let Some(error) = background_shutdown_panic_error(background_shutdown.as_ref()) {
+                let panics_before_close = background_worker_panics(runtime.background_stats());
+                let background_shutdown = runtime.shutdown_background(None);
+                if let Some(error) = background_shutdown_panic_error(
+                    background_shutdown.as_ref(),
+                    panics_before_close,
+                ) {
                     return Err(error);
                 }
                 let mut runtime = runtime.lock();
@@ -1009,37 +1114,18 @@ impl<'a> StorageRuntime<'a> {
                 Ok(summary)
             }
             StorageRuntimeInner::DurableOwned(runtime) => {
-                // #3747: the publish slots the close waits on below, and a panic mark taken
-                // before the shutdown, so a slot holder that panics from here on fails the close.
-                let publish_slots = runtime.lock().branch_publish_slots();
-                let publish_panics = publish_slots.panic_mark();
-                let background_shutdown = runtime.shutdown_background(background_shutdown_timeout);
-                if let Some(error) = background_shutdown_panic_error(background_shutdown.as_ref()) {
+                // DUR-022: every worker has finished once this returns, so no publish is in
+                // flight and none can start: each one recorded before the close checkpoint. A
+                // worker that panics from here on fails the close and leaves the runtime open.
+                let panics_before_close = background_worker_panics(runtime.background_stats());
+                let background_shutdown = runtime.shutdown_background(None);
+                if let Some(error) = background_shutdown_panic_error(
+                    background_shutdown.as_ref(),
+                    panics_before_close,
+                ) {
                     return Err(error);
                 }
-                // A worker the shutdown detached may still be persisting a table manifest
-                // off-lock, holding its branch's publish slot, or may claim a slot under the
-                // runtime lock once its build is done. Take the lock only at a moment no slot is
-                // held: each publish records first, and none can start while the close holds
-                // the lock. Otherwise the close checkpoint copies that branch's rows as volatile
-                // and may be refused.
-                let (mut runtime, publishes) = publish_slots.lock_once_released(
-                    publish_panics,
-                    CLOSE_IN_FLIGHT_PUBLISH_DEADLINE,
-                    || runtime.lock(),
-                );
-                match publishes {
-                    // A slot holder that panicked fails the close, as a panic the shutdown finds
-                    // does, and leaves the runtime open.
-                    PublishSlotsWait::Panicked => {
-                        return Err(map_lifecycle_error(LifecycleError::MaintenanceTaskFailed {
-                            reason: "table-manifest publish panicked during close",
-                        }));
-                    }
-                    // The deadline is a safety net only (DUR-006). Past it the close goes ahead
-                    // as before #3747, and the WAL stays the durable record.
-                    PublishSlotsWait::Released | PublishSlotsWait::TimedOut => {}
-                }
+                let mut runtime = runtime.lock();
                 let maintenance_before_close = runtime.maintenance_status().stats();
                 let close = runtime
                     .close_with_reclaim_budget(map_close_reclaim_budget(options.reclaim_budget()))
@@ -4486,5 +4572,45 @@ mod write_throttle_tests {
             write_throttle_delay_millis(1000, LifecycleWriteThrottlePolicy::disabled()),
             0
         );
+    }
+}
+
+/// When [`StorageRuntime::run_durable_drain_round_for_test`] sets the close's cancel flag.
+#[cfg(all(test, feature = "localfs"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DrainCancel {
+    Never,
+    BeforeTheRound,
+    /// The first time the round reads its clock, which it does once it has started.
+    OnceTheRoundStarts,
+}
+
+/// A real clock that sets the close's cancel flag the first time it is read.
+#[cfg(all(test, feature = "localfs"))]
+#[derive(Debug)]
+struct CancellingClock {
+    inner: RealMaintenanceClock,
+    close_requested: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[cfg(all(test, feature = "localfs"))]
+impl MaintenanceClock for CancellingClock {
+    fn now(&self) -> MaintenanceInstant {
+        if let Some(flag) = &self.close_requested {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.inner.now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.inner.sleep(duration);
+    }
+
+    fn advance(&self, duration: Duration) {
+        self.inner.advance(duration);
+    }
+
+    fn schedule(&self, delay: Duration, on_fire: Box<dyn FnOnce() + Send + 'static>) {
+        self.inner.schedule(delay, on_fire);
     }
 }

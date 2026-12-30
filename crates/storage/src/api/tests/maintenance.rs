@@ -4525,6 +4525,18 @@ fn api_close_reclaim_truncates_the_wal_behind_the_close_checkpoint() {
 /// ordinary text on the default branch, 32 rows per commit.
 #[cfg(feature = "localfs")]
 fn commit_text_rows(runtime: &mut StorageRuntime<'_>, rows: usize, value_len: usize) {
+    commit_named_text_rows(runtime, "row", rows, value_len);
+}
+
+/// [`commit_text_rows`] with keys `<name>-<index>`, so two sessions write rows
+/// a reader can tell apart.
+#[cfg(feature = "localfs")]
+fn commit_named_text_rows(
+    runtime: &mut StorageRuntime<'_>,
+    name: &str,
+    rows: usize,
+    value_len: usize,
+) {
     let words = [
         "branch", "commit", "table", "reclaim", "snapshot", "session", "agent", "tool",
     ];
@@ -4542,7 +4554,7 @@ fn commit_text_rows(runtime: &mut StorageRuntime<'_>, rows: usize, value_len: us
                 text.truncate(value_len);
                 CommitMutation::Put {
                     storage_space: engine_space(),
-                    key: api_key(format!("row-{i:06}").as_bytes()),
+                    key: api_key(format!("{name}-{i:06}").as_bytes()),
                     value: StorageValue::new(text.into_bytes()),
                     ttl: None,
                 }
@@ -4608,32 +4620,35 @@ fn api_close_flushes_a_large_delta_into_tables_before_its_checkpoint() {
 }
 
 /// #3747: a clean close waits for a table-manifest publish still persisting
-/// off-lock. That is what the 250 ms background shutdown leaves when it
-/// detaches a worker mid-fsync. The publish then records before the close
-/// checkpoint, which carries the flushed table as a durable base instead of
-/// copying its rows. Before the fix the close took the runtime lock at once:
-/// the branch's publish slot was busy, so the checkpoint copied all 256 KiB of
-/// flushed rows into the snapshot (on CI, under a 1 MiB artifact budget, it
-/// was refused and the WAL stayed).
+/// off-lock on a background worker, because it joins the worker (DUR-022).
+/// The publish then records before the close checkpoint, which carries the
+/// flushed table as a durable base instead of copying its rows. A close that
+/// took the runtime lock while the branch's publish slot was busy would copy
+/// all 256 KiB of flushed rows into the snapshot (on CI, under a 1 MiB
+/// artifact budget, it was refused and the WAL stayed).
 #[cfg(feature = "localfs")]
 #[test]
 fn api_close_waits_for_an_in_flight_manifest_publish_before_its_checkpoint() {
     let root = temp_dir_for_api_test("maintenance-close-waits-for-in-flight-publish");
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
-    let inline = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
-        .with_maintenance_scheduling_policy(
-            StorageMaintenanceSchedulingPolicy::DeterministicInline,
-        );
-    let mut runtime = StorageRuntime::open_with_backend(inline, backend)
+    // The default policy: only it runs maintenance on background worker threads.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
         .expect("open durable runtime")
         .into_runtime();
     commit_text_rows(&mut runtime, 256, 1024);
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(
-        runtime
-            .flush_publish_in_flight_worker_for_test(held_tx, proceed_rx)
-            .expect("a durable runtime"),
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = runtime
+        .flush_publish_in_flight_worker_for_test(held_tx, proceed_rx)
+        .expect("a durable runtime");
+    assert!(
+        runtime.run_on_background_worker_for_test(Box::new(move || {
+            // Rationale: the test stops listening only once it has failed.
+            let _ = done_tx.send(worker());
+        })),
+        "a background worker takes the flush"
     );
     held_rx
         .recv()
@@ -4647,21 +4662,17 @@ fn api_close_waits_for_an_in_flight_manifest_publish_before_its_checkpoint() {
             .expect("the worker waits to persist");
     });
 
-    let started = std::time::Instant::now();
     runtime.close().expect("close");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "the publish's release wakes the close; it does not sleep out its 30 s safety net"
+    assert_eq!(
+        done_rx.try_recv(),
+        Ok(true),
+        "the in-flight publish recorded before the close returned"
     );
     let snapshot = snapshot_bytes_on_disk(&root);
     assert!(
         snapshot < 64 * 1024,
         "the close checkpoint carries the published table as a durable base, \
          not its 256 KiB of rows: {snapshot} bytes"
-    );
-    assert!(
-        worker.join().expect("worker thread"),
-        "the in-flight publish records before the close takes the runtime lock"
     );
     releaser.join().expect("releaser thread");
     let reopened = reopen_and_drain(backend);
@@ -4673,35 +4684,40 @@ fn api_close_waits_for_an_in_flight_manifest_publish_before_its_checkpoint() {
 }
 
 /// #3747: a publish that panics while the close waits for it fails the close,
-/// as a worker panic the background shutdown finds does, and leaves the runtime
-/// open. Without that the close would checkpoint whatever state the panic left
-/// and report success. A second close then completes, and the committed rows
-/// survive.
+/// as any background worker that panics once the close has started does, and
+/// leaves the runtime open. Without that the close would checkpoint whatever
+/// state the panic left and report success. The publish is in flight on a
+/// background worker and panics once the close has requested the shutdown. A
+/// second close then completes, and the committed rows survive.
 #[cfg(feature = "localfs")]
 #[test]
 fn api_close_reports_a_panic_in_the_publish_it_waits_for() {
     let root = temp_dir_for_api_test("maintenance-close-reports-in-flight-publish-panic");
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
-    let inline = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
-        .with_maintenance_scheduling_policy(
-            StorageMaintenanceSchedulingPolicy::DeterministicInline,
-        );
-    let mut runtime = StorageRuntime::open_with_backend(inline, backend)
+    // The default policy: only it runs maintenance on background worker threads.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
         .expect("open durable runtime")
         .into_runtime();
     commit_text_rows(&mut runtime, 256, 1024);
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(
-        runtime
-            .flush_publish_in_flight_worker_for_test(held_tx, proceed_rx)
-            .expect("a durable runtime"),
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = runtime
+        .flush_publish_in_flight_worker_for_test(held_tx, proceed_rx)
+        .expect("a durable runtime");
+    assert!(
+        runtime.run_on_background_worker_for_test(Box::new(move || {
+            // Rationale: the test stops listening only once it has failed.
+            let _ = done_tx.send(worker());
+        })),
+        "a background worker takes the flush"
     );
     held_rx
         .recv()
         .expect("the flush publish is in flight off-lock");
-    // The close takes its panic mark before it requests the background
-    // shutdown, so a panic sent once the request is seen lands after the mark.
+    // The close reads the workers' panic count before it requests the
+    // shutdown, so a panic sent once the request is seen lands after it.
     let shutdown_requested = runtime
         .background_shutdown_requested_flag_for_test()
         .expect("a durable runtime has a background controller");
@@ -4724,7 +4740,7 @@ fn api_close_reports_a_panic_in_the_publish_it_waits_for() {
         .expect_err("a publish panic during the close's wait fails the close");
     assert_eq!(error.class(), StorageApiErrorClass::FailedPrecondition);
     assert_eq!(error.code(), "failed_precondition.storage_api.maintenance");
-    assert!(worker.join().is_err(), "the in-flight publish panicked");
+    assert!(done_rx.recv().is_err(), "the in-flight publish panicked");
     releaser.join().expect("releaser thread");
 
     runtime
@@ -4736,6 +4752,415 @@ fn api_close_reports_a_panic_in_the_publish_it_waits_for() {
         Some(1024),
         "the committed rows survive the panicked publish"
     );
+}
+
+/// A background worker that panics after the close has started fails the
+/// close, whether or not it holds a publish slot, and leaves the runtime open
+/// (DUR-022). The task holds no slot and panics 400 ms after the close
+/// requests the shutdown: past the 250 ms after which the close used to
+/// detach a worker and miss its panic. A second close then completes.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_worker_panic_after_the_close_starts_fails_the_close() {
+    use std::time::{Duration, Instant};
+
+    let root = temp_dir_for_api_test("maintenance-close-reports-a-late-worker-panic");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
+    // The default policy: only it runs maintenance on background worker threads.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
+        .expect("open durable runtime")
+        .into_runtime();
+    let shutdown_requested = runtime
+        .background_shutdown_requested_flag_for_test()
+        .expect("a durable runtime has a background controller");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    assert!(
+        runtime.run_on_background_worker_for_test(Box::new(move || {
+            started_tx.send(()).expect("signal the task started");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !shutdown_requested.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "close did not request the background shutdown"
+                );
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            // `resume_unwind` skips the panic hook, which keeps the test output quiet.
+            std::panic::resume_unwind(Box::new("a worker panicked after the close started"));
+        })),
+        "a background worker takes the task"
+    );
+    started_rx.recv().expect("the task is running");
+
+    let error = runtime
+        .close()
+        .expect_err("a worker panic after the close starts fails the close");
+    assert_eq!(error.class(), StorageApiErrorClass::FailedPrecondition);
+    assert_eq!(error.code(), "failed_precondition.storage_api.maintenance");
+    runtime
+        .close()
+        .expect("the runtime stayed open, and a second close completes");
+}
+
+/// Direction control for the test above: a worker panic recorded before the
+/// close starts does not fail the close. The close compares the panic count
+/// against the count it read before it requested the shutdown, so only a
+/// later panic fails it (DUR-022).
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_worker_panic_before_the_close_does_not_fail_it() {
+    use std::time::{Duration, Instant};
+
+    let root = temp_dir_for_api_test("maintenance-close-ignores-an-earlier-worker-panic");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
+    // The default policy: only it runs maintenance on background worker threads.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
+        .expect("open durable runtime")
+        .into_runtime();
+    assert!(
+        runtime.run_on_background_worker_for_test(Box::new(|| {
+            // `resume_unwind` skips the panic hook, which keeps the test output quiet.
+            std::panic::resume_unwind(Box::new("a worker panicked before the close"));
+        })),
+        "a background worker takes the task"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stats = runtime
+            .wait_background_idle_until_for_test(Duration::from_millis(250))
+            .expect("a durable runtime has background stats");
+        if stats.worker_panics == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker panic was never recorded"
+        );
+    }
+
+    let summary = runtime
+        .close()
+        .expect("a worker panic before the close starts does not fail it");
+    assert_eq!(summary.state(), StorageRuntimeState::Closed);
+}
+
+/// Every file under `root` with its bytes, keyed by its path below `root`.
+#[cfg(feature = "localfs")]
+fn directory_contents(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn walk(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(dir).expect("read a directory").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, files);
+            } else {
+                let bytes = std::fs::read(&path).expect("read a file");
+                let relative = path.strip_prefix(root).expect("a path under the root");
+                files.insert(relative.to_path_buf(), bytes);
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    walk(root, root, &mut files);
+    files
+}
+
+/// The paths added, removed or rewritten between two [`directory_contents`].
+#[cfg(feature = "localfs")]
+fn changed_paths(
+    before: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    after: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+) -> Vec<std::path::PathBuf> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// #3753: a background task still building when the close starts publishes
+/// nothing once the close has returned. Rows are committed before and after the
+/// build starts. The worker is parked between its build and its publish. It is
+/// let go when the close returns, or after 250 ms if the close is still waiting
+/// for it, as the close does (DUR-022). No file in the directory changes after
+/// the close returns, and every committed row reads back.
+#[cfg(feature = "localfs")]
+fn assert_a_build_that_outlasts_the_close_publishes_nothing(
+    build: crate::api::runtime::ParkedBuild,
+) {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let root = temp_dir_for_api_test("maintenance-build-outlasts-close");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    // The default policy: only it runs maintenance on background worker threads.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
+        .expect("open durable runtime")
+        .into_runtime();
+    commit_named_text_rows(&mut runtime, "before", 256, 1024);
+
+    let (held_tx, held_rx) = channel();
+    let (proceed_tx, proceed_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let worker = runtime
+        .built_worker_for_test(build, held_tx, proceed_rx)
+        .expect("a durable runtime");
+    assert!(
+        runtime.run_on_background_worker_for_test(Box::new(move || {
+            worker();
+            // Rationale: the test stops listening only once it has failed.
+            let _ = done_tx.send(());
+        })),
+        "a background worker takes the task"
+    );
+    held_rx
+        .recv()
+        .expect("the task is built and not yet published");
+    commit_named_text_rows(&mut runtime, "after", 32, 1024);
+    let (returned_tx, returned_rx) = channel::<()>();
+    let releaser = std::thread::spawn(move || {
+        // Rationale: a timeout means the close is waiting for the worker; let it go.
+        let _ = returned_rx.recv_timeout(Duration::from_millis(250));
+        // Rationale: the worker stops listening only once it has failed.
+        let _ = proceed_tx.send(());
+    });
+
+    runtime.close().expect("close");
+    let at_close = directory_contents(&root);
+    // Rationale: the releaser has already let the worker go if it timed out.
+    let _ = returned_tx.send(());
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the worker finishes");
+    releaser.join().expect("releaser thread");
+    let changed = changed_paths(&at_close, &directory_contents(&root));
+    assert!(
+        changed.is_empty(),
+        "files changed after the close returned: {changed:?}"
+    );
+
+    let reopened = reopen_and_drain(backend);
+    for key in [b"before-000255".as_slice(), b"after-000031".as_slice()] {
+        assert_eq!(
+            read_value(&reopened, key).map(|value| value.len()),
+            Some(1024),
+            "{} reads back",
+            String::from_utf8_lossy(key)
+        );
+    }
+}
+
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_flush_that_outlasts_the_close_publishes_nothing_after_it_returns() {
+    assert_a_build_that_outlasts_the_close_publishes_nothing(
+        crate::api::runtime::ParkedBuild::Flush,
+    );
+}
+
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_checkpoint_that_outlasts_the_close_publishes_nothing_after_it_returns() {
+    assert_a_build_that_outlasts_the_close_publishes_nothing(
+        crate::api::runtime::ParkedBuild::Checkpoint,
+    );
+}
+
+/// #3869: a table-manifest persist in flight at close never lands over the next
+/// session's manifest. The persist is parked in flight on a background worker
+/// and let go 500 ms after the close starts. The close returns only once the
+/// persist has finished (DUR-022). The same process then reopens the path,
+/// writes more rows and closes, which flushes those rows into a table,
+/// publishes its manifest, checkpoints over the table and truncates the WAL. A
+/// third session reads every row of both sessions.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_persist_in_flight_at_close_never_lands_over_the_next_session() {
+    use std::sync::mpsc::{channel, TryRecvError};
+    use std::time::Duration;
+
+    let root = temp_dir_for_api_test("maintenance-persist-outlasts-close");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
+    // The default policy: only it runs maintenance on background worker threads.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    let open = || {
+        StorageRuntime::open_with_backend(options, backend)
+            .expect("open durable runtime")
+            .into_runtime()
+    };
+    let mut first = open();
+    commit_named_text_rows(&mut first, "first", 256, 1024);
+
+    let (held_tx, held_rx) = channel();
+    let (proceed_tx, proceed_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let worker = first
+        .flush_publish_in_flight_worker_for_test(held_tx, proceed_rx)
+        .expect("a durable runtime");
+    assert!(
+        first.run_on_background_worker_for_test(Box::new(move || {
+            // Rationale: the test stops listening only once it has failed.
+            let _ = done_tx.send(worker());
+        })),
+        "a background worker takes the flush"
+    );
+    held_rx.recv().expect("the persist is in flight off-lock");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        // Rationale: the worker stops listening only once it has failed.
+        let _ = proceed_tx.send(crate::api::runtime::InFlightPublishEnd::Persist);
+    });
+
+    first.close().expect("first close");
+    assert!(
+        !matches!(done_rx.try_recv(), Err(TryRecvError::Empty)),
+        "the first close returned while its persist was still in flight"
+    );
+    releaser.join().expect("releaser thread");
+    let mut second = open();
+    commit_named_text_rows(&mut second, "second", 256, 1024);
+    second.close().expect("second close");
+
+    let third = reopen_and_drain(backend);
+    for key in [b"first-000255".as_slice(), b"second-000255".as_slice()] {
+        assert_eq!(
+            read_value(&third, key).map(|value| value.len()),
+            Some(1024),
+            "{} reads back",
+            String::from_utf8_lossy(key)
+        );
+    }
+}
+
+/// DUR-022: a clean close returns only once every background worker has
+/// finished. A task is parked on a real background worker and let go 1 s after
+/// the close starts, well past the 250 ms the close used to wait before
+/// detaching it. The task has finished by the time the close returns.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_close_returns_only_after_its_background_workers_finish() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc::channel, Arc};
+    use std::time::Duration;
+
+    let root = temp_dir_for_api_test("maintenance-close-joins-workers");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
+    // The default policy: only it runs maintenance on background worker threads.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
+        .expect("open durable runtime")
+        .into_runtime();
+    let (started_tx, started_rx) = channel();
+    let (proceed_tx, proceed_rx) = channel::<()>();
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker_finished = Arc::clone(&finished);
+    assert!(
+        runtime.run_on_background_worker_for_test(Box::new(move || {
+            // Rationale: the test stops listening only once it has failed.
+            let _ = started_tx.send(());
+            // Rationale: a closed channel also lets the task finish.
+            let _ = proceed_rx.recv();
+            worker_finished.store(true, Ordering::Release);
+        })),
+        "a background worker takes the task"
+    );
+    started_rx.recv().expect("the task is running");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        // Rationale: the task stops listening only once it has finished.
+        let _ = proceed_tx.send(());
+    });
+
+    runtime.close().expect("close");
+    assert!(
+        finished.load(Ordering::Acquire),
+        "close returned while a background worker was still running"
+    );
+    releaser.join().expect("releaser thread");
+}
+
+/// The close's cancel flag stops a drain round before it starts a task. A
+/// flag set before the round makes it do nothing at all, not even record its
+/// idle wake; a flag set once the round has started stops it before its first
+/// task. Either way the queued task stays queued, and the same round without
+/// the flag runs it.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_cancelled_drain_round_starts_no_task() {
+    use crate::api::runtime::DrainCancel;
+    use crate::lifecycle::ReclaimWakeOrigin;
+
+    let root = temp_dir_for_api_test("maintenance-cancelled-drain-round");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
+    // Enqueue-only: no worker runs the queued task, so only the rounds below can.
+    let options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+        .with_maintenance_scheduling_policy(StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
+        .expect("open durable runtime")
+        .into_runtime();
+    commit_text_rows(&mut runtime, 32, 1024);
+    runtime
+        .enqueue_lifecycle_maintenance_for_test(
+            crate::lifecycle::MaintenanceTaskRequest::checkpoint(),
+        )
+        .expect("enqueue a checkpoint");
+    let pending = |runtime: &StorageRuntime<'_>| {
+        runtime
+            .maintenance_status()
+            .expect("maintenance status")
+            .pending_tasks()
+    };
+    let idle_wakes = |runtime: &StorageRuntime<'_>| {
+        runtime
+            .reclaim_ledger_for_test()
+            .expect("a durable runtime")
+            .idle_wakes()
+    };
+    let queued = pending(&runtime);
+    assert!(queued > 0, "a task is queued");
+    let wakes = idle_wakes(&runtime);
+
+    assert_eq!(
+        runtime
+            .run_durable_drain_round_for_test(DrainCancel::BeforeTheRound, ReclaimWakeOrigin::Idle),
+        Some(0),
+        "a round cancelled before it starts completes no task"
+    );
+    assert_eq!(
+        idle_wakes(&runtime),
+        wakes,
+        "a round cancelled before it starts records no wake"
+    );
+    assert_eq!(pending(&runtime), queued, "the queued task stays queued");
+    assert_eq!(
+        runtime.run_durable_drain_round_for_test(
+            DrainCancel::OnceTheRoundStarts,
+            ReclaimWakeOrigin::Ordinary
+        ),
+        Some(0),
+        "a round cancelled once it starts completes no task"
+    );
+    assert_eq!(pending(&runtime), queued, "the queued task stays queued");
+    assert!(
+        runtime
+            .run_durable_drain_round_for_test(DrainCancel::Never, ReclaimWakeOrigin::Ordinary)
+            .expect("a durable runtime")
+            > 0,
+        "the same round without the flag runs the task"
+    );
+    runtime.close().expect("close");
 }
 
 /// #3625 direction control: a small delta stays in the close snapshot — no

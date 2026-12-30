@@ -2745,21 +2745,12 @@ never from `manifest().load_*` directly.
   re-arms it (`ViewReleaseSignal`, #3645), so a reader released after the quiet
   period's wake still gets its debt reclaimed without another write; the waker
   only schedules the debounced wake, never a drain inline.
-- **Clean close**: the workers stop. The 250 ms shutdown can detach a worker
-  still persisting a table manifest (it holds its branch's publish slot), or
-  one still building (it claims a slot under the runtime lock when the build
-  is done). Either needs the runtime lock to record its manifest, so the close
-  takes that lock only at a moment no slot is held (#3747,
-  `BranchPublishSlots::lock_once_released`). It waits for the held slots, checks
-  again under the lock, and waits again if a publish claimed a slot meanwhile.
-  A claim needs the runtime lock, so no publish starts while the close holds
-  it; a build that finishes later waits on the lock and publishes after the
-  close returns (open gap, #3753). Each release wakes the wait, and its 30 s
-  deadline is only a safety net (DUR-006). A slot holder that panics after the
-  close starts (it marks the count before the shutdown) fails the close
-  (`failed_precondition.storage_api.maintenance`), as a worker panic the
-  shutdown finds does, and leaves the runtime open; a second close goes ahead.
-  A detached panic that releases no slot is not reported (#3754).
+- **Clean close**: the close stops the background workers and joins them,
+  with no deadline (DUR-022). A task already running goes on through its
+  publish, and none starts after, so every publish has recorded before the
+  close takes the runtime lock. A worker that panics after the close starts
+  fails the close (`failed_precondition.storage_api.maintenance`) and leaves
+  the runtime open; a second close goes ahead.
   Then a bounded reclaim drive runs mark,
   sweep and purge (`ReclaimBudget`, default 500 ms; reclaim-kind tasks are
   drain-before-close via `close_policy_for_kind`). Next, any branch whose
@@ -2768,10 +2759,7 @@ never from `manifest().load_*` directly.
   — a background flush whose publish deferred on a busy slot, then was
   canceled at close — has its table manifest published under the per-branch
   slot, so the checkpoint skips that table's rows instead of copying them
-  (#3741). A slot still held here (only a publish that outlasted the safety
-  net) is skipped; that
-  table's rows are copied as volatile (DUR-010), and a copy the artifact
-  budget refuses leaves the WAL for the next open. Then one
+  (#3741). The workers are joined by then, so no slot is held. Then one
   checkpoint covers every branch, truncates the WAL behind it and prunes the
   snapshot it superseded. A checkpoint that still defers on the delta cap
   (DUR-017) flushes every branch holding a row and retries exactly once with
@@ -2807,11 +2795,7 @@ every reclaim pass reports what it freed (#3622).
 `close_publishes_no_table_manifest_when_every_table_is_confirmed`
 (`crates/storage/src/lifecycle/tests/close_checkpoint.rs`),
 `api_close_waits_for_an_in_flight_manifest_publish_before_its_checkpoint`,
-`api_close_reports_a_panic_in_the_publish_it_waits_for`, with the slot wait's
-own tests (`close_wait_outcome_truth_table` among them,
-`crates/storage/src/lifecycle/durable/publish_slots.rs`) and its loom model
-`publish_slots_loom_close_locks_only_while_no_publish_is_in_flight`
-(`crates/storage/src/lifecycle/durable/publish_slots/publish_slots_loom.rs`),
+`api_close_reports_a_panic_in_the_publish_it_waits_for` (with DUR-022's tests),
 `api_read_only_reopen_reclaims_deterministically`,
 `api_open_reclaims_nothing_inline_without_a_worker`,
 `api_reopen_reconciles_snapshots_to_the_attested_id`,
@@ -2834,10 +2818,10 @@ whole-database simulation's footprint audits and their sabotage twins
 the per-PR footprint ratchet (`crates/engine/tests/storage_footprint_ratchet.rs`: per
 primitive, clean at every reopen and under a named total/logical ceiling). A regression
 of any reclaim family must fail the ratchet or the simulation, never only a unit test.
-The close's slot wait (#3747) relies on two rules. Every publish-slot claim happens
-under the runtime lock, which is what lets slots found free under that lock stay free
-for the whole close. And every holder except the off-lock manifest persist releases
-its slot within the same lock hold. A third rule (#3836, NAME-005) keeps manifests from
+The publish slots (#3747) rely on two rules. Every publish-slot claim happens under
+the runtime lock, so a slot seen held from outside it is always an off-lock persist in
+flight. And every holder except the off-lock manifest persist releases its slot within
+the same lock hold. A third rule (#3836, NAME-005) keeps manifests from
 overwriting each other: every writer or remover of a branch's table manifest holds
 that branch's slot. The off-lock persist writes by branch id, so an unslotted writer
 can land under it, or the persist over it.
@@ -2851,10 +2835,8 @@ can land under it, or the persist over it.
 - A delete holds the slot for its manifest removal (#3834), and a source delete holds
   each child's slot for that child's publish (#3835).
 - The close drain's flush claims its branch's slot before it changes anything, and
-  defers while the slot is busy, as a foreground flush does (#3848). Past the close's
-  wait for held slots, a detached worker's persist for the branch (a flush, compaction
-  or materialization) may still be writing an older manifest. The close checkpoint then
-  carries the rows, or the WAL stays their record.
+  defers while the slot is busy, as a foreground flush does (#3848). The close has
+  joined every worker before its drain runs, so the slot is free then (DUR-022).
 - Exceptions:
   - The open's removal of dead manifests (`remove_dead_table_manifests`) is exclusive by
     construction: the open builds a fresh slot set before any worker exists.
@@ -2869,9 +2851,10 @@ Audit every `try_acquire_branch_publish_guard` call site
 (`lifecycle/durable/close.rs`): each must run on the locked runtime, and its guard
 must drop before the lock is released, save the one span from `begin_off_lock_publish`
 to `finish_publish_phase`. Check that no table-manifest write or remove happens without
-its branch's slot, outside the exceptions above. A claim made off the lock would let a publish start while the close
-holds it; a holder that kept a slot across any other off-lock step would make every
-close wait out the 30 s safety net. Tests: `test_a_refork_waits_out_a_dead_generations_manifest_publish`
+its branch's slot, outside the exceptions above. A claim made off the lock would break
+the rule that a slot seen held from outside the lock is a persist in flight; a holder
+that kept a slot across any other off-lock step would make every other publish for its
+branch defer for as long. Tests: `test_a_refork_waits_out_a_dead_generations_manifest_publish`
 (`api/tests/branch.rs`) and
 `test_a_close_flush_defers_while_an_older_manifest_publish_is_in_flight`
 (`lifecycle/tests/close_checkpoint.rs`).
@@ -3096,6 +3079,63 @@ same kind of version below a floor both sides record),
 `test_pruning_does_not_stall_the_flush_watermark`, `publish_proof_retained_floor_truth_table`
 and `table_manifest_flush_proof_needs_no_row_below_the_retained_floor`.
 
+### DUR-022: When a clean close returns, no runtime thread touches the directory
+
+A clean close (`StorageRuntime::close`) returns only once every background worker of its
+runtime has finished and been joined. From then on no thread of that runtime reads or writes
+the database directory, and the writer lock is free. A reopen in the same process neither
+waits for the lock nor races a late write: a build that outlived the old 250 ms shutdown
+published after the close returned (#3753), and a persist the close stopped waiting for
+landed over the next session's manifest (#3869).
+
+The close gets there in three steps:
+- It sets the controller's cancel flag. A drain round that starts after it does nothing, and a
+  running round starts no task once it sees the flag (`drain_durable_background_round`). A
+  task already started runs through its publish: stopping one part-way is not safe.
+- It joins the workers with no deadline (`shutdown_background(None)`). Each task that finishes
+  wakes the wait. A wait that passes 30 s logs one warning and goes on waiting; that timed
+  wake is never load-bearing (DUR-006).
+- Only then does it take the runtime lock, so no table-manifest publish is in flight and none
+  can start: no publish slot is held (DUR-019).
+
+That last step rests on one premise: every off-lock table-manifest persist runs on a background
+worker. In production `begin_publish_phase` is called only from `drain_durable_background_round`.
+An off-lock persist started on any other thread would not be joined, and could land after the
+close returns or over the next session's manifest (#3869).
+
+A worker that panics after the close starts fails the close
+(`failed_precondition.storage_api.maintenance`) and leaves the runtime open; a second close
+goes ahead. The close reads the workers' panic count before it requests the shutdown, and a
+worker records its panic before it finishes, so the join sees every one (#3754).
+
+The cost is latency, and liveness rests on the tasks: the close waits as long as the longest
+task it finds running, and a task that never finishes (a hung fsync) blocks the close with only
+the warning. A compaction build on a 4 GB database took up to 16 s (measured 2026-12-29). The
+idle-wake timer thread is not joined: it holds only a weak drain handle, and after the close
+its wake is refused.
+
+Dropping a runtime is not covered: it still waits 250 ms and detaches the rest, so a dropped
+runtime's worker can hold the writer lock and publish after the drop returns (#3694).
+
+**Audit**: Check that both arms of `close_with_options` call `shutdown_background(None)`
+before they take the runtime lock, and that nothing before that call writes. Check that every
+production caller of `begin_publish_phase` runs inside `drain_durable_background_round`. Check that
+`drain_durable_background_round` reads the cancel flag before its stale-WAL flush and at the
+top of each task, and that `BackgroundScheduler::shutdown` joins every worker when it has no
+timeout. Tests: `test_close_returns_only_after_its_background_workers_finish`,
+`test_a_persist_in_flight_at_close_never_lands_over_the_next_session`,
+`test_a_flush_that_outlasts_the_close_publishes_nothing_after_it_returns`,
+`test_a_checkpoint_that_outlasts_the_close_publishes_nothing_after_it_returns`,
+`test_a_cancelled_drain_round_starts_no_task`,
+`test_a_worker_panic_after_the_close_starts_fails_the_close`,
+`api_close_waits_for_an_in_flight_manifest_publish_before_its_checkpoint` and
+`api_close_reports_a_panic_in_the_publish_it_waits_for` (`api/tests/maintenance.rs`),
+`a_parked_worker_holds_the_writer_lock_past_drop_and_close_waits_for_it`
+(`api/tests/background.rs`), `quiescence_wait_should_warn_truth_table` and
+`a_shutdown_with_no_deadline_warns_once_and_waits_for_a_slow_task`
+(`lifecycle/background.rs`), and `test_a_clean_close_runs_no_flush_queued_before_it`
+(`testkit/simulation/whole_db/recovery_pins.rs`).
+
 ---
 
 ## NAME — Durable Name Invariants
@@ -3118,7 +3158,8 @@ NAME-001 to NAME-003 become true by construction once every table object is name
 attempt (#3858): no two attempts then share a name, so nothing is adopted. For the table
 manifest, the background publish records its generation and its record checks it (#3837),
 and within a session every production manifest writer claims the publish slot or is exclusive
-by construction (#3848; across a same-process reopen, #3869). NAME-004 and NAME-006
+by construction (#3848). Across a same-process reopen this holds after a clean close, which
+joins its workers (DUR-022, #3869); a dropped runtime's detached worker is #3694. NAME-004 and NAME-006
 hold once every manifest write records its generation and recovery fences on it (#3866).
 The parent link stays open (#3818, partly #3860). The mechanisms in use until then are
 DUR-016 (adoption and the sweep), DUR-019 (publish slots) and COW-001 (dead manifests).
@@ -3294,19 +3335,20 @@ must be exclusive by construction, never by a timed wait (DUR-006). The off-lock
 persist writes by branch id, so an unslotted writer can land under it, or the persist can land
 over that writer.
 
-**Status: HOLDS for the table manifest within a session (#3848); across a same-process
-reopen, see #3869; unaudited for the other records.**
+**Status: HOLDS for the table manifest within a session (#3848) and across a same-process
+reopen after a clean close (DUR-022, #3869); after a drop, see #3694; unaudited for the
+other records.**
 DUR-019 states the slot rule for the table manifest (#3836) and lists its exceptions:
 - **Production, exclusive by construction:** the open's dead-manifest removal runs before any
-  of its runtime's workers exists. A persist an earlier runtime in the same process stopped
-  waiting for is not covered (#3869).
+  of its runtime's workers exists, and a clean close leaves no worker of an earlier runtime
+  running (DUR-022). A dropped runtime's detached worker is not covered (#3694).
 - **Not production:** the testkit-only rewrite hooks (`compact_branch_tables`,
   `materialize_inherited_layer`). The slot-holding test seam holds the slot; it is DUR-019's
   exception to the lock-hold rule, not to this one.
 
 The close drain's flush was the last production exception, exclusive only while the close's
-30 s slot wait lasted. It now claims the slot, and defers while a persist it stopped waiting
-for still holds it (#3848).
+30 s slot wait lasted. It now claims the slot (#3848), and the close joins its workers first,
+so no persist holds it then (DUR-022).
 
 The quarantine area is written by the sweep without a publish slot, and the parent link
 inside the branch catalog. Their single-writer argument is not written down yet; this entry
@@ -3337,9 +3379,8 @@ referenced becomes unreachable (COW-001). A record left in place does two kinds 
 
 Two cases leave the manifest in place:
 - **A removal that fails or is skipped.** Either removal fails; the record cannot read the
-  manifest on disk; the persist ends uncertain and records debt instead of recording; or the
-  persist outlives the close's wait for held slots and its late record does not remove it
-  (DUR-019, #3753). The manifest stays until the next
+  manifest on disk; or the persist ends uncertain and records debt instead of recording. The
+  manifest stays until the next
   open. A delete whose tombstone publish failed keeps it too, with the branch live on disk.
   That open finds a Deleted
   branch's manifest dead by its status, and a re-created parentless branch's predecessor's by
