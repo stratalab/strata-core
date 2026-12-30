@@ -409,6 +409,8 @@ fn start_next_cache_step(
 pub(super) fn drain_cache_background_round(
     runtime: &Arc<ParkingMutex<LifecycleCacheRuntime<ApiTimestampSource>>>,
     commit_waiters: &std::sync::atomic::AtomicUsize,
+    // Cache mode never runs a background executor, so no close ever waits on this round.
+    _close_requested: &std::sync::atomic::AtomicBool,
     limits: BackgroundDrainLimits,
     clock: &Arc<dyn MaintenanceClock>,
     _origin: ReclaimWakeOrigin,
@@ -726,10 +728,23 @@ fn start_next_background_step(
 pub(super) fn drain_durable_background_round(
     runtime: &Arc<ParkingMutex<LifecycleDurableLocalRuntime<'static, ApiTimestampSource>>>,
     commit_waiters: &std::sync::atomic::AtomicUsize,
+    close_requested: &std::sync::atomic::AtomicBool,
     limits: BackgroundDrainLimits,
     clock: &Arc<dyn MaintenanceClock>,
     origin: ReclaimWakeOrigin,
 ) -> BackgroundDrainRound {
+    // DUR-022: the close joins every worker, so a round that starts or goes on after the close
+    // is requested would only make the close wait longer. It does nothing at all, and the
+    // close owns what is left of the queue.
+    if close_requested.load(std::sync::atomic::Ordering::Acquire) {
+        return BackgroundDrainRound {
+            tasks_completed: 0,
+            pending_tasks: 0,
+            made_progress: false,
+            arm_idle_wake: false,
+            quiescence_debounce: Duration::ZERO,
+        };
+    }
     let start = clock.now();
     let mut tasks_completed = 0;
     let mut made_progress = false;
@@ -762,6 +777,11 @@ pub(super) fn drain_durable_background_round(
     while tasks_completed < limits.max_tasks
         && clock.now().saturating_duration_since(start) < limits.max_runtime
     {
+        // DUR-022: a task already started runs through its publish; none starts after the
+        // close is requested.
+        if close_requested.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
         // Writers first (BS5.3): see `commit_waiting`.
         if tasks_completed > 0 && commit_waiting(commit_waiters) {
             break;

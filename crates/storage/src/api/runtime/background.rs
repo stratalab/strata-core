@@ -50,9 +50,12 @@ pub(super) type BackgroundDrainInner = dyn Fn(BackgroundDrainLimits, Arc<dyn Mai
     + Send
     + Sync;
 pub(super) type BackgroundDrainFn = Arc<BackgroundDrainInner>;
+/// A drain round over the runtime. The `&AtomicBool` is the close's cancel flag: a round reads
+/// it before it starts and before each task, and stops once it is set (DUR-022).
 pub(super) type BackgroundArcDrain<R> = fn(
     &Arc<ParkingMutex<R>>,
     &AtomicUsize,
+    &AtomicBool,
     BackgroundDrainLimits,
     &Arc<dyn MaintenanceClock>,
     ReclaimWakeOrigin,
@@ -529,11 +532,13 @@ where
             None
         };
         let commit_waiters = Arc::new(AtomicUsize::new(0));
-        let background_drain = background.as_ref().map(|_| {
+        let background_drain = background.as_ref().map(|controller| {
             let runtime = Arc::clone(&runtime);
             let waiters = Arc::clone(&commit_waiters);
-            Arc::new(move |limits, clock, origin| drain(&runtime, &waiters, limits, &clock, origin))
-                as BackgroundDrainFn
+            let close_requested = controller.close_requested_flag();
+            Arc::new(move |limits, clock, origin| {
+                drain(&runtime, &waiters, &close_requested, limits, &clock, origin)
+            }) as BackgroundDrainFn
         });
         // #3645: a retired view's release re-arms the idle wake while reclaim
         // waits on a held reader. The waker holds only the controller (no runtime
@@ -862,7 +867,6 @@ impl BackgroundRuntimeController {
         }
     }
 
-    #[cfg(test)]
     fn close_requested_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.close_requested)
     }

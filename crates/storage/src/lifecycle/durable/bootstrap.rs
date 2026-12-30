@@ -749,12 +749,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         BranchPublishSlots::try_acquire(&self.branch_publish_slots, branch_id)
     }
 
-    /// The publish slots, shared so a close can wait for an in-flight publish without holding
-    /// the runtime lock that publish needs to record its manifest (#3747).
-    pub(crate) fn branch_publish_slots(&self) -> crate::sync::Arc<BranchPublishSlots> {
-        crate::sync::Arc::clone(&self.branch_publish_slots)
-    }
-
     pub(crate) const fn state(&self) -> LifecycleState {
         self.state.state()
     }

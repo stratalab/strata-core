@@ -345,11 +345,20 @@ pub(super) fn with_background_close_facts(
     })
 }
 
+/// How many times the runtime's background workers have panicked so far (none without them).
+pub(super) fn background_worker_panics(stats: Option<MaintenanceExecutorStats>) -> u64 {
+    stats.map_or(0, |stats| stats.worker_panics)
+}
+
+/// The error a close returns when a background worker panicked after the close started:
+/// `panics_before_close` is the workers' panic count the close read before it requested the
+/// shutdown.
 pub(super) fn background_shutdown_panic_error(
     background_shutdown: Option<&BackgroundShutdownStats>,
+    panics_before_close: u64,
 ) -> Option<StorageApiError> {
     let shutdown = background_shutdown?;
-    if !shutdown.first_shutdown || shutdown.stats.worker_panics_after_shutdown == 0 {
+    if !shutdown.first_shutdown || shutdown.stats.worker_panics <= panics_before_close {
         return None;
     }
     Some(map_lifecycle_error(LifecycleError::MaintenanceTaskFailed {

@@ -160,7 +160,7 @@ pub(crate) use durable::{
     LifecycleDurableAssemblyFacts, LifecycleDurableLocalOpenRequest, LifecycleDurableLocalRuntime,
     LifecycleDurableLocalServices, LifecycleDurableLocalShell, LifecycleFootprintAuditFacts,
     LifecycleFootprintLiveFacts, LifecycleFootprintWatermark, LifecycleRecoveryBootstrapReport,
-    PreparedPublishStep, PublishSlotsWait, WalSegmentClass, TABLE_OBJECT_SWEEP_MAX_OBJECTS,
+    PreparedPublishStep, WalSegmentClass, TABLE_OBJECT_SWEEP_MAX_OBJECTS,
 };
 #[cfg(all(any(test, feature = "fault-injection"), feature = "localfs"))]
 pub(crate) use durable::{SweepStageInputs, SweepStaged};
