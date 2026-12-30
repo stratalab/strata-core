@@ -1448,19 +1448,14 @@ fn background_block_pressure_wait_has_deadline_when_worker_is_busy() {
     assert!(observed_open.load(Ordering::Acquire));
 }
 
-/// The writer-lock release contract of drop versus close (#2837, #3546,
-/// DUR-022).
-///
-/// Dropping a durable runtime bounds background shutdown (250 ms) and detaches
-/// a worker that misses it; the detached worker holds the runtime, and with it
-/// the writer lock, until its task finishes (#3694). A same-process reopen
-/// after a DROP must therefore wait for the release. `close` waits for every
-/// worker to finish, so the worker still finds the runtime open, and the
-/// writer lock is free when the close returns. The worker is parked on a
-/// barrier, so both halves are deterministic.
+/// Drop and close each wait for a running background worker before they
+/// return (DUR-022, #3694). The worker is parked on a barrier and let go
+/// 500 ms after the drop or close starts, past the 250 ms after which a drop
+/// used to detach it. Either way it finds the runtime open, and when the drop
+/// or close returns the writer lock is free: the next open succeeds at once.
 #[cfg(feature = "localfs")]
 #[test]
-fn a_parked_worker_holds_the_writer_lock_past_drop_and_close_waits_for_it() {
+fn test_drop_and_close_return_only_after_a_parked_worker_finishes() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
@@ -1473,10 +1468,11 @@ fn a_parked_worker_holds_the_writer_lock_past_drop_and_close_waits_for_it() {
         .map(StorageOpenOutcome::into_runtime)
     }
 
+    /// Parks a worker, and lets it go 500 ms later from another thread.
     fn park_a_worker(
         runtime: &StorageRuntime<'static>,
         observed_open: Arc<AtomicBool>,
-    ) -> Arc<Barrier> {
+    ) -> std::thread::JoinHandle<()> {
         let ready = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         assert!(
@@ -1488,45 +1484,31 @@ fn a_parked_worker_holds_the_writer_lock_past_drop_and_close_waits_for_it() {
             "the durable runtime runs a background worker"
         );
         ready.wait();
-        release
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            release.wait();
+        })
     }
 
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(temp_dir_for_api_test(
-        "drop-vs-close-writer-lock",
+        "drop-and-close-wait-for-a-parked-worker",
     )));
 
-    // Drop: the parked worker is detached and still holds the lock.
-    let release = {
-        let runtime = open(backend).expect("durable open");
-        park_a_worker(&runtime, Arc::new(AtomicBool::new(false)))
-    };
-    let error = open(backend)
-        .map(drop)
-        .expect_err("a detached worker keeps the dropped runtime's writer lock");
-    assert_eq!(error.code(), "failed_precondition.storage_api.writer_lock");
-    release.wait();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let mut runtime = loop {
-        match open(backend) {
-            Ok(runtime) => break runtime,
-            Err(StorageApiError::WriterLockHeld) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the detached worker never released the writer lock"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("reopen after the worker finished: {error:?}"),
-        }
-    };
-
-    // Close: the same parked worker, let go 500 ms after the close starts.
+    // Drop.
     let observed_open = Arc::new(AtomicBool::new(false));
-    let release = park_a_worker(&runtime, Arc::clone(&observed_open));
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
-        release.wait();
-    });
+    let runtime = open(backend).expect("durable open");
+    let releaser = park_a_worker(&runtime, Arc::clone(&observed_open));
+    drop(runtime);
+    assert!(
+        observed_open.load(Ordering::Acquire),
+        "the drop returned before its worker finished"
+    );
+    let mut runtime = open(backend).expect("the drop released the writer lock before returning");
+    releaser.join().expect("releaser thread");
+
+    // Close.
+    let observed_open = Arc::new(AtomicBool::new(false));
+    let releaser = park_a_worker(&runtime, Arc::clone(&observed_open));
     runtime.close().expect("close waits for the parked worker");
     assert!(
         observed_open.load(Ordering::Acquire),
@@ -1537,17 +1519,45 @@ fn a_parked_worker_holds_the_writer_lock_past_drop_and_close_waits_for_it() {
     drop(reopened);
 }
 
-/// `reopen_after_drop` — the harness policy every drop-then-reopen in these
-/// tests routes through (#2837 family) — must wait out a detached worker that
-/// holds the dropped runtime's writer lock for LONGER than the old ~382 ms
-/// attempt budget, and must return a non-lock open error on the first call.
-/// The worker is parked on a barrier and released only after a delay the old
-/// budget could not survive, so both halves are deterministic.
+/// Something outside the runtime that holds its background drain handle
+/// across a drop does not keep the dropped runtime alive (#3694). The
+/// idle-wake timer holds that handle for the moment it fires; a timer that
+/// fired during a drop used to keep the runtime, and with it the writer lock
+/// and a WAL flush, past the drop's return. The drain handle holds the
+/// runtime weakly, so the lock is free when the drop returns.
 #[cfg(feature = "localfs")]
 #[test]
-fn reopen_after_drop_waits_out_a_detached_worker_and_fails_fast_on_other_errors() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Barrier};
+fn test_a_held_drain_handle_does_not_keep_a_dropped_runtime_alive() {
+    fn open(backend: &'static StorageBackend) -> StorageApiResult<StorageRuntime<'static>> {
+        StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard),
+            backend,
+        )
+        .map(StorageOpenOutcome::into_runtime)
+    }
+
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(temp_dir_for_api_test(
+        "held-drain-handle-across-drop",
+    )));
+    let runtime = open(backend).expect("durable open");
+    let held = runtime
+        .hold_background_drain_for_test()
+        .expect("a durable runtime has a background drain");
+    drop(runtime);
+    let reopened = open(backend).expect("the drop released the writer lock before returning");
+    drop(held);
+    drop(reopened);
+}
+
+/// `reopen_after_drop` — the harness policy every drop-then-reopen in these
+/// tests routes through (#2837 family) — waits out a writer lock held for
+/// LONGER than the old ~382 ms attempt budget, and returns a non-lock open
+/// error on the first call. A live runtime holds the lock and is dropped
+/// from another thread only after a delay the old budget could not survive,
+/// so both halves are deterministic.
+#[cfg(feature = "localfs")]
+#[test]
+fn reopen_after_drop_waits_out_a_held_writer_lock_and_fails_fast_on_other_errors() {
     use std::time::{Duration, Instant};
 
     fn open(backend: &'static StorageBackend) -> StorageApiResult<StorageRuntime<'static>> {
@@ -1562,33 +1572,17 @@ fn reopen_after_drop_waits_out_a_detached_worker_and_fails_fast_on_other_errors(
         "reopen-after-drop-retry",
     )));
 
-    // Drop with a worker parked mid-task: the worker is detached and keeps
-    // the writer lock until released.
-    let release = {
-        let runtime = open(backend).expect("durable open");
-        let ready = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        assert!(
-            runtime.submit_runtime_state_background_probe_for_test(
-                Arc::clone(&ready),
-                Arc::clone(&release),
-                Arc::new(AtomicBool::new(false)),
-            ),
-            "the durable runtime runs a background worker"
-        );
-        ready.wait();
-        release
-    };
+    let holder = open(backend).expect("durable open");
     // Precondition: the lock really is held, so the reopen below must retry.
     let error = open(backend)
         .map(drop)
-        .expect_err("a detached worker keeps the dropped runtime's writer lock");
+        .expect_err("a live runtime holds the writer lock");
     assert_eq!(error.code(), "failed_precondition.storage_api.writer_lock");
 
     let hold = Duration::from_millis(1_500);
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(hold);
-        release.wait();
+        drop(holder);
     });
     let attempts = std::cell::Cell::new(0_u32);
     let started = Instant::now();
@@ -1596,7 +1590,7 @@ fn reopen_after_drop_waits_out_a_detached_worker_and_fails_fast_on_other_errors(
         attempts.set(attempts.get() + 1);
         open(backend)
     })
-    .expect("the reopen waits out the detached worker's writer lock");
+    .expect("the reopen waits out the held writer lock");
     let waited = started.elapsed();
     releaser.join().expect("releaser thread");
     assert!(
@@ -1605,7 +1599,7 @@ fn reopen_after_drop_waits_out_a_detached_worker_and_fails_fast_on_other_errors(
     );
     assert!(
         waited >= hold / 2,
-        "the reopen succeeded after {waited:?}, before the worker could have released"
+        "the reopen succeeded after {waited:?}, before the holder could have released"
     );
     drop(reopened);
 

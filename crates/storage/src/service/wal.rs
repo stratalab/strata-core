@@ -2103,8 +2103,8 @@ impl<'a> WalService<'a> {
             ) {
                 Ok(read) => read,
                 // A segment listed at the start of this pass can be gone by
-                // the read: another covered-segment pass — the off-lock
-                // retention clone, or a worker detached at close — deleted it
+                // the read: another covered-segment pass, the off-lock
+                // retention clone, deleted it
                 // under the same retention-proof discipline, so its bytes are
                 // already reclaimed. Report it exactly as the delete branch
                 // below reports a vanished object instead of failing the whole

@@ -351,6 +351,13 @@ impl<R> RuntimeSlot<R> {
             .submit(priority, move || work(runtime))
     }
 
+    /// The runtime's background drain function, the handle an idle-wake timer holds while it
+    /// fires.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(super) fn background_drain_for_test(&self) -> Option<BackgroundDrainFn> {
+        self.background_drain.clone()
+    }
+
     pub(super) fn notify_background_drain(&self, priority: BackgroundTaskPriority) {
         self.notify_background_drain_from(priority, ReclaimWakeOrigin::Ordinary);
     }
@@ -533,11 +540,24 @@ where
         };
         let commit_waiters = Arc::new(AtomicUsize::new(0));
         let background_drain = background.as_ref().map(|controller| {
-            let runtime = Arc::clone(&runtime);
+            // Weak (#3694): the idle-wake timer holds this function while it fires, and a strong
+            // handle there would keep a runtime dropped meanwhile, and its writer lock, alive past
+            // the drop. Every round that runs holds the runtime strongly: a worker's is joined
+            // before the slot drops it, and an inline round runs while the caller holds the slot.
+            let runtime = Arc::downgrade(&runtime);
             let waiters = Arc::clone(&commit_waiters);
             let close_requested = controller.close_requested_flag();
-            Arc::new(move |limits, clock, origin| {
-                drain(&runtime, &waiters, &close_requested, limits, &clock, origin)
+            Arc::new(move |limits, clock, origin| match runtime.upgrade() {
+                Some(runtime) => {
+                    drain(&runtime, &waiters, &close_requested, limits, &clock, origin)
+                }
+                None => BackgroundDrainRound {
+                    tasks_completed: 0,
+                    pending_tasks: 0,
+                    made_progress: false,
+                    arm_idle_wake: false,
+                    quiescence_debounce: Duration::ZERO,
+                },
             }) as BackgroundDrainFn
         });
         // #3645: a retired view's release re-arms the idle wake while reclaim
@@ -574,17 +594,14 @@ where
 
 impl<R> Drop for RuntimeSlot<R> {
     fn drop(&mut self) {
-        // Join the workers (bounded, same policy as close), don't just signal:
-        // an in-flight background task holds the runtime Arc — and with it the
-        // backend writer lock — so a signal-only drop leaves a window where an
-        // immediate reopen of the same database fails EWOULDBLOCK (post-delete
-        // GC publishes a pending-releases manifest through several fsyncs).
-        // Drop must release the lock deterministically; the timeout preserves
-        // liveness by detaching workers that fail to quiesce, exactly like the
-        // close path.
+        // DUR-022, as close does: cancel at safe points, then join every worker with no deadline
+        // (#3694). An in-flight task holds the runtime, and with it the backend writer lock, so a
+        // drop that detached it left a window in which an immediate reopen of the same database
+        // was refused, and in which the task could still write. A drop takes no checkpoint: the
+        // next open recovers from the WAL.
         // Rationale: shutdown stats are close()'s diagnostics concern; a drop
         // site has no caller to report them to.
-        let _ = self.shutdown_background(Some(super::DEFAULT_BACKGROUND_CLOSE_SHUTDOWN_TIMEOUT));
+        let _ = self.shutdown_background(None);
     }
 }
 

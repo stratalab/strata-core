@@ -148,9 +148,10 @@ const API_PHYSICAL_SPACE: &str = "api";
 const DEFAULT_BACKGROUND_BLOCK_WAIT_SLICE: Duration = Duration::from_millis(250);
 const DEFAULT_BACKGROUND_BLOCK_STALL_DEADLINE: Duration = Duration::from_secs(30);
 const DEFAULT_BACKGROUND_BLOCK_NO_RELIEF_ROUNDS: usize = 4;
-/// How long dropping a runtime waits for its background workers before detaching them (#3694).
-/// A close waits for them with no deadline (DUR-022).
-pub(super) const DEFAULT_BACKGROUND_CLOSE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long `shutdown_background_for_test` waits for the background workers before detaching
+/// them. A close or a drop waits for them with no deadline (DUR-022).
+#[cfg(test)]
+const DEFAULT_BACKGROUND_CLOSE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// How the in-flight publish of [`StorageRuntime::flush_publish_in_flight_worker_for_test`]
 /// ends (#3747).
@@ -728,6 +729,19 @@ impl StorageRuntime<'static> {
                 let _ = runtime.lock().finish_publish_phase(prepared, write_result);
             }
         }))
+    }
+
+    /// A clone of the background drain handle that the idle-wake timer holds for the moment
+    /// it fires (#3694). Holding it across a drop is that timer firing mid-drop. `None`
+    /// without a background controller.
+    #[cfg(all(test, feature = "localfs"))]
+    pub(crate) fn hold_background_drain_for_test(&self) -> Option<Box<dyn Send>> {
+        let drain = match &self.inner {
+            StorageRuntimeInner::Cache(slot) => slot.background_drain_for_test(),
+            StorageRuntimeInner::DurableOwned(slot) => slot.background_drain_for_test(),
+            StorageRuntimeInner::Closed => None,
+        };
+        drain.map(|drain| Box::new(drain) as Box<dyn Send>)
     }
 
     /// Runs `work` as a task on one of the runtime's background workers, so the close joins it
