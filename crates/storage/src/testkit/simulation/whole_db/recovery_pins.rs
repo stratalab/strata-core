@@ -95,13 +95,9 @@ struct KnownGap {
     issue: u32,
 }
 
-/// #3864: a clean close leaves the close drain's flush object unreferenced.
-const CLOSE_DRAIN_LEAK: GapClass =
-    GapClass::Abort(SimAbort::NameAudit(NameAuditFinding::LeakedObject));
-
 /// The gate's known gaps. Each holds the trajectory of a gate-7 pin: the fix
 /// that flips the pin removes the entries.
-const KNOWN_GAPS: [KnownGap; 6] = [
+const KNOWN_GAPS: [KnownGap; 2] = [
     // A parent deleted and re-created at the same creation point lends its
     // history to an older fork child after a crash
     // (`pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child` and
@@ -115,30 +111,6 @@ const KNOWN_GAPS: [KnownGap; 6] = [
         profile: "pruning+held",
         class: GapClass::Finding("version.answered_off_timeline[fork_at_version+reopened]"),
         issue: 3818,
-    },
-    // #3864, under the four profiles that reached it in seeds 0-1999. Every
-    // known seed's leak came from a flush the close's shutdown ran, which
-    // DUR-022 removed (`test_a_clean_close_runs_no_flush_queued_before_it`);
-    // the mechanism stays reachable from a flush just before the close.
-    KnownGap {
-        profile: "classic+probes+held",
-        class: CLOSE_DRAIN_LEAK,
-        issue: 3864,
-    },
-    KnownGap {
-        profile: "pruning",
-        class: CLOSE_DRAIN_LEAK,
-        issue: 3864,
-    },
-    KnownGap {
-        profile: "pruning+held",
-        class: CLOSE_DRAIN_LEAK,
-        issue: 3864,
-    },
-    KnownGap {
-        profile: "pruning+system",
-        class: CLOSE_DRAIN_LEAK,
-        issue: 3864,
     },
 ];
 
@@ -578,14 +550,13 @@ fn pin_3818_a_recreated_parent_lends_its_history_to_a_fork_at_version_child() {
 }
 
 /// The #3864 trajectory: a flush of `default` is queued just before a clean
-/// close. Its manifest publish would fail, because the branch holds a table
-/// with no durable catalog entry, and leave the flushed object on disk with
-/// no manifest naming it. The close's shutdown used to run that flush on the
-/// closing thread, and the durable-name audit's leak side aborted the
-/// trajectory at the close. The close's cancel flag now stops it (DUR-022),
-/// so the trajectory runs clean to its end with every audit on. #3864 stays
-/// open: a flush that fails the same way just before the close still leaves
-/// its object.
+/// close. Its manifest publish used to fail, because recovery had installed the
+/// branch's snapshot rows as a table with no durable catalog entry (#3903), and
+/// leave the flushed object on disk with no manifest naming it. The close's
+/// shutdown ran that flush on the closing thread, and the durable-name audit's
+/// leak side aborted the trajectory at the close. The close's cancel flag now
+/// stops it (DUR-022), and recovery no longer builds such a table, so a flush
+/// of a parentless branch publishes its manifest.
 #[test]
 fn test_a_clean_close_runs_no_flush_queued_before_it() {
     let dir = tempfile::tempdir().expect("tmp");

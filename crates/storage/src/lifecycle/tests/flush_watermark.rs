@@ -1018,6 +1018,68 @@ fn bounded_coverage_scan_matches_full_scan_over_interval() {
     }
 }
 
+/// #2863: an owned table with no durable catalog entry is not a flush base. The
+/// checkpoint captures its rows at or below the visible version, counts no
+/// durable rows, and records no flush boundary; a durable table is skipped and
+/// bounds the delta instead. Recovery no longer builds such a table (#3903), so
+/// this decision is pinned here rather than through a reopen.
+#[test]
+fn test_checkpoint_collection_captures_volatile_table_rows_and_skips_durable_ones() {
+    use crate::lifecycle::checkpoint::branch_checkpoint_collection;
+
+    let branch = branch_id(0xc2);
+    let mut state = BranchLocalState::empty(branch);
+    install_l0_table_for_test(
+        &mut state,
+        branch,
+        "collect-l0",
+        &rows_for_versions(branch, 1..=3, b"collect-l0"),
+    );
+    state
+        .append_committed_rows_atomically(rows_for_versions(branch, 4..=4, b"collect-mem"))
+        .expect("append the memtable row");
+    let versions_of = |rows: &[StorageRow]| -> Vec<u64> {
+        rows.iter()
+            .map(|row| row.commit_version().as_u64())
+            .collect()
+    };
+    let collect = |visible: u64, durable: bool| {
+        branch_checkpoint_collection(&state, CommitVersion::new(visible), &|_| durable)
+            .expect("checkpoint collection")
+    };
+
+    let (rows, has_durable_rows, boundary) = collect(4, false);
+    assert_eq!(
+        versions_of(&rows),
+        vec![1, 2, 3, 4],
+        "volatile rows are captured"
+    );
+    assert!(!has_durable_rows, "a volatile table is not a durable base");
+    assert_eq!(boundary, None, "a volatile table records no flush boundary");
+
+    let (rows, has_durable_rows, boundary) = collect(4, true);
+    assert_eq!(
+        versions_of(&rows),
+        vec![4],
+        "a durable table's rows stay out"
+    );
+    assert!(has_durable_rows, "a durable table is a base");
+    assert_eq!(boundary, Some(CommitVersion::new(3)));
+
+    let (rows, has_durable_rows, boundary) = collect(2, false);
+    assert_eq!(
+        versions_of(&rows),
+        vec![1, 2],
+        "capture stops at the visible version"
+    );
+    assert!(!has_durable_rows);
+    assert_eq!(boundary, None);
+
+    let (rows, _, boundary) = collect(2, true);
+    assert!(rows.is_empty(), "{:?}", versions_of(&rows));
+    assert_eq!(boundary, Some(CommitVersion::new(2)));
+}
+
 fn install_l0_table_for_test(
     state: &mut BranchLocalState,
     branch: BranchId,

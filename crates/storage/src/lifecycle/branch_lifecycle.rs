@@ -1486,8 +1486,8 @@ struct LifecycleTableRefDedupKey {
 /// `fork_version` — no inherited layers, at least one in-fork sealed table
 /// (any table with a `<= V` row participates), and every in-fork sealed
 /// table durably cataloged. The durability premise is #2855's: a COW layer
-/// over a VOLATILE table (an eager fork child's materialized table, a
-/// checkpoint-recovered base) guarantees the child's fork-time manifest
+/// over a VOLATILE table (an eager fork child's materialized table; before
+/// #3903, a checkpoint-recovered base) guarantees the child's fork-time manifest
 /// publish fails ("volatile rewrite output without durable catalog entry"),
 /// leaving a child that LOOKS layered without durable coverage — the eager
 /// path handles those sources instead. `None` (cache mode, no recovery)

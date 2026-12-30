@@ -85,10 +85,6 @@ pub(crate) struct LifecycleRecoveredCheckpoint {
     // pre-extension structural guard stays in force); `Some` is authoritative,
     // and an empty set means the snapshot contains every branch in full.
     durable_base_branches: Option<Vec<BranchId>>,
-    // Identity seed for L0 table materialization during post-catalog
-    // install. Carried from the recovery request so the seeded and non-
-    // seeded installs share the same derivation base.
-    install_identity_seed: Option<TableIdentity>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -269,7 +265,7 @@ impl<'shell, 'backend, S> LifecycleRecoveryRuntime<'shell, 'backend, S> {
                 // replayed onto the empty branch state by the caller.
             }
             (Some(recovered_branch), None) => {
-                *self.shell.branch_state_mut() = recovered_branch;
+                self.combine_checkpoint_with_empty_base(&recovered_branch, &checkpoint)?;
             }
             (None, Some(stage)) => {
                 self.shell.apply_table_manifest_recovery(stage);
@@ -284,6 +280,40 @@ impl<'shell, 'backend, S> LifecycleRecoveryRuntime<'shell, 'backend, S> {
             quarantine,
             tables,
         })
+    }
+
+    /// #3903: with no table manifest the seeded branch has no durable base, and
+    /// rule 9 combines the checkpoint with an empty one: its rows go to the
+    /// active memtable, where the next flush seals them into a cataloged table.
+    /// Adopting the checkpoint-install state instead left them in an owned table
+    /// with no durable catalog entry, and every later manifest publish for the
+    /// branch refused, so nothing the branch flushed ever became durable. A
+    /// branch with no manifest has no floor, so no row needs
+    /// `drop_pruned_checkpoint_rows`.
+    fn combine_checkpoint_with_empty_base(
+        &mut self,
+        recovered_branch: &BranchLocalState,
+        checkpoint: &LifecycleRecoveredCheckpoint,
+    ) -> LifecycleResult<()> {
+        let rows = checkpoint_delta_rows(recovered_branch, self.shell.branch_state())?;
+        if !rows.is_empty() {
+            self.shell
+                .branch_state_mut()
+                .append_committed_rows_atomically(rows)
+                .map_err(branch_error)?;
+        }
+        // #2853: the timeline groups were seeded into the checkpoint-install
+        // instance, which is discarded here; re-seed the surviving one, as the
+        // COMBINE arm in `recover` does.
+        seed_branch_timeline_from_groups(
+            self.shell.branch_state(),
+            checkpoint.timeline_groups(),
+            checkpoint.timeline_segment_groups(),
+            checkpoint
+                .trusted_watermark()
+                .unwrap_or(CommitVersion::ZERO),
+        );
+        Ok(())
     }
 
     fn recover_checkpoint(
@@ -416,7 +446,6 @@ impl<'shell, 'backend, S> LifecycleRecoveryRuntime<'shell, 'backend, S> {
                 timeline_groups,
                 timeline_segment_groups,
                 durable_base_branches,
-                install_identity_seed: Some(request.checkpoint_identity_seed().clone()),
             },
             recovered_branch,
         ))
@@ -949,7 +978,6 @@ impl LifecycleRecoveredCheckpoint {
             timeline_groups: Vec::new(),
             timeline_segment_groups: Vec::new(),
             durable_base_branches: None,
-            install_identity_seed: None,
         }
     }
 
@@ -964,7 +992,6 @@ impl LifecycleRecoveredCheckpoint {
             timeline_groups: Vec::new(),
             timeline_segment_groups: Vec::new(),
             durable_base_branches: None,
-            install_identity_seed: None,
         }
     }
 
@@ -989,10 +1016,6 @@ impl LifecycleRecoveredCheckpoint {
 
     pub(crate) fn non_seeded_rows(&self) -> &[StorageRow] {
         &self.non_seeded_rows
-    }
-
-    pub(crate) fn install_identity_seed(&self) -> Option<&TableIdentity> {
-        self.install_identity_seed.as_ref()
     }
 
     pub(crate) const fn snapshot_id(&self) -> Option<u64> {

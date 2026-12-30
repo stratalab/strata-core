@@ -406,7 +406,11 @@ mod tests {
         // Re-pinned for #3834: a deleted branch's tables are now reclaimed
         // (its manifest no longer keeps them live), so more bytes are freed
         // (every other fact unchanged).
-        assert_eq!(outcome.bytes_reclaimed(), 18512, "{outcome:?}");
+        // Re-pinned for #3903: a branch recovered from its snapshot alone now
+        // publishes its next flush's manifest, so a flushed table the next
+        // open used to orphan (then sweep and purge) stays live: one fewer
+        // 728-byte table reclaimed (every other fact unchanged).
+        assert_eq!(outcome.bytes_reclaimed(), 17784, "{outcome:?}");
         assert_eq!(outcome.clean_closes(), 1, "{outcome:?}");
         assert_eq!(outcome.orphaned_snapshots_planted(), 1, "{outcome:?}");
     }
