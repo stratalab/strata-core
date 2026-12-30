@@ -11,7 +11,7 @@
 > **Maintenance**: Update when the *architecture* changes, not when code is refactored.
 > If a new compaction strategy is added, add invariants for it. If a function is renamed, do nothing.
 >
-> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (21), NAME (6) = 101 entries, 100 active
+> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (22), NAME (6) = 102 entries, 101 active
 >
 > **2026-08-19 V1 refresh**: a four-way audit of every entry against the post-promotion codebase
 > re-anchored the pre-V1 families (LSM/CMP/COW/MVCC/ACID/ARCH/SCALE) to V1 mechanisms, retired
@@ -2740,7 +2740,7 @@ never from `manifest().load_*` directly.
   (DUR-017).
 - **Idle**: while reclaim is owed, one delayed low-tier wake arms after the
   writer goes quiet (`quiescence_should_arm`). It also re-runs a sweep a held
-  reader deferred. It fires once per quiet period and is cancelled at close.
+  reader deferred. It fires once per quiet period and is cancelled at close or drop.
   When a sweep deferred on a held reader, the release of the last retired view
   re-arms it (`ViewReleaseSignal`, #3645), so a reader released after the quiet
   period's wake still gets its debt reclaimed without another write; the waker
@@ -2766,7 +2766,9 @@ never from `manifest().load_*` directly.
   the same request; a delta no flush can shrink defers and leaves the WAL for
   the next open (#3614). Multi-branch checkpoints are sound because recovery
   handles an orphaned delta per branch (DUR-010, slice 12).
-- **Crash or drop without close**: nothing runs; the next open settles the debt.
+- **Crash**: nothing runs; the next open settles the debt.
+- **Drop without close**: no close drain runs. The drop cancels queued work and waits for
+  the task already running (DUR-022); the next open settles the rest.
 
 The observable half is part of the contract: the storage diagnostics (Live and
 Audit tiers) are the one canonical source for `Database::storage_footprint` and
@@ -3079,14 +3081,15 @@ same kind of version below a floor both sides record),
 `test_pruning_does_not_stall_the_flush_watermark`, `publish_proof_retained_floor_truth_table`
 and `table_manifest_flush_proof_needs_no_row_below_the_retained_floor`.
 
-### DUR-022: When a clean close returns, no runtime thread touches the directory
+### DUR-022: When a clean close or a drop returns, no runtime thread touches the directory
 
-A clean close (`StorageRuntime::close`) returns only once every background worker of its
-runtime has finished and been joined. From then on no thread of that runtime reads or writes
-the database directory, and the writer lock is free. A reopen in the same process neither
-waits for the lock nor races a late write: a build that outlived the old 250 ms shutdown
-published after the close returned (#3753), and a persist the close stopped waiting for
-landed over the next session's manifest (#3869).
+A clean close (`StorageRuntime::close`) and a drop of the runtime each return only once every
+background worker of the runtime has finished and been joined. From then on no thread of that
+runtime reads or writes the database directory, and the writer lock is free. A reopen in the
+same process neither waits for the lock nor races a late write. Before this held, a build that
+outlived the old 250 ms shutdown published after the close returned (#3753), a persist the
+close stopped waiting for landed over the next session's manifest (#3869), and a dropped
+runtime's detached worker kept the writer lock until its task ended (#3694).
 
 The close gets there in three steps:
 - It sets the controller's cancel flag. A drain round that starts after it does nothing, and a
@@ -3103,22 +3106,45 @@ worker. In production `begin_publish_phase` is called only from `drain_durable_b
 An off-lock persist started on any other thread would not be joined, and could land after the
 close returns or over the next session's manifest (#3869).
 
+A drop (`RuntimeSlot::drop`) takes the first two steps, then drops the runtime on the dropping
+thread, which releases the writer lock. It takes no checkpoint and runs no close drain: the
+next open recovers from the WAL (ACID-005). In production nothing outside the joined workers
+keeps a dropped runtime alive. The background drain function holds the runtime weakly, so the
+idle-wake timer, which holds that function while it fires, cannot keep the runtime or its lock
+past the drop (#3694). A drop has no caller to report a worker panic to.
+
+Waiting with no deadline in both close and drop rests on three more premises:
+- **A background task waits on nothing outside its runtime.** It takes only the runtime's own
+  locks and does its own I/O: storage runs no engine or caller callback on a worker, and a
+  publish slot is try-acquire. A hook that blocked a worker on something the closing or
+  dropping thread holds would hang it.
+- **A runtime is never owned by one of its own workers or by the idle-wake timer**, so it is
+  never dropped there. A drop on a worker would leave that worker unjoined (the scheduler's
+  current-worker allowance).
+- **Field order releases the writer lock last.** `runtime` is the first field of `RuntimeSlot`,
+  so it drops right after the join; in `LifecycleDurableLocalServices`, `wal` (whose drop
+  flushes the pending buffer) is declared before `writer_guard`. A field reordered past the
+  guard would write after the lock is free.
+
 A worker that panics after the close starts fails the close
 (`failed_precondition.storage_api.maintenance`) and leaves the runtime open; a second close
 goes ahead. The close reads the workers' panic count before it requests the shutdown, and a
 worker records its panic before it finishes, so the join sees every one (#3754).
 
-The cost is latency, and liveness rests on the tasks: the close waits as long as the longest
-task it finds running, and a task that never finishes (a hung fsync) blocks the close with only
-the warning. A compaction build on a 4 GB database took up to 16 s (measured 2026-12-29). The
-idle-wake timer thread is not joined: it holds only a weak drain handle, and after the close
-its wake is refused.
-
-Dropping a runtime is not covered: it still waits 250 ms and detaches the rest, so a dropped
-runtime's worker can hold the writer lock and publish after the drop returns (#3694).
+The cost is latency, and liveness rests on the tasks: a close or a drop waits as long as the
+longest task it finds running, and a task that never finishes (a hung fsync) blocks it with only
+the warning. That includes a drop while a panic unwinds. A compaction build on a 4 GB database
+took up to 16 s (measured 2026-12-29). The idle-wake timer thread is not joined: it holds the
+drain function weakly and upgrades it only while it fires, that function holds the runtime
+weakly, and after the close or drop the wake is refused.
 
 **Audit**: Check that both arms of `close_with_options` call `shutdown_background(None)`
-before they take the runtime lock, and that nothing before that call writes. Check that every
+before they take the runtime lock, and that nothing before that call writes. Check that
+`RuntimeSlot::drop` calls `shutdown_background(None)`, and that the background drain function
+built in `new_with_background_arc_drain` captures the runtime as a `Weak`. Check the three
+premises: no blocking wait in a drain round outside the scheduler and the runtime's own locks,
+no strong runtime handle held outside `RuntimeSlot.runtime` and a running round except in test
+hooks, and the field order of `RuntimeSlot` and `LifecycleDurableLocalServices`. Check that every
 production caller of `begin_publish_phase` runs inside `drain_durable_background_round`. Check that
 `drain_durable_background_round` reads the cancel flag before its stale-WAL flush and at the
 top of each task, and that `BackgroundScheduler::shutdown` joins every worker when it has no
@@ -3128,10 +3154,11 @@ timeout. Tests: `test_close_returns_only_after_its_background_workers_finish`,
 `test_a_checkpoint_that_outlasts_the_close_publishes_nothing_after_it_returns`,
 `test_a_cancelled_drain_round_starts_no_task`,
 `test_a_worker_panic_after_the_close_starts_fails_the_close`,
+`test_a_worker_panic_before_the_close_does_not_fail_it`,
 `api_close_waits_for_an_in_flight_manifest_publish_before_its_checkpoint` and
 `api_close_reports_a_panic_in_the_publish_it_waits_for` (`api/tests/maintenance.rs`),
-`a_parked_worker_holds_the_writer_lock_past_drop_and_close_waits_for_it`
-(`api/tests/background.rs`), `quiescence_wait_should_warn_truth_table` and
+`test_drop_and_close_return_only_after_a_parked_worker_finishes` and
+`test_a_held_drain_handle_does_not_keep_a_dropped_runtime_alive` (`api/tests/background.rs`), `quiescence_wait_should_warn_truth_table` and
 `a_shutdown_with_no_deadline_warns_once_and_waits_for_a_slow_task`
 (`lifecycle/background.rs`), and `test_a_clean_close_runs_no_flush_queued_before_it`
 (`testkit/simulation/whole_db/recovery_pins.rs`).
@@ -3158,8 +3185,8 @@ NAME-001 to NAME-003 become true by construction once every table object is name
 attempt (#3858): no two attempts then share a name, so nothing is adopted. For the table
 manifest, the background publish records its generation and its record checks it (#3837),
 and within a session every production manifest writer claims the publish slot or is exclusive
-by construction (#3848). Across a same-process reopen this holds after a clean close, which
-joins its workers (DUR-022, #3869); a dropped runtime's detached worker is #3694. NAME-004 and NAME-006
+by construction (#3848). Across a same-process reopen this holds after a clean close or a
+drop, each of which joins its workers (DUR-022, #3869, #3694). NAME-004 and NAME-006
 hold once every manifest write records its generation and recovery fences on it (#3866).
 The parent link stays open (#3818, partly #3860). The mechanisms in use until then are
 DUR-016 (adoption and the sweep), DUR-019 (publish slots) and COW-001 (dead manifests).
@@ -3336,12 +3363,12 @@ persist writes by branch id, so an unslotted writer can land under it, or the pe
 over that writer.
 
 **Status: HOLDS for the table manifest within a session (#3848) and across a same-process
-reopen after a clean close (DUR-022, #3869); after a drop, see #3694; unaudited for the
-other records.**
+reopen after a clean close or a drop (DUR-022, #3869, #3694); unaudited for the other
+records.**
 DUR-019 states the slot rule for the table manifest (#3836) and lists its exceptions:
 - **Production, exclusive by construction:** the open's dead-manifest removal runs before any
-  of its runtime's workers exists, and a clean close leaves no worker of an earlier runtime
-  running (DUR-022). A dropped runtime's detached worker is not covered (#3694).
+  of its runtime's workers exists, and neither a clean close nor a drop leaves a worker of an
+  earlier runtime running (DUR-022).
 - **Not production:** the testkit-only rewrite hooks (`compact_branch_tables`,
   `materialize_inherited_layer`). The slot-holding test seam holds the slot; it is DUR-019's
   exception to the lock-hold rule, not to this one.

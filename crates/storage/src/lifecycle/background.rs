@@ -487,9 +487,10 @@ impl BackgroundScheduler {
     /// Signals workers to drain accepted work and exit.
     ///
     /// Repeated shutdown calls are allowed. When `timeout` is supplied, worker
-    /// threads that do not reach quiescence before the deadline are detached so
-    /// a runtime drop cannot hang indefinitely. With no `timeout` the workers
-    /// are always joined, and a wait that passes 30 s logs one warning.
+    /// threads that do not reach quiescence before the deadline are detached;
+    /// only a test hook passes one. With no `timeout` the workers are always
+    /// joined, and a wait that passes 30 s logs one warning: a close and a drop
+    /// both wait this way (DUR-022).
     pub(crate) fn shutdown(&self, timeout: Option<Duration>) {
         self.shutdown_warning_after(timeout, SHUTDOWN_WAIT_WARN_AFTER);
     }
