@@ -102,12 +102,6 @@ pub(crate) fn should_retry_checkpoint_after_delta_cap(
 pub(crate) enum LifecycleCheckpointStatus {
     Completed,
     DeferredNoVisibleRows,
-    /// Deferred because a branch still carries unmaterialized COW inherited layers — the
-    /// fresh-fork window before materialization or a first flush. `checkpoint_rows` cannot
-    /// serialize such a branch, and the state is structural, not a task failure: the fork
-    /// either materializes (gaining owned tables) or stays COW, and until it does a checkpoint
-    /// cannot proceed (#2798).
-    DeferredUnmaterializedInheritedLayers,
     /// Deferred because the delta (active + frozen rows of every branch, plus
     /// the retained-timeline section) would exceed the snapshot payload cap.
     /// Publishing would fail on the format limit and freeze the snapshot
@@ -349,13 +343,6 @@ impl LifecycleCheckpointOutcome {
         }
     }
 
-    fn deferred_unmaterialized_inherited_layers(request: &LifecycleCheckpointRequest) -> Self {
-        Self {
-            status: LifecycleCheckpointStatus::DeferredUnmaterializedInheritedLayers,
-            ..Self::deferred(request)
-        }
-    }
-
     fn completed(
         request: &LifecycleCheckpointRequest,
         watermark: CommitVersion,
@@ -494,7 +481,6 @@ impl LifecycleCheckpointOutcome {
         let status = match self.status {
             LifecycleCheckpointStatus::Completed => MaintenanceOutcomeStatus::Completed,
             LifecycleCheckpointStatus::DeferredNoVisibleRows
-            | LifecycleCheckpointStatus::DeferredUnmaterializedInheritedLayers
             | LifecycleCheckpointStatus::DeferredDeltaExceedsCap => {
                 MaintenanceOutcomeStatus::Deferred
             }
@@ -539,9 +525,6 @@ impl LifecycleCheckpointOutcome {
             LifecycleCheckpointStatus::Completed => None,
             LifecycleCheckpointStatus::DeferredNoVisibleRows => {
                 Some("checkpoint has no visible rows to publish")
-            }
-            LifecycleCheckpointStatus::DeferredUnmaterializedInheritedLayers => {
-                Some("checkpoint deferred: branch holds unmaterialized inherited layers")
             }
             LifecycleCheckpointStatus::DeferredDeltaExceedsCap => {
                 Some("checkpoint deferred: delta exceeds the snapshot payload cap; flushing first")
@@ -2111,19 +2094,10 @@ pub(crate) fn checkpoint_durable_runtime_with_budget(
     guard_set: &CommitBranchGuardSet,
     read_visible_version: impl FnOnce() -> CommitVersion,
     request: &LifecycleCheckpointRequest,
-    seeded_branch_id: BranchId,
     budget: Option<&StorageBudgetLedger>,
     table_is_durable: &dyn Fn(&crate::table::TableIdentity) -> bool,
 ) -> LifecycleResult<LifecycleCheckpointOutcome> {
     request.validate()?;
-    match checkpoint_structural_deferral(branch_catalog, seeded_branch_id)? {
-        Some(CheckpointStructuralDeferral::UnmaterializedInheritedLayers) => {
-            return Ok(
-                LifecycleCheckpointOutcome::deferred_unmaterialized_inherited_layers(request),
-            );
-        }
-        None => {}
-    }
     // The request's `branch_id` is informational — it identifies the
     // branch whose maintenance task triggered the checkpoint. The
     // encoder reads rows from every active branch in the catalog so
@@ -2159,60 +2133,6 @@ pub(crate) fn checkpoint_durable_runtime_with_budget(
             Ok(collection)
         },
     )
-}
-
-/// TCP4.14: the checkpoint's structural-deferral states — conditions only a
-/// state change resolves (materialization, base gain), as opposed to
-/// transient waits (quiesce, commit guards). One variant per underlying
-/// predicate; consumers map variants to their surface's status/reason.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CheckpointStructuralDeferral {
-    /// A branch still carries unmaterialized COW inherited layers — the
-    /// fresh-fork window `checkpoint_rows` refuses to serialize (#2798).
-    UnmaterializedInheritedLayers,
-}
-
-/// TCP4.14: the single authority for checkpoint structural deferrals.
-/// Enqueue mirrors execution BY CONSTRUCTION: the growth-policy evaluation,
-/// the background executor's guard arms, and the synchronous checkpoint path
-/// all consult this one function, and the underlying predicates are private
-/// so a new scheduling site cannot consult a divergent subset (#2792 and
-/// #2798 were both the fork lifecycle and checkpoint scheduling disagreeing
-/// about the same state). The close path's own checkpoint (space-reclamation
-/// contract §3.1, slice 7) consults this registry too. The multi-branch
-/// durable-base guard that once lived here is gone (§3.2, slice 12): every
-/// checkpoint records which branches hold a durable base and recovery decides
-/// per branch, so a flushed non-seeded branch no longer defers anything.
-pub(crate) fn checkpoint_structural_deferral(
-    branch_catalog: &crate::lifecycle::LifecycleBranchCatalog,
-    _seeded_branch_id: BranchId,
-) -> LifecycleResult<Option<CheckpointStructuralDeferral>> {
-    if any_branch_holds_unmaterialized_inherited_layers(branch_catalog)? {
-        return Ok(Some(
-            CheckpointStructuralDeferral::UnmaterializedInheritedLayers,
-        ));
-    }
-    Ok(None)
-}
-
-/// Whether any active branch still carries unmaterialized COW inherited
-/// layers — the fresh-fork window. `checkpoint_rows` refuses such a branch,
-/// so a checkpoint over the catalog is structurally impossible until the
-/// fork materializes or gains its own durable base (#2798). Private:
-/// reachable only through [`checkpoint_structural_deferral`].
-fn any_branch_holds_unmaterialized_inherited_layers(
-    branch_catalog: &crate::lifecycle::LifecycleBranchCatalog,
-) -> LifecycleResult<bool> {
-    for descriptor in branch_catalog.list_branches(false) {
-        if !branch_catalog
-            .branch_state(descriptor.branch_id())?
-            .inherited_layers()
-            .is_empty()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 pub(crate) fn checkpoint_durable_rows_with_budget(

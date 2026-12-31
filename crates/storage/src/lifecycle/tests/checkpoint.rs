@@ -371,6 +371,8 @@ fn checkpoint_defers_when_branch_has_no_rows_under_visible_watermark() {
         outcome.status(),
         LifecycleCheckpointStatus::DeferredNoVisibleRows
     );
+    // A deferral explains itself on the maintenance surface.
+    assert!(outcome.maintenance_outcome().reason().is_some());
     assert!(outcome.snapshot_id().is_none());
     assert!(backend.snapshot_objects().is_empty());
 }

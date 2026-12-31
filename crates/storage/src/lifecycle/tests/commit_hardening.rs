@@ -193,12 +193,7 @@ fn automatic_checkpoint_triggers_when_retained_segments_exceed_threshold() {
 }
 
 #[test]
-fn wal_growth_policy_defers_on_unmaterialized_inherited_layers_without_churn() {
-    // TCP4.14 choreography: the growth-policy (enqueue) side of the fresh-
-    // fork window, plus the anti-churn oracle — a structurally-deferred
-    // state must never feed the executor (#2792's signature was thousands
-    // of deferral completions per second; here the queue must stay EMPTY
-    // across repeated triggered evaluations, not merely drain).
+fn wal_growth_policy_enqueues_a_checkpoint_while_a_branch_is_a_fork() {
     let backend: &'static CheckpointTestBackend =
         crate::testkit::leak_static(CheckpointTestBackend::new());
     let initial = branch_id(0x77);
@@ -235,8 +230,11 @@ fn wal_growth_policy_defers_on_unmaterialized_inherited_layers_without_churn() {
         )
         .expect("fork extra");
 
-    let mut triggered = 0;
-    for round in 0..6u8 {
+    // #3916: a fork is no reason to defer. Commits over the trigger enqueue a
+    // checkpoint, and it completes. This test used to pin the opposite: the
+    // policy deferred every evaluation while the fork lived, so the WAL was
+    // never reclaimed.
+    for round in 0..3u8 {
         runtime
             .execute_durable_commit(
                 durable_batch(
@@ -247,24 +245,34 @@ fn wal_growth_policy_defers_on_unmaterialized_inherited_layers_without_churn() {
                 generation_guard(),
             )
             .expect("commit over trigger");
-        let outcome = runtime
-            .last_wal_growth_outcome()
-            .expect("automatic policy outcome");
-        if outcome.trigger().is_some() {
-            triggered += 1;
-            assert_eq!(outcome.status(), LifecycleWalGrowthStatus::Deferred);
-        }
-        assert_eq!(
-            runtime.maintenance_status().pending_tasks(),
-            0,
-            "round {round}: a structurally-deferred checkpoint reached the queue"
-        );
     }
-    assert!(triggered >= 3, "vacuous: the trigger never fired");
+    let outcome = runtime
+        .last_wal_growth_outcome()
+        .expect("automatic policy outcome");
+    assert_eq!(
+        outcome.status(),
+        LifecycleWalGrowthStatus::MaintenanceEnqueued
+    );
+    assert!(runtime
+        .pending_maintenance_kinds_for_test()
+        .contains(&MaintenanceTaskKind::Checkpoint));
+    let completed = runtime
+        .run_next_checkpoint_maintenance()
+        .expect("checkpoint runner")
+        .expect("checkpoint outcome");
+    assert_eq!(
+        completed.status(),
+        MaintenanceOutcomeStatus::Completed,
+        "{completed:?}"
+    );
+    assert!(
+        !backend.snapshot_objects().is_empty(),
+        "the checkpoint published"
+    );
 }
 
 #[test]
-fn checkpoint_reports_the_unmaterialized_inherited_layers_deferral_distinctly() {
+fn checkpoint_completes_while_a_branch_is_a_fork() {
     let backend: &'static CheckpointTestBackend =
         crate::testkit::leak_static(CheckpointTestBackend::new());
     let initial = branch_id(0x75);
@@ -305,16 +313,10 @@ fn checkpoint_reports_the_unmaterialized_inherited_layers_deferral_distinctly() 
     let request = LifecycleCheckpointRequest::new(initial, 1, Timestamp::from_micros(9_500))
         .expect("checkpoint request");
     let outcome = runtime.checkpoint(&request).expect("checkpoint runs");
-    // The distinct status and reason, not the generic deferral: the fresh
-    // fork's unmaterialized inherited layers are their own structural state.
-    assert_eq!(
-        outcome.status(),
-        LifecycleCheckpointStatus::DeferredUnmaterializedInheritedLayers
-    );
-    assert_eq!(
-        outcome.maintenance_outcome().reason(),
-        Some("checkpoint deferred: branch holds unmaterialized inherited layers")
-    );
+    // #3916: the fork's inherited layer is no reason to defer; the snapshot
+    // covers its (empty) unflushed delta and its manifest covers the rest.
+    assert_eq!(outcome.status(), LifecycleCheckpointStatus::Completed);
+    assert_eq!(outcome.maintenance_outcome().reason(), None);
 }
 
 /// Space-reclamation contract §3.2 (slice 12): a non-seeded branch holding a
@@ -1657,6 +1659,7 @@ fn explicit_checkpoint_over_cap_defers_with_measured_delta_and_chains_flush() {
         outcome.status(),
         crate::lifecycle::LifecycleCheckpointStatus::DeferredDeltaExceedsCap
     );
+    assert!(outcome.maintenance_outcome().reason().is_some());
     // The measured delta is the encoded sections' total, so it reflects every
     // committed row rather than a constant just above the cap: three 1 KiB
     // values put a floor of 3 KiB on the row section alone.

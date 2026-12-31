@@ -1168,6 +1168,9 @@ fn durable_fork_child_manifest_crash_window_recovers_via_rebuild() {
                 BranchAction::ForkCurrent { source: branch() },
             ))
             .expect("fork the flushed parent");
+        // #3916: the close now checkpoints with the fork alive, so the child's own write is
+        // recovered from the checkpoint delta even though its manifest goes missing below.
+        put_at(&mut runtime, child, b"child-own", b"child", 20);
         runtime.close().expect("close durable runtime");
     }
 
@@ -1195,6 +1198,11 @@ fn durable_fork_child_manifest_crash_window_recovers_via_rebuild() {
         read_value(&runtime, child, b"crash-window"),
         Some(b"parent".to_vec()),
         "a layer-less child must recover its fork view through the rebuild fallback",
+    );
+    assert_eq!(
+        read_value(&runtime, child, b"child-own"),
+        Some(b"child".to_vec()),
+        "the child's own write survives through the close-time checkpoint",
     );
 }
 

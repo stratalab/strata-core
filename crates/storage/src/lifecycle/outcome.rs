@@ -1,6 +1,5 @@
 //! Lifecycle outcome facts.
 
-use super::checkpoint::CheckpointStructuralDeferral;
 use super::{
     ClosePhase, LifecycleCheckpointStatus, LifecycleCloseFact, LifecycleError,
     LifecycleRecoveredCheckpoint, LifecycleRecoveredQuarantine, LifecycleRecoveredTables,
@@ -158,17 +157,13 @@ pub(crate) enum CloseCheckpointSkip {
     /// Nothing sits above the retention watermark: a snapshot would only
     /// re-cover what the last checkpoint or flush already covers.
     NothingNew,
-    /// The registry defers every checkpoint in this shape (the fresh-fork
-    /// window, or a flushed non-seeded branch until the per-branch recovery
-    /// of slice 12).
-    Structural(CheckpointStructuralDeferral),
 }
 
 /// The single decision the close path takes about its checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CloseCheckpointDecision {
-    /// Publish: close-time reclaim work is admitted, the registry reports no
-    /// structural deferral, and commits exist above the retention watermark.
+    /// Publish: close-time reclaim work is admitted and commits exist above
+    /// the retention watermark.
     Publish,
     /// Skip before any work, for the reason carried.
     Skip(CloseCheckpointSkip),

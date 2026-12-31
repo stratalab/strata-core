@@ -614,3 +614,176 @@ fn as_of_reads_survive_snapshot_pruning_across_reopens() {
     assert_eq!(snapshot_object_count(backend), 1);
     assert_history(&runtime);
 }
+
+/// The WAL segment objects on disk, by name.
+fn wal_segment_names(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(root.join("wal"))
+        .expect("read the WAL directory")
+        .map(|entry| {
+            entry
+                .expect("WAL directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".object@"))
+        .collect()
+}
+
+/// The fork's inherited layer count, so a test can prove its fork took the
+/// copy-on-write shape rather than a row copy (which would hold no layer and
+/// make every checkpoint assertion below vacuous).
+fn inherited_layers(runtime: &StorageRuntime<'static>, branch_id: BranchId) -> usize {
+    runtime
+        .branch_source_layout_for_test(branch_id)
+        .expect("branch layout")
+        .inherited_layers()
+}
+
+/// A sealed source row, a copy-on-write fork of it, and a post-fork write on
+/// each side.
+fn seed_a_cow_fork(runtime: &mut StorageRuntime<'static>, child: BranchId) {
+    put_key(runtime, default_branch(), b"sealed", b"source-val", 1_000);
+    runtime
+        .flush_default_branch_for_test()
+        .expect("flush the source");
+    fork_current(runtime, child, default_branch());
+    assert_eq!(
+        inherited_layers(runtime, child),
+        1,
+        "the fork must reference its source's tables"
+    );
+    put_key(runtime, child, b"own", b"child-val", 2_000);
+    put_key(runtime, default_branch(), b"sealed", b"source-after", 2_100);
+}
+
+/// The reads a fork and its source owe after any recovery: the fork sees its
+/// inherited row, its own write, and its source as of the fork point; the
+/// source sees its own post-fork write; neither sees the other's writes.
+fn assert_fork_and_source_reads(runtime: &StorageRuntime<'static>, child: BranchId) {
+    assert_eq!(
+        read_key_at(runtime, child, b"sealed", ReadBound::Latest),
+        Some(b"source-val".to_vec()),
+        "the fork reads its inherited row, not the source's later write"
+    );
+    assert_eq!(
+        read_key_at(runtime, child, b"own", ReadBound::Latest),
+        Some(b"child-val".to_vec()),
+        "the fork reads its own write"
+    );
+    assert_eq!(
+        read_key_at(
+            runtime,
+            child,
+            b"sealed",
+            ReadBound::AtTimestamp(Timestamp::from_micros(1_500))
+        ),
+        Some(b"source-val".to_vec()),
+        "a pre-fork as-of read on the fork resolves through its source"
+    );
+    assert_eq!(
+        read_key_at(runtime, default_branch(), b"sealed", ReadBound::Latest),
+        Some(b"source-after".to_vec()),
+    );
+    assert_eq!(
+        read_key_at(runtime, default_branch(), b"own", ReadBound::Latest),
+        None,
+        "the fork's write must not leak into its source"
+    );
+}
+
+/// #3916: a live copy-on-write fork must not stop the close-time checkpoint.
+/// It did: `checkpoint_rows` refused any branch with an inherited layer, so
+/// every checkpoint in the database deferred while a fork lived, and a
+/// multi-branch database reclaims WAL only through a checkpoint. Each session
+/// left its whole WAL behind and the next open replayed all of it.
+#[test]
+fn test_a_close_reclaims_the_wal_while_a_branch_is_a_fork() {
+    let root = temp_dir_for_api_test("fork-close-reclaims-wal");
+    let child = fork_branch_id(0x41);
+    let before_close;
+    {
+        let mut runtime = open_durable_runtime(root.clone());
+        seed_a_cow_fork(&mut runtime, child);
+        before_close = wal_segment_names(&root);
+        assert!(
+            !before_close.is_empty(),
+            "vacuous: the session wrote no WAL"
+        );
+        runtime.close().expect("close");
+    }
+    let after_close = wal_segment_names(&root);
+    assert!(
+        after_close.is_disjoint(&before_close),
+        "the close-time checkpoint covers and deletes every segment the session \
+         wrote, fork or no fork, leaving only a fresh active segment: \
+         before={before_close:?} after={after_close:?}"
+    );
+    let runtime = open_durable_runtime(root);
+    assert_eq!(inherited_layers(&runtime, child), 1);
+    assert_fork_and_source_reads(&runtime, child);
+}
+
+/// #3916: a checkpoint taken while a fork lives covers the fork's own
+/// unflushed rows, and recovery rebuilds the fork from its manifest (the
+/// inherited layer, plus any table the fork flushed itself), the checkpoint
+/// (its unflushed write) and the WAL tail (its post-checkpoint write) after a
+/// crash. Run twice: a fork that owns no table (the checkpoint records no
+/// durable base for it) and one that flushed its own write first (recorded
+/// as a durable base, so recovery combines the checkpoint with it).
+#[test]
+fn test_a_fork_recovers_from_a_checkpoint_and_its_wal_tail_after_a_crash() {
+    for fork_flushes in [false, true] {
+        let root = temp_dir_for_api_test("fork-checkpoint-crash");
+        let child = fork_branch_id(0x42);
+        {
+            let mut runtime = open_durable_runtime(root.clone());
+            seed_a_cow_fork(&mut runtime, child);
+            if fork_flushes {
+                let flush = runtime
+                    .maintenance(&MaintenanceRequest::new(
+                        MaintenanceTask::Flush,
+                        MaintenanceScope::Branch(child),
+                    ))
+                    .expect("flush the fork");
+                assert_eq!(flush.status(), MaintenanceSummaryStatus::Completed);
+                put_key(&mut runtime, child, b"unflushed", b"in-the-delta", 2_500);
+            }
+            let outcome = runtime
+                .maintenance(&MaintenanceRequest::new(
+                    MaintenanceTask::Checkpoint,
+                    MaintenanceScope::Global,
+                ))
+                .expect("checkpoint outcome");
+            assert_eq!(
+                outcome.status(),
+                MaintenanceSummaryStatus::Completed,
+                "{outcome:?}"
+            );
+            assert!(outcome.snapshot_id().is_some(), "{outcome:?}");
+            put_key(&mut runtime, child, b"tail", b"after-checkpoint", 3_000);
+            drop(runtime); // the crash: no close, no final checkpoint
+        }
+        let runtime = reopen_after_drop(|| {
+            StorageRuntime::open_local(root.clone()).map(StorageOpenOutcome::into_runtime)
+        })
+        .expect("reopen after the crash");
+        assert_eq!(
+            inherited_layers(&runtime, child),
+            1,
+            "fork_flushes={fork_flushes}"
+        );
+        assert_fork_and_source_reads(&runtime, child);
+        assert_eq!(
+            read_key_at(&runtime, child, b"tail", ReadBound::Latest),
+            Some(b"after-checkpoint".to_vec()),
+            "the WAL tail after the checkpoint replays into the fork (fork_flushes={fork_flushes})"
+        );
+        let unflushed = read_key_at(&runtime, child, b"unflushed", ReadBound::Latest);
+        assert_eq!(
+            unflushed,
+            fork_flushes.then(|| b"in-the-delta".to_vec()),
+            "the fork's checkpointed delta survives (fork_flushes={fork_flushes})"
+        );
+    }
+}

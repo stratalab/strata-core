@@ -410,7 +410,11 @@ mod tests {
         // publishes its next flush's manifest, so a flushed table the next
         // open used to orphan (then sweep and purge) stays live: one fewer
         // 728-byte table reclaimed (every other fact unchanged).
-        assert_eq!(outcome.bytes_reclaimed(), 17784, "{outcome:?}");
+        // Re-pinned for #3916: a live fork no longer defers every checkpoint,
+        // so the checkpoints taken while one of the trajectories' forks lives
+        // now complete and reclaim the WAL and snapshots behind them (every
+        // other fact unchanged).
+        assert_eq!(outcome.bytes_reclaimed(), 26069, "{outcome:?}");
         assert_eq!(outcome.clean_closes(), 1, "{outcome:?}");
         assert_eq!(outcome.orphaned_snapshots_planted(), 1, "{outcome:?}");
     }

@@ -162,11 +162,13 @@ fn clean_close_checkpoints_every_branch_and_truncates_the_wal() {
     }
 }
 
-/// The fresh-fork window (#2798): a COW child that owns nothing cannot be
-/// serialized, so the registry defers and the close leaves the WAL as the
-/// durable record.
+/// #3916: a copy-on-write fork that owns nothing does not stop the close-time
+/// checkpoint. The checkpoint stores each branch's unflushed rows; the fork's
+/// inherited rows stay in the source's tables its manifest references. The
+/// close used to skip here (#2798's "fresh-fork window"), so a database with
+/// a live fork never reclaimed its WAL.
 #[test]
-fn close_checkpoint_defers_in_the_fresh_fork_window() {
+fn close_checkpoint_covers_a_fresh_fork() {
     let backend: &'static CheckpointTestBackend =
         crate::testkit::leak_static(CheckpointTestBackend::new());
     let initial = branch_id(0xe3);
@@ -204,15 +206,40 @@ fn close_checkpoint_defers_in_the_fresh_fork_window() {
     assert_eq!(close.status(), CloseOutcomeStatus::Complete);
     assert_eq!(
         close.checkpoint(),
-        CloseCheckpointReport::Skipped(CloseCheckpointSkip::Structural(
-            crate::lifecycle::checkpoint::CheckpointStructuralDeferral::UnmaterializedInheritedLayers
-        ))
+        CloseCheckpointReport::Attempted(LifecycleCheckpointStatus::Completed)
     );
     let events = events_since(backend, events_before);
-    assert!(!events.contains(&CheckpointBackendEvent::SnapshotCreate));
-    assert!(!events.contains(&CheckpointBackendEvent::ObjectDelete));
-    assert_eq!(wal_objects(backend), wal_before, "the WAL is untouched");
-    assert!(snapshot_ids(backend).is_empty());
+    assert!(events.contains(&CheckpointBackendEvent::SnapshotCreate));
+    assert_eq!(snapshot_ids(backend), vec![1]);
+    let wal_after = wal_objects(backend);
+    assert!(
+        wal_after.iter().all(|object| !wal_before.contains(object)),
+        "every pre-close segment is covered and deleted: before={wal_before:?} after={wal_after:?}"
+    );
+
+    let mut shell = assemble_shell(initial, backend).expect("shell");
+    let request =
+        LifecycleRecoveryRequest::from_open_plan(shell.open_plan()).expect("recovery request");
+    let outcome = LifecycleRecoveryRuntime::new(&mut shell)
+        .recover(&request)
+        .expect("recovery outcome");
+    assert_eq!(
+        outcome.wal().record_count(),
+        0,
+        "the next open replays nothing"
+    );
+    let reopened = shell.complete_recovery(&outcome).expect("open runtime");
+    assert!(reopened.current_recovery_health_for_test().is_healthy());
+    assert!(
+        row_is_present(&reopened, fork, b"close-fork-base"),
+        "the fork reads its inherited row through its manifest"
+    );
+    assert!(row_is_present(&reopened, initial, b"close-fork-base"));
+    assert!(row_is_present(&reopened, initial, b"close-fork-tail"));
+    assert!(
+        !row_is_present(&reopened, fork, b"close-fork-tail"),
+        "the source's post-fork write stays out of the fork"
+    );
 }
 
 /// A non-seeded branch holding a durable table base no longer defers the
