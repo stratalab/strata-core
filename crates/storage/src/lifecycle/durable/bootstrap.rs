@@ -4102,15 +4102,7 @@ fn build_and_publish_fork_table(
     if rows.is_empty() {
         return Ok(None);
     }
-    let identity = crate::table::TableIdentity::new(format!(
-        "fork-{}-g{}-{}-{}-{:016x}",
-        child,
-        generation.get(),
-        fork_version.as_u64(),
-        rows.len(),
-        fork_rows_span_digest(rows),
-    ))
-    .map_err(crate::lifecycle::flush::table_error)?;
+    let identity = fork_table_identity(child, generation, fork_version, rows)?;
     let branch_component = child.to_string();
     require_fork_table_not_swept(sweep_staged, child, &branch_component, &identity)?;
     let artifact = crate::table::ImmutableTableBuilder::new(
@@ -4187,6 +4179,27 @@ fn require_fork_table_not_swept(
         });
     }
     Ok(())
+}
+
+/// The name of a table a fork writes for its child: the child, its generation,
+/// the fork version, and the rows' count and content digest. Both runtimes
+/// name their fork tables this way: the hybrid fork's unsealed table and an
+/// eager child's chunks.
+pub(crate) fn fork_table_identity(
+    child: BranchId,
+    generation: CommitBranchGeneration,
+    fork_version: CommitVersion,
+    rows: &[crate::row::StorageRow],
+) -> LifecycleResult<crate::table::TableIdentity> {
+    crate::table::TableIdentity::new(format!(
+        "fork-{}-g{}-{}-{}-{:016x}",
+        child,
+        generation.get(),
+        fork_version.as_u64(),
+        rows.len(),
+        fork_rows_span_digest(rows),
+    ))
+    .map_err(crate::lifecycle::flush::table_error)
 }
 
 /// FNV-1a over every fork row: its internal key, commit timestamp, expiry,

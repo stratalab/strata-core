@@ -21,7 +21,7 @@ use super::{
     },
     estimate_commit_batch_active_bytes, evaluate_mutating_write_admission,
     flush::{
-        flush_branch_drain_with, flush_cache_branch_with_budget,
+        build_cache_fork_table, flush_branch_drain_with, flush_cache_branch_with_budget,
         flush_drain_maintenance_outcome_for_scope,
         flush_drain_request_for_branch_from_maintenance_task,
         flush_drain_request_from_maintenance_task, install_prepared_cache_flush,
@@ -64,7 +64,7 @@ use crate::lifecycle::maintenance::{
     MAINTENANCE_COVERAGE_IDLE_ROUND_LIMIT,
 };
 use crate::lifecycle::RuntimeReadHandles;
-use crate::row::PhysicalKey;
+use crate::row::{PhysicalKey, StorageRow};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -870,14 +870,21 @@ impl<S> LifecycleCacheRuntime<S> {
     ) -> LifecycleResult<LifecycleBranchForkOutcome> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let outcome = self.branch_catalog.fork_at_retained_version(
-            source,
-            destination,
-            destination_generation,
-            fork_version,
-            retained_floor,
-            created_at,
-        )?;
+        let mut builder = |child: BranchId, fork_version: CommitVersion, rows: Vec<StorageRow>| {
+            build_cache_fork_table(child, destination_generation, fork_version, &rows)
+        };
+        let outcome = self
+            .branch_catalog
+            .fork_at_retained_version_with_unsealed_builder(
+                source,
+                destination,
+                destination_generation,
+                fork_version,
+                retained_floor,
+                created_at,
+                Some(&mut builder),
+                None,
+            )?;
         self.republish_all_branch_snapshots(); // BS2.3: publish the forked child's snapshot.
         Ok(outcome)
     }

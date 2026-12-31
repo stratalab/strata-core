@@ -1630,6 +1630,114 @@ fn test_reopening_an_eager_fork_child_does_not_decode_a_block_per_row() {
     );
 }
 
+/// A cache fork shares its source's sealed tables, as a durable fork does,
+/// and copies only the rows the source has not sealed yet. Copying every row
+/// cost a cache fork of a 900k-row source 24 s. Current and timestamp
+/// forks: the timestamp lands between two unsealed commits, so the child's
+/// table must hold only the unsealed rows at or below the fork point.
+#[test]
+fn test_a_cache_fork_shares_the_source_tables_and_copies_only_unsealed_rows() {
+    for at_timestamp in [false, true] {
+        let mut runtime = open_runtime();
+        let child = branch_with(0x94);
+        put_at(&mut runtime, branch(), b"sealed", b"s", 10);
+        put_at(&mut runtime, branch(), b"shadowed", b"old", 11);
+        runtime
+            .flush_branch_for_test(branch())
+            .expect("seal the source's first rows");
+        put_at(&mut runtime, branch(), b"unsealed", b"u", 20);
+        put_at(&mut runtime, branch(), b"shadowed", b"new", 21);
+        put_at(&mut runtime, branch(), b"past-the-point", b"p", 30);
+
+        let action = if at_timestamp {
+            BranchAction::ForkAtTimestamp {
+                source: branch(),
+                timestamp: Timestamp::from_micros(25),
+            }
+        } else {
+            BranchAction::ForkCurrent { source: branch() }
+        };
+        runtime
+            .branch(&branch_request(child, action))
+            .expect("fork");
+        let layout = runtime
+            .branch_source_layout_for_test(child)
+            .expect("child layout");
+        assert_eq!(
+            layout.inherited_layers(),
+            1,
+            "at_timestamp={at_timestamp}: the fork must share the source's sealed table: {layout:?}",
+        );
+        assert_eq!(
+            layout.owned_total_tables(),
+            1,
+            "at_timestamp={at_timestamp}: the unsealed rows must ride one child table: {layout:?}",
+        );
+
+        put_at(&mut runtime, branch(), b"late", b"source", 40);
+        put_at(&mut runtime, child, b"own", b"child", 41);
+        let past_the_point = (!at_timestamp).then_some(&b"p"[..]);
+        for (key, value) in [
+            (&b"sealed"[..], Some(&b"s"[..])),
+            (b"unsealed", Some(b"u")),
+            (b"shadowed", Some(b"new")),
+            (b"past-the-point", past_the_point),
+            (b"own", Some(b"child")),
+            (b"late", None),
+        ] {
+            assert_eq!(
+                read_value(&runtime, child, key),
+                value.map(<[u8]>::to_vec),
+                "at_timestamp={at_timestamp}: child read of {key:?}",
+            );
+        }
+        assert_eq!(read_value(&runtime, branch(), b"own"), None);
+        assert_eq!(
+            read_value(&runtime, branch(), b"late"),
+            Some(b"source".to_vec())
+        );
+    }
+}
+
+/// A fork of a fork copies its source's rows: a source with inherited layers
+/// is not eligible for copy-on-write, in either runtime. Now that a cache fork
+/// shares, its own fork is the one that copies; a cache fork that copied used
+/// to leave a child the next fork could share.
+#[test]
+fn test_a_cache_fork_of_a_fork_copies_its_rows() {
+    let mut runtime = open_runtime();
+    let child = branch_with(0x95);
+    let grandchild = branch_with(0x96);
+    put_at(&mut runtime, branch(), b"sealed", b"s", 10);
+    runtime
+        .flush_branch_for_test(branch())
+        .expect("seal the source's rows");
+    put_at(&mut runtime, branch(), b"unsealed", b"u", 20);
+    for (target, source) in [(child, branch()), (grandchild, child)] {
+        runtime
+            .branch(&branch_request(
+                target,
+                BranchAction::ForkCurrent { source },
+            ))
+            .expect("fork");
+    }
+    put_at(&mut runtime, child, b"after", b"child", 30);
+
+    let layout = runtime
+        .branch_source_layout_for_test(grandchild)
+        .expect("grandchild layout");
+    assert_eq!(layout.inherited_layers(), 0, "{layout:?}");
+    assert_eq!(
+        read_value(&runtime, grandchild, b"sealed"),
+        Some(b"s".to_vec())
+    );
+    assert_eq!(
+        read_value(&runtime, grandchild, b"unsealed"),
+        Some(b"u".to_vec())
+    );
+    assert_eq!(read_value(&runtime, grandchild, b"after"), None);
+}
+
 /// What one drain round observed about the maintenance queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DrainRound {

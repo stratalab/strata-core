@@ -927,7 +927,8 @@ impl LifecycleBranchCatalog {
     /// `<= V` rows are written through `builder` as published table objects, in
     /// chunks the size snapshot install uses, and installed as the child's own
     /// L0 tables, so the child's fork-time manifest can name them and its rows
-    /// and floor come from its own artifacts (R3), not its source. `None` when
+    /// and floor come from its own artifacts (R3), not its source. The cache
+    /// runtime's builder writes in-memory tables instead (#3475). `None` when
     /// there is nothing to write, or a chunk could not be written (over the
     /// generated-artifact budget, say): the caller then falls back to the
     /// volatile materialized child, which recovery rebuilds from its source as
@@ -966,8 +967,9 @@ impl LifecycleBranchCatalog {
     /// The eager fork fallback: materialize the source's whole `<= V` state
     /// into fresh child tables. O(dataset) — kept for fork-of-fork sources
     /// and sources with no sealed `<= V` table to reference (#2527 moved
-    /// every other shape to the hybrid COW path). #3795: in the durable
-    /// runtime only when `durable_eager_fork_child` could not write them.
+    /// every other shape to the hybrid COW path). #3795: only when
+    /// `durable_eager_fork_child` could not write them; both runtimes pass a
+    /// builder (#3475).
     fn materialized_fork_child(
         source: &BranchLocalState,
         branch_config: BranchRuntimeConfig,

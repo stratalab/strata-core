@@ -746,6 +746,41 @@ impl FlushDrainOutcome {
     }
 }
 
+/// #3475: the cache runtime's fork table builder. A fork whose source owns
+/// sealed tables shares them, as a durable fork does, and the source's
+/// unsealed `<= V` rows ride one in-memory table built here (#2527). Copying
+/// every row cost a cache fork of a 900k-row source 24 s. A fork that
+/// cannot share (a fork of a fork, or a source with nothing sealed) builds
+/// its chunk tables here too, as a durable eager fork does (#3795). Not
+/// budget-gated: the tables hold no more rows than the copy they replace,
+/// and that copy was not gated either.
+pub(crate) fn build_cache_fork_table(
+    child: BranchId,
+    generation: crate::commit::CommitBranchGeneration,
+    fork_version: strata_core::CommitVersion,
+    rows: &[crate::row::StorageRow],
+) -> LifecycleResult<Option<BranchOwnedTable>> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let identity = super::durable::fork_table_identity(child, generation, fork_version, rows)?;
+    let artifact = ImmutableTableBuilder::new(super::compaction::lifecycle_table_builder_config(
+        None,
+        crate::format::TableCompression::Uncompressed,
+    )?)
+    .map_err(table_error)?
+    .build_from_storage_rows(identity.clone(), rows)
+    .map_err(table_error)?;
+    let extras = artifact.extras().clone();
+    let reader = ImmutableTableReader::open_bytes(
+        identity.clone(),
+        artifact.into_bytes(),
+        TableReaderConfig::default().with_eager_filter_unavailable(),
+    )
+    .map_err(table_error)?;
+    branch_owned_table(child, identity, reader, extras).map(Some)
+}
+
 pub(crate) fn flush_cache_branch(
     branch: &mut BranchLocalState,
     request: &FlushFrozenRequest,

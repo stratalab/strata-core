@@ -70,8 +70,8 @@ pub(crate) use bootstrap::reopen_owes_quarantine_purge;
 pub(crate) use bootstrap::OrphanReplayFilter;
 pub(crate) use bootstrap::{
     checkpoint_timeline_group_seed, combine_non_seeded_checkpoint_rows, descriptor_version_anchor,
-    record_predates_current_generation, CheckpointTimelineGroupSeed, DurableGroupApplyDone,
-    DurableGroupApplyWork, DurableGroupInFlight, DurableGroupMemberResult,
+    fork_table_identity, record_predates_current_generation, CheckpointTimelineGroupSeed,
+    DurableGroupApplyDone, DurableGroupApplyWork, DurableGroupInFlight, DurableGroupMemberResult,
     LifecycleDurableLocalRuntime, LifecycleRecoveryBootstrapReport,
 };
 pub(crate) use maintenance::{
