@@ -353,8 +353,21 @@ redundant: a compaction that installs its output while the branch's publish slot
 registers no manifest, so when a later rewrite consumes that output, the current view is the
 ONLY thing naming it (the #3047 `NotFound`). `retired_views_alive` counts in-flight
 `ArcSwap::load_full`s correctly because `swap` pays every outstanding debt on the old value
-before `store` returns. Tests: `a_rewrite_consuming_an_unmanifested_output_never_sweeps_the_current_views_table`
-(`lifecycle/tests/durable.rs`); the loom models in `branch/reclaim_loom.rs` (CI `loom` job),
+before `store` returns.
+
+The current-view pin is only as fresh as the last republish, so every in-memory table install
+republishes its branch's view in the same lock hold (`publish_branch_snapshot`). A missed
+republish is never unsafe: the stale view keeps the replaced tables pinned. But it keeps them
+past their last reference, and a clean close's reclaim then leaves them for the next open. The
+foreground materialization missed it until #3922. #3923 tracks the paths that still do. The leg
+covers only views loaded from the publisher. A view captured under the lock without publishing
+(`read_view_for_branch`, used off-lock by `scan_immutable_sources`) is neither current nor
+retired, and nothing pins it (#3924). Tests: `a_rewrite_consuming_an_unmanifested_output_never_sweeps_the_current_views_table`
+(`lifecycle/tests/durable.rs`);
+`test_a_deleted_fork_sources_tables_leave_at_the_close_once_its_child_materializes`,
+`test_a_view_held_across_a_childs_materialization_keeps_its_deleted_sources_tables` and
+`test_a_sibling_still_inheriting_keeps_a_deleted_sources_tables_when_its_twin_materializes`
+(`api/tests/maintenance.rs`); the loom models in `branch/reclaim_loom.rs` (CI `loom` job),
 each with a sabotage twin per leg.
 
 ### COW-002: Fork capture is atomic against source maintenance
@@ -2014,9 +2027,11 @@ exhaustively on the real structures. Verify the loom job is green and the sabota
 
 ### DUR-002: Structural republish precedes the visible-mirror advance
 
-Every structural change on the commit path (commit-triggered rotation; flush and compaction
-installs on the maintenance path) republishes the branch snapshot BEFORE the visible
-mirror's Release store. A reader at the new frontier must always find a covering snapshot.
+Every structural change on the commit path (commit-triggered rotation; flush, compaction and
+materialization installs on the maintenance path) republishes the branch snapshot BEFORE the
+visible mirror's Release store. A reader at the new frontier must always find a covering
+snapshot. A materialization advances no frontier, so for it the republish is a reclaim
+requirement rather than an ordering one (COW-001's reader leg, #3922).
 
 **Audit**: every commit path (solo, eager member, deferred wrapper, parallel check-in) calls
 `republish_branch_snapshot_after_rotation` before `mirror_visible_and_evaluate_wal_growth`.
@@ -2826,7 +2841,10 @@ never from `manifest().load_*` directly.
   the runtime open; a second close goes ahead.
   Then a bounded reclaim drive runs mark,
   sweep and purge (`ReclaimBudget`, default 500 ms; reclaim-kind tasks are
-  drain-before-close via `close_policy_for_kind`). Next, any branch whose
+  drain-before-close via `close_policy_for_kind`). Its mark pins every table a
+  current view names, taken once in `finish_close`, so a view an install left
+  stale keeps the tables it replaced until the next open (#3922,
+  `test_a_deleted_fork_sources_tables_leave_at_the_close_once_its_child_materializes`). Next, any branch whose
   unflushed delta reaches 64 KiB is flushed into tables (#3625). Then any
   branch holding a catalogued table that its confirmed manifest does not list
   — a background flush whose publish deferred on a busy slot, then was

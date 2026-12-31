@@ -8391,6 +8391,188 @@ fn test_deleting_a_fork_source_keeps_the_tables_its_child_inherits() {
     );
 }
 
+/// #3922: a deleted fork source's tables leave at the first clean close once
+/// its child materializes them. The child's inherited layer is their last
+/// reference. Materializing it into tables the child owns must republish the
+/// child's read view: a stale current view still names the source's tables,
+/// the reclaim mark pins every table a current view names (COW-001's reader
+/// leg), and the close-time reclaim keeps them until the next open.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_deleted_fork_sources_tables_leave_at_the_close_once_its_child_materializes() {
+    let root = temp_dir_for_api_test("deleted-fork-source-materialized-child");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let source = branch_with(0x5a);
+    let child = branch_with(0x5b);
+    runtime
+        .branch(&branch_request(source, BranchAction::Create))
+        .expect("create the source");
+    commit_and_flush(&mut runtime, source, b"inherited");
+    assert!(
+        !branch_data_objects(&root, source).is_empty(),
+        "the source flushed a table"
+    );
+    runtime
+        .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
+        .expect("fork the child");
+    runtime
+        .branch(&branch_request(source, BranchAction::Delete))
+        .expect("a copy-on-write child does not block its source's delete");
+    let outcome = runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Materialize,
+            MaintenanceScope::Branch(child),
+        ))
+        .expect("materialize the child");
+    assert_eq!(
+        outcome.status(),
+        MaintenanceSummaryStatus::Completed,
+        "{outcome:?}"
+    );
+    drain_maintenance_to_idle(&mut runtime);
+    assert_eq!(
+        latest_value(&runtime, child, b"inherited"),
+        Some(b"v".to_vec())
+    );
+    runtime.close().expect("close");
+
+    assert_eq!(
+        branch_table_files(&root, source),
+        std::collections::BTreeSet::new(),
+        "the close reclaims the source's tables once nothing references them"
+    );
+    assert!(
+        quarantine_object_files(&root).is_empty(),
+        "the close purged what it staged"
+    );
+    let reopened = reopen_and_drain(backend);
+    assert_eq!(
+        latest_value(&reopened, child, b"inherited"),
+        Some(b"v".to_vec())
+    );
+}
+
+/// #3922, direction control: a reader that loaded the child's view before its
+/// materialization keeps the deleted source's tables it reads. The
+/// materialization retires that view, and the sweep defers while it is held
+/// (COW-001's reader leg); once it is dropped, the tables are reclaimed.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_view_held_across_a_childs_materialization_keeps_its_deleted_sources_tables() {
+    let root = temp_dir_for_api_test("materialized-child-held-view");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let source = branch_with(0x5a);
+    let child = branch_with(0x5b);
+    runtime
+        .branch(&branch_request(source, BranchAction::Create))
+        .expect("create the source");
+    commit_and_flush(&mut runtime, source, b"inherited");
+    let inherited = branch_data_objects(&root, source);
+    assert!(!inherited.is_empty(), "the source flushed a table");
+    runtime
+        .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
+        .expect("fork the child");
+    runtime
+        .branch(&branch_request(source, BranchAction::Delete))
+        .expect("delete the source");
+    let held = runtime
+        .load_snapshot_for_test(child)
+        .expect("published view");
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Materialize,
+            MaintenanceScope::Branch(child),
+        ))
+        .expect("materialize the child");
+    drain_maintenance_to_idle(&mut runtime);
+    assert_eq!(
+        branch_data_objects(&root, source),
+        inherited,
+        "the held view keeps the tables it reads"
+    );
+
+    drop(held);
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Reclaim,
+            MaintenanceScope::Branch(branch()),
+        ))
+        .expect("reclaim");
+    drain_maintenance_to_idle(&mut runtime);
+    assert_eq!(
+        branch_data_objects(&root, source),
+        std::collections::BTreeSet::new(),
+        "dropped, the view no longer keeps them"
+    );
+    assert_eq!(
+        latest_value(&runtime, child, b"inherited"),
+        Some(b"v".to_vec())
+    );
+}
+
+/// #3922, direction control: when one of two children materializes, the
+/// other still inherits the deleted source's tables through its own manifest,
+/// so they survive the close and the reopen.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_sibling_still_inheriting_keeps_a_deleted_sources_tables_when_its_twin_materializes() {
+    let root = temp_dir_for_api_test("materialized-twin-sibling-inherits");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let mut runtime = StorageRuntime::open_with_backend(deterministic_durable_options(), backend)
+        .expect("open")
+        .into_runtime();
+    let source = branch_with(0x5a);
+    let twin = branch_with(0x5b);
+    let sibling = branch_with(0x5c);
+    runtime
+        .branch(&branch_request(source, BranchAction::Create))
+        .expect("create the source");
+    commit_and_flush(&mut runtime, source, b"inherited");
+    let inherited = branch_data_objects(&root, source);
+    assert!(!inherited.is_empty(), "the source flushed a table");
+    for child in [twin, sibling] {
+        runtime
+            .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
+            .expect("fork a child");
+    }
+    runtime
+        .branch(&branch_request(source, BranchAction::Delete))
+        .expect("delete the source");
+    let outcome = runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Materialize,
+            MaintenanceScope::Branch(twin),
+        ))
+        .expect("materialize the twin");
+    assert_eq!(
+        outcome.status(),
+        MaintenanceSummaryStatus::Completed,
+        "{outcome:?}"
+    );
+    drain_maintenance_to_idle(&mut runtime);
+    runtime.close().expect("close");
+
+    assert_eq!(
+        branch_data_objects(&root, source),
+        inherited,
+        "the sibling's manifest still names the source's tables"
+    );
+    let reopened = reopen_and_drain(backend);
+    for child in [twin, sibling] {
+        assert_eq!(
+            latest_value(&reopened, child, b"inherited"),
+            Some(b"v".to_vec()),
+            "{child:?}"
+        );
+    }
+}
+
 /// #3834: the delete removes a branch's manifest only once its tombstone is
 /// durable. A delete whose catalog publish fails keeps the manifest, so a
 /// crash recovers the branch, still active, from it. A checkpoint has already
