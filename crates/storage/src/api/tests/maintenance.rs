@@ -202,15 +202,15 @@ fn api_checkpoint_returns_watermark_facts() {
 
 #[test]
 #[cfg(feature = "localfs")]
-fn checkpoint_defers_while_a_fork_holds_unmaterialized_inherited_layers() {
+fn test_a_checkpoint_covers_a_branch_that_is_a_fork() {
     let mut runtime = open_durable_runtime_with_options(
-        "checkpoint-fork-inherited-defers",
+        "checkpoint-fork-inherited",
         StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard),
     );
     runtime
         .commit(&put_batch(b"base-row", b"value"))
         .expect("commit base");
-    // Seal an owned table on the seeded branch so the fork is COW-structural:
+    // Seal an owned table on the seeded branch so the fork is copy-on-write:
     // the child references that table through an inherited layer and owns no
     // tables of its own.
     let flush = runtime
@@ -221,12 +221,18 @@ fn checkpoint_defers_while_a_fork_holds_unmaterialized_inherited_layers() {
         .expect("flush outcome");
     assert_eq!(flush.status(), MaintenanceSummaryStatus::Completed);
     fork_branch(&mut runtime, branch_with(0xC5));
+    assert_eq!(
+        runtime
+            .branch_source_layout_for_test(branch_with(0xC5))
+            .expect("fork layout")
+            .inherited_layers(),
+        1
+    );
 
-    // The fork's inherited layers are not materialized yet, so a checkpoint
-    // cannot include it. That is a structural deferral — the same posture as
-    // the durable-base guard one state later in the fork's lifecycle — never
-    // a hard task failure (#2798 recorded failed_precondition.lifecycle.
-    // branch_runtime here and tripped the stress lane's failure gate).
+    // #3916: a checkpoint stores only each branch's unflushed rows; the
+    // fork's inherited rows live in its table manifest, so its layer is no
+    // reason to defer. The deferral this used to pin stopped every checkpoint
+    // in the database while any fork lived, and with them all WAL reclaim.
     let outcome = runtime
         .maintenance(&MaintenanceRequest::new(
             MaintenanceTask::Checkpoint,
@@ -235,14 +241,11 @@ fn checkpoint_defers_while_a_fork_holds_unmaterialized_inherited_layers() {
         .expect("checkpoint outcome");
     assert_eq!(
         outcome.status(),
-        MaintenanceSummaryStatus::Deferred,
+        MaintenanceSummaryStatus::Completed,
         "{outcome:?}"
     );
-    assert_eq!(
-        outcome.reason_class(),
-        Some(MaintenanceReasonClass::Deferred),
-        "{outcome:?}"
-    );
+    assert!(outcome.snapshot_id().is_some(), "{outcome:?}");
+    assert_eq!(outcome.source_error_code(), None, "{outcome:?}");
 }
 
 #[test]

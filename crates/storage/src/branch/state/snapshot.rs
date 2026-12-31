@@ -290,18 +290,15 @@ impl BranchLocalState {
     /// make the snapshot O(database size) and can exceed the snapshot decode
     /// ceiling. Every delta row has `commit_version > flush_watermark`, so at
     /// recovery a delta row is strictly newer than any manifest-resident owned row
-    /// at the same physical key.
+    /// at the same physical key. A fork's inherited rows are never in the delta:
+    /// they live in its source's tables, which the fork's manifest references
+    /// (#3916).
     pub(crate) fn checkpoint_rows(
         &self,
         watermark: CommitVersion,
     ) -> BranchRuntimeResult<Vec<StorageRow>> {
         if watermark == CommitVersion::ZERO {
             return Ok(Vec::new());
-        }
-        if !self.inherited_layers.is_empty() {
-            return Err(BranchRuntimeError::InvalidBranchState {
-                reason: "checkpoint requires inherited layers to be materialized first",
-            });
         }
 
         let mut rows = Vec::new();

@@ -5,9 +5,9 @@ use super::{commit_error, manifest_error, require_admitted, wal_error};
 use crate::branch::state::BranchLocalState;
 use crate::commit::CommitRuntimeError;
 use crate::lifecycle::checkpoint::{
-    checkpoint_durable_runtime_with_budget, checkpoint_structural_deferral, truncate_wal,
-    wal_truncation_request_from_maintenance_task, CheckpointStructuralDeferral,
-    LifecycleCheckpointOutcome, LifecycleCheckpointRequest, LifecycleCheckpointStatus,
+    checkpoint_durable_runtime_with_budget, truncate_wal,
+    wal_truncation_request_from_maintenance_task, LifecycleCheckpointOutcome,
+    LifecycleCheckpointRequest, LifecycleCheckpointStatus,
 };
 use crate::lifecycle::compaction::{
     materialization_request_from_maintenance_task, materialize_durable_branch,
@@ -55,10 +55,6 @@ pub(crate) enum LifecycleCloseReclaimBudget {
     Bounded(Duration),
 }
 
-/// Space-reclamation contract §3.1 (slice 7): the single decision the close
-/// path takes about its checkpoint — the budget gate first (a disabled budget
-/// skips every close-time reclaim), then the registry's structural deferral,
-/// then whether anything sits above the retention watermark.
 /// #3625: the unflushed delta (active plus frozen memtable bytes) at or
 /// above which a clean close flushes a branch into tables before its
 /// checkpoint. Snapshot rows are stored uncompressed while tables are
@@ -99,22 +95,24 @@ pub(crate) const fn close_checkpoint_retries_after(status: LifecycleCheckpointSt
     matches!(status, LifecycleCheckpointStatus::DeferredDeltaExceedsCap)
 }
 
+/// Space-reclamation contract §3.1 (slice 7): the single decision the close
+/// path takes about its checkpoint — the budget gate first (a disabled budget
+/// skips every close-time reclaim), then whether anything sits above the
+/// retention watermark. A fork is no reason to skip (#3916): a checkpoint
+/// stores only each branch's unflushed rows, and a fork's inherited rows live
+/// in the tables its manifest references.
 pub(crate) const fn close_checkpoint_decision(
     budget: LifecycleCloseReclaimBudget,
-    structural: Option<CheckpointStructuralDeferral>,
     commits_since_checkpoint: u64,
 ) -> CloseCheckpointDecision {
-    match (budget, structural, commits_since_checkpoint) {
-        (LifecycleCloseReclaimBudget::Disabled, _, _) => {
+    match (budget, commits_since_checkpoint) {
+        (LifecycleCloseReclaimBudget::Disabled, _) => {
             CloseCheckpointDecision::Skip(CloseCheckpointSkip::Disabled)
         }
-        (LifecycleCloseReclaimBudget::Bounded(_), Some(deferral), _) => {
-            CloseCheckpointDecision::Skip(CloseCheckpointSkip::Structural(deferral))
-        }
-        (LifecycleCloseReclaimBudget::Bounded(_), None, 0) => {
+        (LifecycleCloseReclaimBudget::Bounded(_), 0) => {
             CloseCheckpointDecision::Skip(CloseCheckpointSkip::NothingNew)
         }
-        (LifecycleCloseReclaimBudget::Bounded(_), None, _) => CloseCheckpointDecision::Publish,
+        (LifecycleCloseReclaimBudget::Bounded(_), _) => CloseCheckpointDecision::Publish,
     }
 }
 
@@ -464,10 +462,8 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         budget: LifecycleCloseReclaimBudget,
         created_at: strata_core::Timestamp,
     ) -> LifecycleResult<CloseCheckpointReport> {
-        let structural =
-            checkpoint_structural_deferral(&self.branch_catalog, self.initial_branch_id)?;
         let commits_since_checkpoint = self.wal_growth_commits_since_checkpoint()?;
-        match close_checkpoint_decision(budget, structural, commits_since_checkpoint) {
+        match close_checkpoint_decision(budget, commits_since_checkpoint) {
             CloseCheckpointDecision::Publish => {}
             CloseCheckpointDecision::Skip(skip) => return Ok(CloseCheckpointReport::Skipped(skip)),
         }
@@ -560,7 +556,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             &self.guard_set,
             || visible_version,
             request,
-            self.initial_branch_id,
             Some(&self.budget),
             &table_is_durable,
         )

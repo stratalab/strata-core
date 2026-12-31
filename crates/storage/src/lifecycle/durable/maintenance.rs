@@ -13,12 +13,12 @@ use crate::format::TableManifest;
 use crate::lifecycle::checkpoint::{
     branch_has_unflushed_rows_at_or_below, checkpoint_durable_rows_with_budget,
     checkpoint_durable_runtime_with_budget,
-    checkpoint_request_from_maintenance_task_with_snapshot_id, checkpoint_structural_deferral,
-    persist_flush_watermark, persist_flush_watermark_with_table_manifest_proof,
-    recovery_health_epoch, truncate_wal, wal_truncation_request_from_maintenance_task,
-    CheckpointStructuralDeferral, LifecycleCheckpointOutcome, LifecycleCheckpointRequest,
-    LifecycleCheckpointStatus, LifecycleFlushWatermarkOutcome, LifecycleFlushWatermarkProof,
-    LifecycleTableManifestFlushCoverageProof, LifecycleWalTruncationOutcome,
+    checkpoint_request_from_maintenance_task_with_snapshot_id, persist_flush_watermark,
+    persist_flush_watermark_with_table_manifest_proof, recovery_health_epoch, truncate_wal,
+    wal_truncation_request_from_maintenance_task, LifecycleCheckpointOutcome,
+    LifecycleCheckpointRequest, LifecycleCheckpointStatus, LifecycleFlushWatermarkOutcome,
+    LifecycleFlushWatermarkProof, LifecycleTableManifestFlushCoverageProof,
+    LifecycleWalTruncationOutcome,
 };
 use crate::lifecycle::compaction::{
     bind_materialization_task_for_enqueue, collect_storage_pressure_with_budget,
@@ -1143,7 +1143,6 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             &self.guard_set,
             || self.visible.visible_version(),
             request,
-            self.initial_branch_id,
             Some(&self.budget),
             &table_is_durable,
         )?;
@@ -1687,33 +1686,6 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         ))
     }
 
-    #[allow(
-        dead_code,
-        reason = "pre-public-boundary policy hook is consumed by lifecycle hardening tests"
-    )]
-    /// The multi-branch guard states under which the checkpoint a growth
-    /// trigger would enqueue is structurally deferred at execution:
-    /// enqueue-mirrors-execution, so the policy never feeds the executor
-    /// tasks that can only churn (#2792 — a non-seeded branch with a durable
-    /// table base; the deferral-completion storm livelocked small-core
-    /// hosts) and never hard-fails on the fresh-fork window (#2798 —
-    /// unmaterialized COW inherited layers that `checkpoint_rows` refuses).
-    /// The execution-time guards stay authoritative; while either holds, the
-    /// WAL hard cap is advisory — unbounded growth is the documented V1
-    /// multi-branch trade, and pacing writers against it converts disk
-    /// headroom into unavailability.
-    fn structurally_deferred_checkpoint_reason(&self) -> LifecycleResult<Option<&'static str>> {
-        Ok(
-            checkpoint_structural_deferral(&self.branch_catalog, self.initial_branch_id)?.map(
-                |deferral| match deferral {
-                    CheckpointStructuralDeferral::UnmaterializedInheritedLayers => {
-                        "checkpoint policy deferred while a branch holds unmaterialized inherited layers"
-                    }
-                },
-            ),
-        )
-    }
-
     pub(crate) fn evaluate_wal_growth_policy(
         &mut self,
     ) -> LifecycleResult<LifecycleWalGrowthOutcome> {
@@ -1769,14 +1741,6 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 LifecycleError::InvalidLifecycleState {
                     reason: "checkpoint policy deferred while branch commit guard is active",
                 },
-            ));
-        }
-        if let Some(reason) = self.structurally_deferred_checkpoint_reason()? {
-            return Ok(LifecycleWalGrowthOutcome::deferred(
-                facts,
-                commits_since_checkpoint,
-                Some(trigger),
-                LifecycleError::InvalidLifecycleState { reason },
             ));
         }
         if let Some(error) = policy_admission_error(self.state) {
@@ -2199,28 +2163,6 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 MaintenanceOutcomeStatus::Deferred,
             )
             .with_reason("checkpoint deferred: outstanding table-manifest publish debt");
-            let outcome = self.maintenance.finish_started(task, outcome, false)?;
-            self.record_optional_maintenance_health(&Ok(Some(outcome.clone())));
-            return Ok(Some(DurableBackgroundMaintenanceStep::completed(outcome)));
-        }
-        // TCP4.14: one registry decides structural deferral for BOTH this
-        // execution-time arm and every enqueue/pacing site (#2792, #2798). The
-        // multi-branch durable-base guard is gone (space-reclamation contract
-        // §3.2, slice 12): recovery decides per branch from the snapshot's
-        // recorded durable-base set.
-        if let Some(deferral) =
-            checkpoint_structural_deferral(&self.branch_catalog, self.initial_branch_id)?
-        {
-            let reason = match deferral {
-                CheckpointStructuralDeferral::UnmaterializedInheritedLayers => {
-                    "checkpoint deferred: branch holds unmaterialized inherited layers"
-                }
-            };
-            let outcome = MaintenanceOutcome::new(
-                crate::lifecycle::MaintenanceTaskKind::Checkpoint,
-                MaintenanceOutcomeStatus::Deferred,
-            )
-            .with_reason(reason);
             let outcome = self.maintenance.finish_started(task, outcome, false)?;
             self.record_optional_maintenance_health(&Ok(Some(outcome.clone())));
             return Ok(Some(DurableBackgroundMaintenanceStep::completed(outcome)));
@@ -5165,7 +5107,6 @@ impl MaintenanceTaskRunner for DurableCheckpointMaintenanceRunner<'_, '_> {
             self.guard_set,
             || self.visible.visible_version(),
             &request,
-            self.initial_branch_id,
             Some(self.budget),
             &table_is_durable,
         )?;

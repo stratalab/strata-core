@@ -176,8 +176,11 @@ fn checkpoint_rows_exclude_materialized_owned_rows() {
     assert!(rows.is_empty());
 }
 
+/// #3916: a fork's checkpoint rows are its own unflushed rows and nothing
+/// else. Its inherited rows stay in the source's tables, which its manifest
+/// references, so a live inherited layer is no reason to refuse.
 #[test]
-fn checkpoint_rows_require_inherited_layers_to_be_materialized() {
+fn checkpoint_rows_of_a_fork_are_its_own_unflushed_rows() {
     let source = branch_id(0x39);
     let child = branch_id(0x3a);
     let mut source_state = BranchLocalState::empty(source);
@@ -186,20 +189,20 @@ fn checkpoint_rows_require_inherited_layers_to_be_materialized() {
         .expect("append source row");
     source_state.rotate_active();
     flush_cache_branch(&mut source_state, &flush_request(source)).expect("flush source row");
-    let (child_state, fork) = source_state
+    let (mut child_state, _fork) = source_state
         .fork_into_empty_child(child)
         .expect("fork child");
+    assert_eq!(child_state.inherited_layers().len(), 1);
+    let own = put_row(child, 2, b"own-row", b"value");
+    child_state
+        .append_committed_row(own.clone())
+        .expect("append the fork's own row");
 
-    let error = child_state
-        .checkpoint_rows(fork.fork_version())
-        .expect_err("live inherited layer rejects");
+    let rows = child_state
+        .checkpoint_rows(CommitVersion::new(2))
+        .expect("a fork's checkpoint rows");
 
-    assert_eq!(
-        error,
-        crate::branch::error::BranchRuntimeError::InvalidBranchState {
-            reason: "checkpoint requires inherited layers to be materialized first",
-        }
-    );
+    assert_eq!(rows, vec![own]);
 }
 
 #[test]

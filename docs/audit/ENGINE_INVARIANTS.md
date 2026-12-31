@@ -411,10 +411,26 @@ child depends on it (this is a hard invariant pair, not a warning-with-data-loss
 because the delete first records the manifest of a layered child whose fork-time manifest
 publish failed, which would otherwise recover layer-less (#3835).
 
+A checkpoint covers a layered child like any other branch (#3916), which rests on three
+facts. A fork writes nothing to the WAL: its durable record is the branch catalog, the
+child's manifest and any fork table, so a WAL truncation never releases fork state. A
+layered child holds no row at or below its `created_at` outside a table its manifest
+lists, so the install fence that drops a branch's checkpoint rows at or below `created_at`
+drops none of a layered child's own rows. And the non-seeded checkpoint install appends
+to the manifest-recovered state, layers included; the snapshot's durable-base record
+(which counts owned durable tables only, so a child holding only layers is recorded as
+having none) decides orphan detection, never whether the layers are kept.
+
 **Audit**: Find `recover_per_branch_table_manifests` and the rebuild loop
 (`lifecycle/durable/bootstrap.rs`). Verify manifest recovery completes before any rebuild,
 the loop converges for fork chains, and the Deleted-source skip is paired with DUR-008's
-delete refusal.
+delete refusal. For the checkpoint facts: WAL records carry commit rows only
+(`format/wal.rs`); `install_non_seeded_checkpoint_rows` (`lifecycle/durable/bootstrap.rs`)
+clones the manifest-recovered branch state before appending;
+`test_a_fork_recovers_from_a_checkpoint_and_its_wal_tail_after_a_crash`
+(api/tests/fork_reopen.rs) pins both durable-base records, and
+`durable_fork_child_manifest_crash_window_recovers_via_rebuild` (api/tests/branch.rs) a
+lost child manifest after a close-time checkpoint.
 
 ### COW-006: Post-recovery reachability is recomputed, never trusted
 
@@ -1917,7 +1933,7 @@ it would wedge the engine exactly when pressure is highest. The split is the
 
 **Audit**: Verify `defers_optional_maintenance` (`lifecycle/budget.rs`) gates the optional
 compaction sites (`lifecycle/compaction.rs`, `lifecycle/durable/maintenance.rs`) and that no
-required-admission arm consults it. DUR-009's registry law governs the predicate's
+required-admission arm consults it. DUR-009's mirroring rule governs the predicate's
 authority.
 
 ### SCALE-012: The graph analytics budget gates snapshot construction only
@@ -2229,8 +2245,19 @@ pin the publish re-check and the confirmed-frontier test;
 ### DUR-009: Enqueue mirrors execution
 
 Every maintenance scheduling site (enqueue, pacing, growth policy) consults the same
-structural-deferral predicate registry as the execution-time deferral arms. A task kind
-whose scheduling and execution disagree churns (#2792) or hard-fails (#2798).
+structural-deferral predicates as the execution-time deferral arms. A task kind whose
+scheduling and execution disagree churns (#2792) or hard-fails (#2798). The checkpoint's
+registry (`checkpoint_structural_deferral`) held one variant, the copy-on-write fork
+window (`any_branch_holds_unmaterialized_inherited_layers`, #2798): any branch holding an
+inherited layer deferred every checkpoint. It was vestigial once checkpoints stored only
+each branch's unflushed rows (`6a69e296d`, June 2026), and while such a fork lived a
+multi-branch database, which reclaims WAL only through a checkpoint, never reclaimed its
+WAL (#3916). It was deleted with the registry and its guard
+(`scheduling_composition_guard.rs`), so no guard test enforces this rule today. The
+checkpoint keeps one execution-time deferral the scheduling sites do not consult:
+outstanding table-manifest publish debt (`has_outstanding_manifest_debt`, checked by
+the foreground checkpoint runner and the background starter), which the next manifest
+publish clears.
 
 A branch-scoped task legally races a branch delete (#2859 family F): the target's
 descriptor survives with status Deleted. Every consumption point cancels such a task
@@ -2242,10 +2269,17 @@ the foreground runner (started after delete), the background starter (started af
 delete), and the background publish phase (deleted between the off-lock build and the
 install — the built objects are unreferenced and the sweep reclaims them).
 
-**Audit**: `checkpoint_structural_deferral` is the single authority (raw predicates are
-private — a divergent consumer must be uncompilable); `scheduling_composition_guard.rs`
-pins the shape and the anti-churn oracle. New task kinds add registry variants, never
-ad-hoc arms. Deleted-scope cancel: `branch_is_deleted` (`branch_lifecycle.rs`) +
+**Audit**: a new structural deferral is one function consulted by the enqueue, pacing
+and execution sites alike (raw predicates private, so a divergent consumer is
+uncompilable), with a guard test pinning that shape and an anti-churn test; never
+ad-hoc arms. A fork is not a structural deferral:
+`test_a_checkpoint_covers_a_branch_that_is_a_fork` (api/tests/maintenance.rs),
+`close_checkpoint_covers_a_fresh_fork` (lifecycle/tests/close_checkpoint.rs) and
+`wal_growth_policy_enqueues_a_checkpoint_while_a_branch_is_a_fork`
+(lifecycle/tests/commit_hardening.rs) pin the three surfaces;
+`test_a_close_reclaims_the_wal_while_a_branch_is_a_fork` (api/tests/fork_reopen.rs) is
+the end-to-end repro, and `test_a_fork_recovers_from_a_checkpoint_and_its_wal_tail_after_a_crash`
+(same file) pins recovery through such a checkpoint. Deleted-scope cancel: `branch_is_deleted` (`branch_lifecycle.rs`) +
 `deleted_scope_canceled_outcome` arms in `run_compaction_maintenance_task`,
 `start_background_compaction_task`, `run_flush_maintenance_task`, the background flush
 starter, `begin_flush_publish`, and `begin_compaction_publish`
@@ -2257,11 +2291,10 @@ starter, `begin_flush_publish`, and `begin_compaction_publish`
 whole-DB DST deep seeds 24 30 38 88 122 220 237 332 364 are the volume lane.
 
 One documented exception (1.2.6, slice 6): the checkpoint's size-based
-`DeferredDeltaExceedsCap` is decided when the rows are collected, not by the
-enqueue-side registry, because the delta size is unknown until then. It does
-not break mirroring: the deferral chains exactly one flush per active branch and
-one retried checkpoint (`chain_flush_and_checkpoint_after_delta_cap`), each of
-which the registry admits normally.
+`DeferredDeltaExceedsCap` is decided when the rows are collected, not at enqueue,
+because the delta size is unknown until then. It does not break mirroring: the
+deferral chains exactly one flush per active branch and one retried checkpoint
+(`chain_flush_and_checkpoint_after_delta_cap`), each of which is admitted normally.
 
 ### DUR-010: Recovery combines a checkpoint with whatever base the branch has
 
