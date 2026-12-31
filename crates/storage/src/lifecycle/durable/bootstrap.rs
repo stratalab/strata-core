@@ -4273,18 +4273,25 @@ fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> Li
             }
 
             let mut staged = branch_catalog.branch_state(descriptor.branch_id())?.clone();
+            // A previous reopen's rebuild may already sit durably in the child's
+            // owned tables (a flush seals the re-materialized memtable), and WAL
+            // replay or checkpoint installs may have re-applied rows to the active
+            // memtable. Re-appending any of those would put a second copy of the
+            // internal key into the branch stack — the next flush seals it and the
+            // next compaction fails on the duplicate. Elide by key across the whole
+            // local stack; a duplicate that still surfaces past this probe is real
+            // corruption and fails recovery loudly. One batched probe, in the rows'
+            // key order, decodes each owned data block once rather than once per
+            // row (#3906). Probing before the appends is exact: the rows' internal
+            // keys are unique, so no append can hold a later row's key.
+            let keys = rows
+                .iter()
+                .map(crate::table::TableInternalKeyBytes::from_row)
+                .collect::<Vec<_>>();
+            let present = staged.contains_internal_keys(&keys).map_err(branch_error)?;
             let mut appended_for_branch = 0;
-            for row in rows {
-                // A previous reopen's rebuild may already sit durably in the child's
-                // owned tables (a flush seals the re-materialized memtable), and WAL
-                // replay or checkpoint installs may have re-applied rows to the active
-                // memtable. Re-appending any of those would put a second copy of the
-                // internal key into the branch stack — the next flush seals it and the
-                // next compaction fails on the duplicate. Elide by key across the whole
-                // local stack; a duplicate that still surfaces past this probe is real
-                // corruption and fails recovery loudly.
-                let key = crate::table::TableInternalKeyBytes::from_row(&row);
-                if staged.contains_internal_key(&key).map_err(branch_error)? {
+            for (row, present) in rows.into_iter().zip(present) {
+                if present {
                     continue;
                 }
                 staged.append_committed_row(row).map_err(branch_error)?;

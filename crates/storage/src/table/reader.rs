@@ -419,6 +419,19 @@ impl<'a> TableReaderRows<'a> {
         }
     }
 
+    fn try_contains_exact_keys<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k TableInternalKeyBytes>,
+    ) -> TableRuntimeResult<Vec<bool>> {
+        match self {
+            Self::Eager(rows) => Ok(keys
+                .into_iter()
+                .map(|key| rows_contain_exact(rows.rows(), key))
+                .collect()),
+            Self::Lazy(rows) => rows.try_contains_exact_keys(keys),
+        }
+    }
+
     fn try_seek_prepared_point(
         &self,
         lookup: &TablePreparedPointLookup,
@@ -558,6 +571,40 @@ impl<'a> LazyTableRows<'a> {
             .state
             .read_data_block_rows(block_index, TableReadTrust::AlwaysVerify)?;
         Ok(find_exact_in_rows(&rows, key))
+    }
+
+    /// `try_get_exact(key).is_some()` for each key, keeping the last data block
+    /// it decoded: keys in order decode each block at most once (#3906).
+    fn try_contains_exact_keys<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k TableInternalKeyBytes>,
+    ) -> TableRuntimeResult<Vec<bool>> {
+        if let Some(rows) = self.rows.get() {
+            return match rows {
+                Ok(rows) => Ok(keys
+                    .into_iter()
+                    .map(|key| rows_contain_exact(rows, key))
+                    .collect()),
+                Err(error) => Err(error.clone()),
+            };
+        }
+        let mut decoded_block = None;
+        let mut decoded_rows = Vec::new();
+        let mut present = Vec::new();
+        for key in keys {
+            let Some(block_index) = find_index_entry_for_key(&self.state.metadata, key) else {
+                present.push(false);
+                continue;
+            };
+            if decoded_block != Some(block_index) {
+                decoded_rows = self
+                    .state
+                    .read_data_block_rows(block_index, TableReadTrust::AlwaysVerify)?;
+                decoded_block = Some(block_index);
+            }
+            present.push(rows_contain_exact(&decoded_rows, key));
+        }
+        Ok(present)
     }
 
     fn try_seek_prepared_point_candidate(
@@ -1388,6 +1435,16 @@ impl<'a> ImmutableTableReader<'a> {
         key: &TableInternalKeyBytes,
     ) -> TableRuntimeResult<Option<TableRow>> {
         self.rows.try_get_exact(key)
+    }
+
+    /// Whether this table holds each key exactly, one answer per key in the
+    /// order given: the batched form of [`try_get_exact`](Self::try_get_exact).
+    /// Keys given in sorted order decode each data block at most once.
+    pub(crate) fn try_contains_exact_keys<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k TableInternalKeyBytes>,
+    ) -> TableRuntimeResult<Vec<bool>> {
+        self.rows.try_contains_exact_keys(keys)
     }
 
     pub(crate) fn seek_physical_key(
@@ -2319,6 +2376,10 @@ fn find_exact_in_rows(rows: &[TableRow], key: &TableInternalKeyBytes) -> Option<
     rows.binary_search_by(|row| row.key().cmp(key))
         .ok()
         .map(|index| rows[index].clone())
+}
+
+fn rows_contain_exact(rows: &[TableRow], key: &TableInternalKeyBytes) -> bool {
+    rows.binary_search_by(|row| row.key().cmp(key)).is_ok()
 }
 
 fn find_index_entry_for_key(

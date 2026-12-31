@@ -2174,10 +2174,15 @@ runs on EVERY reopen of a layer-less child as the last row-installing recovery s
 and a previous reopen's rebuild may already sit durably in the child's owned tables
 (a flush seals the re-materialized memtable). Each snapshot row is elided when its
 internal key is already present anywhere in the child's local stack
-(`contains_internal_key`: active, frozen, owned — layers excluded); a duplicate that
+(`contains_internal_keys`: active, frozen, owned — layers excluded); a duplicate that
 surfaces past the probe fails recovery loudly. Without the elision, the re-flush
 seals a second durable copy of the internal key and the next compaction of the
-child's tables fails on the duplicate (drain error or failure-ring entry).
+child's tables fails on the duplicate (drain error or failure-ring entry). The probe
+is one batch, in the rows' key order, made before any append: the rows' internal keys
+are unique (`fork_snapshot_rows` keys them in a map and `validate_checkpoint_rows`
+requires them strictly sorted), so no append can hold a later row's key, and each
+owned table decodes a data block at most once. One probe per row decoded a block per row and cost 3.9 s per
+open for a 90k-row eager child (#3906).
 
 **Audit**: `require_no_recovery_dependent_children` (branch catalog) called from the
 durable delete only; `branch_delete_refused_while_layerless_fork_children_live`,
@@ -2197,11 +2202,17 @@ table-catalog predicate passed by both durable fork wrappers (`bootstrap.rs`);
 `refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest` (api tests)
 pin the two failure legs, the layered-delete test above pins the durable-COW keep
 direction. Rebuild idempotence: the elision loop in `rebuild_fork_snapshot_rows`
-(`lifecycle/durable/bootstrap.rs`) over `contains_internal_key`
-(`branch/state.rs`); `durable_layerless_fork_rebuild_elides_rows_already_flushed_durable`
+(`lifecycle/durable/bootstrap.rs`) over `contains_internal_keys`
+(`branch/state.rs`), whose owned-table leg is `try_contains_exact_keys`
+(`table/reader.rs`); `durable_layerless_fork_rebuild_elides_rows_already_flushed_durable`
 (api/tests/branch.rs) pins the reopen/flush/compact choreography end to end,
-`contains_internal_key_probes_the_whole_local_stack` (branch/tests/flush_install.rs)
-pins the probe truth table. Origin: #2820; durability gate: #2855 (DST seeds 183,
+`contains_internal_key_probes_the_whole_local_stack` and
+`contains_internal_keys_answers_each_key_across_the_whole_local_stack`
+(branch/tests/flush_install.rs) pin the probe truth tables,
+`test_batched_exact_lookup_agrees_with_point_lookup_and_reads_each_block_once`
+(table/tests/reader.rs) pins the reader leg, eager and lazy, against the eager reader's
+`try_get_exact`, and the lazy reader's one read per block, and `test_reopening_an_eager_fork_child_does_not_decode_a_block_per_row`
+(api/tests/branch.rs, `perf-trace`) pins the cost at the call site. Origin: #2820; durability gate: #2855 (DST seeds 183,
 134); rebuild idempotence: #2859 family A (DST seed 794 canonical, 29 deep-shape
 seeds incl. 116/22). The pruning rule (#3822): verify both pruning gate sites call
 `fork_children_copies_are_durable`, that it checks every fork child of the source, not only

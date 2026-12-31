@@ -1563,6 +1563,73 @@ fn test_a_fork_after_a_small_first_session_shares_the_source_tables() {
     );
 }
 
+/// Every open rebuilds a layer-less fork child from its source
+/// (`rebuild_fork_snapshot_rows`) and skips each row the child already holds.
+/// A durable eager child holds them all, in owned tables. The check must
+/// decode each of those tables' data blocks once, not once per row: a probe
+/// per row cost 3.9 s per command on a 90k-row child.
+#[cfg(all(feature = "localfs", feature = "perf-trace"))]
+#[test]
+fn test_reopening_an_eager_fork_child_does_not_decode_a_block_per_row() {
+    const ROWS: u64 = 500;
+    let root = temp_dir_for_api_test("eager-fork-child-reopen-block-decodes");
+    let backend = StorageBackend::local_fs(root);
+    let child = branch_with(0x93);
+    {
+        let mut runtime = open_durable_at(&backend);
+        // Under the close's flush threshold, so the source stays unflushed and
+        // the fork copies its rows instead of sharing tables.
+        for index in 0..ROWS {
+            let key = format!("fork-row-{index:04}");
+            put_at(&mut runtime, branch(), key.as_bytes(), b"v", 10 + index);
+        }
+        runtime
+            .branch(&branch_request(
+                child,
+                BranchAction::ForkCurrent { source: branch() },
+            ))
+            .expect("fork");
+        runtime.close().expect("fork close");
+    }
+    {
+        // Seal whatever the first reopen's rebuild put in the child's
+        // memtable, so the next open finds every row in an owned table.
+        let mut runtime = open_durable_at(&backend);
+        flush_branch(&mut runtime, child);
+        runtime.close().expect("flush close");
+    }
+
+    let capture = crate::observability::perf_trace::begin_test_capture();
+    let runtime = open_durable_at(&backend);
+    let decodes = crate::observability::perf_trace::snapshot().table_data_block_decodes();
+    drop(capture);
+
+    let layout = runtime
+        .branch_source_layout_for_test(child)
+        .expect("child layout");
+    assert_eq!(
+        layout.inherited_layers(),
+        0,
+        "the child must be a layer-less copy, so the open rebuilds it: {layout:?}",
+    );
+    // The rest of the open decodes a few blocks per table (65 in all here,
+    // against 560 with a probe per row), so half a decode per row separates
+    // the two with room on both sides.
+    assert!(
+        decodes < ROWS / 2,
+        "the open decoded {decodes} data blocks for a {ROWS}-row child: the rebuild must not \
+         decode a block per row",
+    );
+    assert_eq!(
+        read_value(&runtime, child, b"fork-row-0000"),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(
+        read_value(&runtime, child, b"fork-row-0499"),
+        Some(b"v".to_vec())
+    );
+}
+
 /// What one drain round observed about the maintenance queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DrainRound {
