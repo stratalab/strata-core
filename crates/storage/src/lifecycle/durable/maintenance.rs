@@ -4035,10 +4035,12 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         self.run_materialization_maintenance_task(task.id())
     }
 
+    // The return type is spelled out rather than `LifecycleResult` so the mutation gate can build
+    // this function's `Ok`/`Err` mutants (#3337).
     pub(crate) fn run_materialization_maintenance_task(
         &mut self,
         task_id: MaintenanceTaskId,
-    ) -> LifecycleResult<Option<MaintenanceOutcome>> {
+    ) -> Result<Option<MaintenanceOutcome>, LifecycleError> {
         let state = self.state;
         let Some(task) = self.maintenance.next_matching_task(|task| {
             task.id() == task_id && task.kind() == MaintenanceTaskKind::Materialization
@@ -4082,6 +4084,10 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             };
             maintenance.run_next_matching(state, &mut runner, |task| task.id() == task_id)
         }?;
+        // BS2.3: materialization replaced inherited layers with owned tables; republish. A stale
+        // current view still names the replaced tables, and the reclaim mark pins every table a
+        // current view names, so a deleted source's tables would outlive the close (#3922).
+        self.publish_branch_snapshot(branch_id);
         if outcome
             .as_ref()
             .is_some_and(table_rewrite_outcome_allows_chain_resubmit)
