@@ -84,13 +84,13 @@ seeds still exercise what they are named for).
 
 | Seed | Why it is named | Recorded trajectory |
 |---|---|---|
-| 0 | Action-histogram pin (kills grammar/label mutants replay twins cannot see) | advance_clock 14, commit 34, delete_branch 4, drain 3, enqueue_checkpoint 4, enqueue_flush 3, fork_at_version 4, fork_current 1, recreate_branch 5; facts: deletes 1, forks 3, recreates 0, deletes_refused 0, forks_unavailable 1, temporal_probes_unavailable 5 |
+| 0 | Action-histogram pin (kills grammar/label mutants replay twins cannot see) | advance_clock 14, commit 34, delete_branch 4, drain 3, enqueue_checkpoint 4, enqueue_flush 3, fork_at_version 4, fork_current 1, recreate_branch 5; facts: deletes 1, forks 3, recreates 0, forks_unavailable 1, temporal_probes_unavailable 5 |
 | 2 | The #2820 → #2823 discovery trajectory (fork + delete-parent + crash; then replay-redundant fork sources). Both fixed; the seed now completes end-to-end and is pinned as `replay_redundant_fork_sources_recover_cleanly` | 3 epochs × 24 steps, completes clean |
 | 4, 5 | Distinct-constant facts pins (seed 4: deletes 2, recreates 1; seed 5: deletes 0) — distinct values across configs keep constant-mutants from coinciding with any single pin | see `facts_accessors_report_distinct_pinned_values` |
 | 10 | #2827 promoted contract: the `SplitRename` model illegally dropped a completed fork-object publish (the production publish discipline dir-fsyncs every file birth); with the model corrected the trajectory completes — `fork_object_publishes_survive_power_loss_models` | completes clean |
 | 11 | Bit-exact replay twin | identical facts across two runs |
 | 28 | #2826 gate-7 pin: cross-generation resurrection — `Always` durability, two clean drops, deleted gen-1 `pool-b0`'s commit (o1 @ v10) resurrects into the gen-2 re-fork seeded from `default` ≤ v9; live oracle green, recovery diverges | fails at epoch 2 reopen until fixed (`pin_2826_*`) |
-| 258 | Was the DUR-008 refusal seed (seed 6 until #3913): a fork-source delete that was refused. Since #3475 a fork flushes its source and its child references the source's tables, so the delete lands while the child lives (deletes 4, deletes_refused 0, fork-source deletes under a live child 2) and recovery survives — `fork_source_deletion_is_legal_and_recovery_survives` | 3 epochs, completes clean |
+| 258 | Was the DUR-008 refusal seed (seed 6 until #3913): a fork-source delete that was refused. Since #3918 no fork copies rows and nothing rebuilds a child from its source, so the refusal is gone and the delete lands while the child lives (deletes 4, fork-source deletes under a live child 2) and recovery survives — `fork_source_deletion_is_legal_and_recovery_survives` | 3 epochs, completes clean |
 
 The first deepened sweep (seeds 0–199, 2026-07-27) failed 66 seeds across
 seven signature families — #2826 (41 seeds, dominant), #2827 (4), and five

@@ -431,7 +431,6 @@ pub(super) struct WholeDbFacts {
     temporal_probes_ok: usize,
     temporal_probes_unavailable: usize,
     forks_unavailable: usize,
-    deletes_refused: usize,
     adopted_watermarks: Vec<(String, u64)>,
     resurrections: usize,
     fail_loud_epochs: usize,
@@ -1585,18 +1584,6 @@ impl WholeDbSim {
                     self.hold_sweep(runtime, step)?;
                 }
             }
-            Err(crate::api::StorageApiError::BranchHasDependentChildren { .. }) => {
-                // DUR-008 (#2820): deleting a fork source that a layer-less
-                // child's recovery depends on is refused. A seeded no-op; the
-                // branch stays alive.
-                //
-                // Matched on the typed variant, not on a prefix of the reason
-                // string — the string was the only discriminant until #3196
-                // gave the condition its own variant, and a reworded reason
-                // would have silently reclassified the refusal as a hard error
-                // here.
-                self.facts.deletes_refused += 1;
-            }
             Err(err) => return Err(self.error(step, format!("delete: {err:?}"))),
         }
         Ok(())
@@ -2147,11 +2134,11 @@ mod tests {
     }
 
     /// Was the #2820 DUR-008 refusal: a durable delete refused a fork source
-    /// that a layer-less child's recovery depended on. A fork now flushes its
-    /// source and its child references the source's tables (#3475), so no
-    /// child depends on its source's recovery: seed 258's once-refused delete
-    /// of a fork source lands while the child lives, and every reopen after
-    /// it recovers the child from its own chain (COW-009).
+    /// that a layer-less child's recovery depended on. No fork copies rows and
+    /// nothing rebuilds a child from its source (#3918), so the refusal is
+    /// gone: seed 258's once-refused delete of a fork source lands while the
+    /// child lives, and every reopen after it recovers the child from its own
+    /// chain (COW-009).
     #[test]
     fn fork_source_deletion_is_legal_and_recovery_survives() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -2160,11 +2147,10 @@ mod tests {
         assert_eq!(
             (
                 facts.deletes,
-                facts.deletes_refused,
                 facts.fork_sources_deleted_under_live_children,
             ),
-            (4, 0, 2),
-            "(deletes, deletes_refused, fork_sources_deleted_under_live_children): {facts:?}"
+            (4, 2),
+            "(deletes, fork_sources_deleted_under_live_children): {facts:?}"
         );
     }
 
@@ -2546,13 +2532,12 @@ mod tests {
                 facts.deletes,
                 facts.forks,
                 facts.recreates,
-                facts.deletes_refused,
                 facts.forks_unavailable,
                 facts.temporal_probes_unavailable,
             ),
             // Re-pinned for slice 13 (the grammar and endings changed).
-            (2, 3, 2, 0, 0, 0),
-            "per-run facts drifted: (deletes, forks, recreates, deletes_refused, forks_unavailable, probes_unavailable)",
+            (2, 3, 2, 0, 0),
+            "per-run facts drifted: (deletes, forks, recreates, forks_unavailable, probes_unavailable)",
         );
         // The session reclaim ledgers, folded across epochs: a constant of
         // the seed like every other counter.

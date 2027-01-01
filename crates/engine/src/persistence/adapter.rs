@@ -1696,10 +1696,6 @@ const fn persistence_code(error: &StorageApiError) -> (&'static str, &'static st
             "corruption.engine.persistence_recovery",
             "persistence recovery reported degraded state",
         ),
-        StorageApiError::BranchHasDependentChildren { .. } => (
-            "failed_precondition.engine.branch_has_children",
-            "branch is the source of a fork that still depends on it",
-        ),
         StorageApiError::LowerLayer { .. } => (
             "unavailable.engine.persistence",
             "persistence lower layer is unavailable",
@@ -1864,8 +1860,7 @@ fn storage_error_details(error: &StorageApiError) -> Vec<ErrorDetail> {
             details.push(ErrorDetail::new("reason", *reason));
         }
         StorageApiError::BranchNotFound { branch_id }
-        | StorageApiError::BranchAlreadyExists { branch_id }
-        | StorageApiError::BranchHasDependentChildren { branch_id } => {
+        | StorageApiError::BranchAlreadyExists { branch_id } => {
             details.push(ErrorDetail::new("branch_id", branch_id.to_string()));
         }
         StorageApiError::IncompatibleFormat { .. } => details.extend(format_details(error)),
@@ -2373,22 +2368,6 @@ mod tests {
             CommitOutcomeStatus::DefinitelyNotCommitted,
         );
         assert!(error.source_arc().is_some());
-    }
-
-    /// #3196: a delete refused for a dependent fork child maps to its own
-    /// code, whose remedy is deleting the children, not a wait. Since #3917
-    /// no engine fork makes such a child, so the mapping is pinned here.
-    #[test]
-    fn dependent_children_map_to_branch_has_children() {
-        let error = map_storage_error(StorageApiError::BranchHasDependentChildren {
-            branch_id: BranchId::from_bytes([7; BranchId::BYTE_LEN]),
-        });
-        assert_eq!(error.public_class(), ErrorClass::FailedPrecondition);
-        assert_eq!(
-            error.code(),
-            "failed_precondition.engine.branch_has_children"
-        );
-        assert!(!error.retryable());
     }
 
     #[test]

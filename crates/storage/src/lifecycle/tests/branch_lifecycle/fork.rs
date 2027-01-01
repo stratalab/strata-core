@@ -472,12 +472,17 @@ fn fork_at_history_child_excludes_rows_after_requested_version() {
     );
 }
 
+/// #3918: a fork references its source's tables and copies no row, so a
+/// source that still holds a row at or below the fork version outside its
+/// tables is refused, and no child is created. A product fork flushes its
+/// source first (#3475), so only a caller that skips that flush reaches the
+/// refusal. Direction control: rows above the fork version may stay unflushed,
+/// since the fork does not read them.
 #[test]
-fn fork_at_history_falls_back_to_materialization_for_unsealed_in_fork_rows() {
-    // Gate: when a `<= V` row is still in the source's active memtable (not yet sealed into an owned
-    // table), an inherited layer cannot reference it — so the fork must materialize instead of COW.
+fn test_a_fork_refuses_a_source_with_unflushed_rows_at_or_below_the_fork_version() {
     let source = branch_id(12);
     let child = branch_id(13);
+    let above = branch_id(14);
     let mut catalog = catalog_with_branch(source, generation(1));
     {
         let src = catalog
@@ -489,7 +494,7 @@ fn fork_at_history_falls_back_to_materialization_for_unsealed_in_fork_rows() {
             .expect("append v5");
     }
 
-    let outcome = catalog
+    let error = catalog
         .fork_at_retained_version(
             source,
             child,
@@ -498,39 +503,42 @@ fn fork_at_history_falls_back_to_materialization_for_unsealed_in_fork_rows() {
             CommitVersion::new(1),
             None,
         )
-        .expect("fork at retained version");
-
-    // The in-fork row (v2) is unsealed, so the fork materializes: no inherited layer, and the child
-    // owns its own tables.
-    assert_eq!(outcome.inherited_layer_count(), 0);
-    assert_eq!(outcome.inherited_table_count(), 0);
+        .expect_err("a row at or below the fork version is unflushed");
+    assert_eq!(
+        error.code(),
+        "failed_precondition.lifecycle.fork_source_unflushed"
+    );
     assert!(
-        catalog
-            .branch_state(child)
-            .expect("child state")
-            .owned_table_count()
-            > 0,
-        "the materialization fallback gives the child its own tables",
+        catalog.branch_state(child).is_err(),
+        "a refused fork creates no child"
     );
-    // Read equivalence still holds on the fallback path: the child sees v2, not v5.
-    let child_key = physical_key(child, b"history-key");
-    let child_view = catalog.capture_read_view(child).expect("child view");
-    assert_eq!(
-        child_view
-            .latest(&child_key)
-            .expect("child read")
-            .expect("old visible")
-            .row()
-            .value(),
-        b"old"
+
+    // Seal v2 in a table; v5 stays unflushed, above the next fork's version.
+    let mut sealed = catalog_with_branch(source, generation(1));
+    install_owned_rows(
+        &mut sealed,
+        source,
+        &[put_row(source, 2, b"history-key", b"old")],
     );
-    let child_history = child_view
-        .history(&child_key, BranchHistoryOptions::all())
-        .expect("child history");
-    assert_eq!(child_history.len(), 1);
+    sealed
+        .branch_state_mut(source, CommitBranchGenerationGuard::exact(generation(1)))
+        .expect("source state")
+        .append_committed_row(put_row(source, 5, b"history-key", b"new"))
+        .expect("append v5");
+    let outcome = sealed
+        .fork_at_retained_version(
+            source,
+            above,
+            generation(1),
+            CommitVersion::new(2),
+            CommitVersion::new(1),
+            None,
+        )
+        .expect("rows above the fork version do not block it");
+    assert_eq!(outcome.inherited_layer_count(), 1);
     assert_eq!(
-        child_history[0].row().commit_version(),
-        CommitVersion::new(2)
+        latest_value(&mut sealed, above, b"history-key"),
+        Some(b"old".to_vec())
     );
 }
 
@@ -1399,7 +1407,7 @@ fn test_recovery_checks_each_fork_child_against_its_parent() {
 /// against, so it completes from its rows, its own and those its inherited
 /// layers serve, and proves its history. It settles in the same passes as its
 /// siblings, so its own children settle on that proven chain: one reopened
-/// before its parent chain seeded it, and a layer-less (eager) one. A child
+/// before its parent chain seeded it, and a layer-less one. A child
 /// whose parentless parent recovery completed from its rows in the same pass
 /// seeds from that chain.
 #[test]
@@ -1408,7 +1416,7 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
     let lost = branch_id(97);
     let orphan = branch_id(98);
     let orphan_child = branch_id(99);
-    let eager = branch_id(102);
+    let layerless = branch_id(102);
     let rows_root = branch_id(103);
     let rows_child = branch_id(104);
     let mut catalog = catalog_with_branch(branch_id(96), generation(1));
@@ -1425,22 +1433,22 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
     catalog
         .fork_at_retained_version(
             orphan,
-            eager,
+            layerless,
             generation(1),
             CommitVersion::new(5),
             CommitVersion::ZERO,
             None,
         )
-        .expect("fork eager");
-    materialize_every_layer(&mut catalog, eager);
+        .expect("fork the layer-less child");
+    materialize_every_layer(&mut catalog, layerless);
     assert_eq!(
         catalog
-            .branch_state(eager)
-            .expect("eager state")
+            .branch_state(layerless)
+            .expect("layer-less state")
             .inherited_layer_count(),
         0
     );
-    for branch in [orphan_child, eager] {
+    for branch in [orphan_child, layerless] {
         assert_eq!(
             retained_index(&catalog, branch).provenance(),
             Some(TimelineProvenance::ParentChain),
@@ -1471,7 +1479,7 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
             vec![retained_entry(5)],
         ),
         (
-            eager,
+            layerless,
             TimelineProvenance::ParentChain,
             vec![retained_entry(5)],
         ),
@@ -1491,7 +1499,7 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
     }
 }
 
-/// #3766: a layer-less (eager) child whose parent was deleted keeps the
+/// #3766: a layer-less child whose parent was deleted keeps the
 /// entries its index held but proves nothing: proving them would mean reading
 /// all its tables at every open. #3790: a copy-on-write child of that one has
 /// no chain that proves its history either, so it completes from its own rows
@@ -1501,7 +1509,7 @@ fn test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_it
     use crate::timeline_index::TimelineProvenance;
     let root = branch_id(107);
     let lost = branch_id(108);
-    let eager = branch_id(109);
+    let layerless = branch_id(109);
     let cow = branch_id(118);
     let mut catalog = catalog_with_branch(branch_id(96), generation(1));
     create_with_row(&mut catalog, root, 7);
@@ -1514,17 +1522,17 @@ fn test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_it
     catalog
         .fork_at_retained_version(
             lost,
-            eager,
+            layerless,
             generation(1),
             CommitVersion::new(7),
             CommitVersion::ZERO,
             None,
         )
-        .expect("fork eager");
-    materialize_every_layer(&mut catalog, eager);
+        .expect("fork the layer-less child");
+    materialize_every_layer(&mut catalog, layerless);
     catalog
         .fork_at_retained_version(
-            eager,
+            layerless,
             cow,
             generation(1),
             CommitVersion::new(7),
@@ -1538,19 +1546,19 @@ fn test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_it
             .expect("branch state")
             .inherited_layer_count()
     };
-    assert_eq!((layers(eager), layers(cow) > 0), (0, true));
+    assert_eq!((layers(layerless), layers(cow) > 0), (0, true));
     catalog
         .delete_branch(
             lost,
             CommitBranchGenerationGuard::exact(generation(1)),
             None,
         )
-        .expect("delete eager's parent");
+        .expect("delete the layer-less child's parent");
 
     crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
         .expect("post-replay pass");
     for (branch, provenance) in [
-        (eager, TimelineProvenance::UnverifiedFork),
+        (layerless, TimelineProvenance::UnverifiedFork),
         (cow, TimelineProvenance::OwnRows),
     ] {
         let index = retained_index(&catalog, branch);
@@ -1568,7 +1576,7 @@ fn test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_it
 /// from its rows, and those rows are authoritative: a child that copied the
 /// refuted stamp is left unproven too, so its reads resolve from the rows. A
 /// child of that one, and a sibling, complete from their own and inherited
-/// rows. A layer-less (eager) child of a sibling seeds from the sibling's
+/// rows. A layer-less child of a sibling seeds from the sibling's
 /// completed chain.
 #[test]
 fn test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows() {
@@ -1577,7 +1585,7 @@ fn test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows() 
     let middle = branch_id(101);
     let leaf = branch_id(102);
     let unseeded = branch_id(105);
-    let eager = branch_id(106);
+    let layerless = branch_id(106);
     let mut catalog = catalog_with_branch(branch_id(96), generation(1));
     create_with_row(&mut catalog, contradicted, 4);
     catalog
@@ -1593,18 +1601,18 @@ fn test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows() 
     catalog
         .fork_at_retained_version(
             unseeded,
-            eager,
+            layerless,
             generation(1),
             CommitVersion::new(4),
             CommitVersion::ZERO,
             None,
         )
-        .expect("fork eager");
-    materialize_every_layer(&mut catalog, eager);
+        .expect("fork the layer-less child");
+    materialize_every_layer(&mut catalog, layerless);
     assert_eq!(
         catalog
-            .branch_state(eager)
-            .expect("eager state")
+            .branch_state(layerless)
+            .expect("layer-less state")
             .inherited_layer_count(),
         0
     );
@@ -1640,7 +1648,7 @@ fn test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows() 
     for (branch, provenance) in [
         (leaf, TimelineProvenance::OwnRows),
         (unseeded, TimelineProvenance::OwnRows),
-        (eager, TimelineProvenance::ParentChain),
+        (layerless, TimelineProvenance::ParentChain),
     ] {
         let index = retained_index(&catalog, branch);
         assert_eq!(index.provenance(), Some(provenance), "{branch:?}");
@@ -1832,201 +1840,6 @@ fn test_recovery_keeps_an_empty_fork_of_a_deleted_parent_proven() {
         index.materialized_entries(None),
         Some(vec![retained_entry(5)])
     );
-}
-
-/// A row of `key` at `version`, stamped as `put_row` stamps them.
-fn keyed_put_row(branch: BranchId, version: u64, key: Vec<u8>) -> StorageRow {
-    StorageRow::put(
-        PhysicalKey::new(
-            branch,
-            "branch-lifecycle",
-            StorageSpaceId::engine(0x79).expect("storage space"),
-            key,
-        )
-        .expect("physical key"),
-        CommitVersion::new(version),
-        Timestamp::from_micros(version * 100),
-        Timestamp::EPOCH,
-        b"v".to_vec(),
-    )
-}
-
-/// The table a test fork builder hands back: the rows as one in-memory L0
-/// table, standing in for the durable runtime's published object.
-fn fork_table_for_test(
-    child: BranchId,
-    identity: &str,
-    rows: &[StorageRow],
-) -> crate::branch::read::BranchOwnedTable {
-    let identity = crate::table::TableIdentity::new(identity.to_owned()).expect("identity");
-    let artifact =
-        crate::table::ImmutableTableBuilder::new(crate::table::TableBuilderConfig::default())
-            .expect("builder")
-            .build_from_storage_rows(identity.clone(), rows)
-            .expect("built table");
-    let reader = crate::table::ImmutableTableReader::open_bytes(
-        identity.clone(),
-        artifact.into_bytes(),
-        crate::table::TableReaderConfig::default(),
-    )
-    .expect("reader");
-    let descriptor = crate::branch::facts::BranchTableDescriptor::new(
-        identity,
-        reader.facts().clone(),
-        crate::branch::facts::BranchLevel::ZERO,
-    )
-    .expect("descriptor");
-    let extras =
-        crate::table::TableSummaryExtras::from_rows(reader.rows()).expect("table summary extras");
-    crate::branch::read::BranchOwnedTable::new(child, descriptor, reader, extras)
-        .expect("owned table")
-}
-
-/// A source holding `count` unsealed rows, one key each, at versions 1..=count:
-/// with nothing sealed, a fork of it is eager.
-fn catalog_with_unsealed_source(source: BranchId, count: u64) -> LifecycleBranchCatalog {
-    let mut catalog = catalog_with_branch(source, generation(1));
-    let state = catalog
-        .branch_state_mut(source, CommitBranchGenerationGuard::exact(generation(1)))
-        .expect("source state");
-    for version in 1..=count {
-        state
-            .append_committed_row(keyed_put_row(
-                source,
-                version,
-                format!("key-{version:05}").into_bytes(),
-            ))
-            .expect("append");
-    }
-    state.set_retained_history_floor(Some(CommitVersion::new(1)));
-    catalog
-}
-
-/// #3795: an eager fork with a durable-table builder writes the source's
-/// `<= V` rows through it, in chunks the size snapshot install uses, and the
-/// child holds exactly those tables, so its copy is durable from the fork. It
-/// reads the forked state and inherits the source's floor.
-#[test]
-fn test_an_eager_fork_writes_its_rows_through_the_table_builder() {
-    let source = branch_id(120);
-    let child = branch_id(121);
-    let chunk = crate::branch::state::snapshot::SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE as u64;
-    let fork_version = CommitVersion::new(chunk + 1);
-    let mut catalog = catalog_with_unsealed_source(source, chunk + 2);
-    let mut written = Vec::new();
-    let mut builder = |branch: BranchId, _: CommitVersion, rows: Vec<StorageRow>| {
-        let identity = format!("test-fork-{}", written.len());
-        written.push((identity.clone(), rows.len()));
-        Ok(Some(fork_table_for_test(branch, &identity, &rows)))
-    };
-    let outcome = catalog
-        .fork_at_retained_version_with_unsealed_builder(
-            source,
-            child,
-            generation(1),
-            fork_version,
-            CommitVersion::new(1),
-            None,
-            Some(&mut builder),
-            None,
-        )
-        .expect("eager fork");
-    assert_eq!(outcome.inherited_layer_count(), 0);
-    assert_eq!(
-        written.iter().map(|(_, rows)| *rows).collect::<Vec<_>>(),
-        vec![usize::try_from(chunk).expect("chunk"), 1],
-        "the fork-visible rows, in chunks"
-    );
-    let state = catalog.branch_state(child).expect("child state");
-    let mut held = state
-        .owned_levels()
-        .iter()
-        .flatten()
-        .map(|table| table.descriptor().identity().as_str().to_owned())
-        .collect::<Vec<_>>();
-    held.sort();
-    assert_eq!(
-        held,
-        written
-            .iter()
-            .map(|(identity, _)| identity.clone())
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(state.retained_history_floor(), Some(CommitVersion::new(1)));
-    let view = catalog.capture_read_view(child).expect("child view");
-    for (version, present) in [(1, true), (chunk + 1, true), (chunk + 2, false)] {
-        let key = PhysicalKey::new(
-            child,
-            "branch-lifecycle",
-            StorageSpaceId::engine(0x79).expect("storage space"),
-            format!("key-{version:05}").into_bytes(),
-        )
-        .expect("physical key");
-        assert_eq!(
-            view.latest(&key).expect("child read").is_some(),
-            present,
-            "v{version}"
-        );
-    }
-}
-
-/// #3795: when the builder cannot write a chunk, the fork keeps its volatile
-/// copy instead of failing: the child still holds and reads the forked rows,
-/// and none of the tables the builder handed back.
-#[test]
-fn test_an_eager_fork_keeps_its_volatile_copy_when_a_table_cannot_be_written() {
-    let source = branch_id(122);
-    let child = branch_id(123);
-    for refuse in [false, true] {
-        let mut catalog = catalog_with_unsealed_source(source, 3);
-        let mut builder = |branch: BranchId, _: CommitVersion, _rows: Vec<StorageRow>| {
-            if refuse {
-                return Err(LifecycleError::BranchHistoryUnavailable {
-                    branch_id: branch,
-                    reason: "test builder refuses",
-                });
-            }
-            Ok(None)
-        };
-        catalog
-            .fork_at_retained_version_with_unsealed_builder(
-                source,
-                child,
-                generation(1),
-                CommitVersion::new(3),
-                CommitVersion::new(1),
-                None,
-                Some(&mut builder),
-                None,
-            )
-            .expect("the fork still succeeds");
-        let state = catalog.branch_state(child).expect("child state");
-        assert!(state.owned_table_count() > 0, "refuse={refuse}");
-        assert!(
-            state.owned_levels().iter().flatten().all(|table| !table
-                .descriptor()
-                .identity()
-                .as_str()
-                .starts_with("test-fork")),
-            "refuse={refuse}"
-        );
-        let key = PhysicalKey::new(
-            child,
-            "branch-lifecycle",
-            StorageSpaceId::engine(0x79).expect("storage space"),
-            b"key-00003".to_vec(),
-        )
-        .expect("physical key");
-        assert!(
-            catalog
-                .capture_read_view(child)
-                .expect("child view")
-                .latest(&key)
-                .expect("child read")
-                .is_some(),
-            "refuse={refuse}"
-        );
-    }
 }
 
 /// Gives `branch` (a fork child) an owned L0 table holding `rows`, below its
@@ -2351,4 +2164,103 @@ fn test_a_name_recreated_as_a_fork_of_its_descendant_references_the_chain() {
         scan_values(&mut catalog, name, b"j"),
         vec![b"first-only".to_vec()]
     );
+}
+
+/// #3918: a fork whose chain does not fit a child (here, one past the depth
+/// limit) is refused, and no child is created. Before, it copied the source's
+/// rows. A product fork materializes its source until the chain fits (#3917),
+/// so only a caller that skips that step reaches the refusal. Direction
+/// control: the fork of the link one short of the limit fits.
+#[test]
+fn test_a_fork_whose_chain_does_not_fit_a_child_is_refused() {
+    let limit = BranchRuntimeConfig::default().max_inherited_layers();
+    let root = branch_id(140);
+    let mut catalog = catalog_with_branch(root, generation(1));
+    install_owned_rows(&mut catalog, root, &[put_row(root, 1, b"k", b"root")]);
+    let mut source = root;
+    for step in 0..limit {
+        let link = branch_id(141 + u8::try_from(step).expect("a small depth limit"));
+        let version = u64::try_from(step).expect("a small depth limit") + 1;
+        catalog
+            .fork_at_retained_version(
+                source,
+                link,
+                generation(1),
+                CommitVersion::new(version),
+                CommitVersion::ZERO,
+                None,
+            )
+            .expect("a fork within the depth limit");
+        install_owned_rows(
+            &mut catalog,
+            link,
+            &[put_row(link, version + 1, b"link", b"row")],
+        );
+        source = link;
+    }
+    assert_eq!(chain_shape(&catalog, source).len(), limit);
+    let child = branch_id(200);
+    let error = catalog
+        .fork_at_retained_version(
+            source,
+            child,
+            generation(1),
+            CommitVersion::new(u64::try_from(limit).expect("a small depth limit") + 1),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect_err("the chain is one layer past the depth limit");
+    assert_eq!(error.code(), "failed_precondition.lifecycle.branch_runtime");
+    assert!(
+        catalog.branch_state(child).is_err(),
+        "a refused fork creates no child"
+    );
+}
+
+/// #3918: a fork at a version below every row its source holds references
+/// nothing and copies nothing: the child is an empty branch that keeps its
+/// parent link and the source's retained history.
+#[test]
+fn test_a_fork_below_its_sources_first_row_is_an_empty_child() {
+    let parent = branch_id(201);
+    let source = branch_id(202);
+    let child = branch_id(203);
+    let mut catalog = catalog_with_branch(parent, generation(1));
+    catalog
+        .create_branch(source, generation(1), None)
+        .expect("create source");
+    install_owned_rows(&mut catalog, source, &[put_row(source, 5, b"k", b"later")]);
+    // The source pruned below the fork version: the rows it dropped were
+    // history, and the empty child must refuse reads of it too (MVCC-009).
+    catalog
+        .branch_state_mut(source, CommitBranchGenerationGuard::exact(generation(1)))
+        .expect("source state")
+        .set_retained_history_floor(Some(CommitVersion::new(2)));
+
+    let outcome = catalog
+        .fork_at_retained_version(
+            source,
+            child,
+            generation(1),
+            CommitVersion::new(3),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("a fork below the source's first row");
+    assert_eq!(outcome.inherited_layer_count(), 0);
+    assert_eq!(outcome.fork_version(), CommitVersion::new(3));
+    let state = catalog.branch_state(child).expect("child state");
+    assert!(state.is_empty(), "the child holds nothing");
+    assert_eq!(
+        state.retained_history_floor(),
+        Some(CommitVersion::new(2)),
+        "the empty child keeps its source's floor"
+    );
+    assert_eq!(latest_value(&mut catalog, child, b"k"), None);
+    let descriptor = catalog.lookup_descriptor(child).expect("child descriptor");
+    let parent_link = descriptor
+        .parent()
+        .expect("the child keeps its parent link");
+    assert_eq!(parent_link.source_branch_id(), source);
+    assert_eq!(parent_link.fork_version(), CommitVersion::new(3));
 }

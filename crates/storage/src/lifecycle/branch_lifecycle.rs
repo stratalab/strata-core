@@ -7,30 +7,6 @@ use crate::branch::facts::{
     BranchTableReferenceKind,
 };
 use crate::branch::read::{BranchReadView, BranchTimestampCoverage};
-
-/// #2527: builds the hybrid COW fork's unsealed-rows table — one child L0
-/// table over the source's unsealed `<= V` rows (already rewritten to the
-/// child branch). `Ok(None)` declines the hybrid and falls back to the
-/// eager materialization. #3795: it also builds an eager child's durable
-/// tables, one call per chunk of its rows.
-pub(crate) type ForkUnsealedTableBuilder<'a> =
-    &'a mut dyn FnMut(
-        strata_core::BranchId,
-        strata_core::CommitVersion,
-        Vec<crate::row::StorageRow>,
-    ) -> LifecycleResult<Option<BranchOwnedTable>>;
-
-/// #2855: whether a sealed table is durably cataloged — the COW fork's layer
-/// premise. The durable runtime passes its table-catalog lookup; `None`
-/// (cache mode, no recovery) trusts every table. A layer over a VOLATILE
-/// table cannot be manifest-covered, which silently broke every downstream
-/// durability contract (delete-guard exemption, stale-manifest removal,
-/// recovery rebuild skip).
-pub(crate) type ForkSealedTableDurability<'a> = &'a dyn Fn(&crate::table::TableIdentity) -> bool;
-use crate::branch::read::{BranchInheritedLayer, BranchOwnedTable};
-use crate::branch::state::snapshot::{
-    install_snapshot_rows_into_branches, BranchSnapshotInstallRequest,
-};
 use crate::branch::state::BranchLocalState;
 use crate::commit::{
     CommitBranchDescriptor, CommitBranchGeneration, CommitBranchGenerationGuard,
@@ -741,53 +717,6 @@ impl LifecycleBranchCatalog {
         before != self.pinned_snapshots.len()
     }
 
-    /// #2820: whether any active fork child's RECOVERY depends on `branch_id`
-    /// — layer-less (its inherited rows were eagerly copied, not layered) AND
-    /// with non-empty fork-visible rows in this source. Deleting the source
-    /// while such a child lives arms a permanent recovery failure
-    /// (`rebuild_fork_snapshot_rows` re-materializes from the source), so the
-    /// DURABLE runtime's live delete refuses on it — the branch-entry analog
-    /// of the COW-001 segment refcount, scoped exactly to the rebuild's own
-    /// conditions. Layered children (hybrid `fork_current`, #2527) ride
-    /// durably published manifests and segment reachability, and empty forks
-    /// re-materialize nothing: both keep their parent deletable. Cache mode
-    /// has no recovery and replay re-applies history, so neither consults
-    /// this. A checked-out state on either side is treated as dependent
-    /// (fail closed).
-    pub(crate) fn require_no_recovery_dependent_children(
-        &self,
-        branch_id: BranchId,
-    ) -> LifecycleResult<()> {
-        let source_state = self
-            .find_entry_index(branch_id)
-            .and_then(|index| self.entries[index].state.as_ref());
-        for child in self.entries.iter().filter(|entry| {
-            entry.descriptor.status() == LifecycleBranchStatus::Active
-                && entry
-                    .descriptor
-                    .parent()
-                    .is_some_and(|parent| parent.source_branch_id() == branch_id)
-                && entry
-                    .state
-                    .as_ref()
-                    .is_none_or(|state| state.inherited_layers().is_empty())
-        }) {
-            let depends = match (child.descriptor.parent(), source_state) {
-                (Some(parent), Some(source_state)) => !source_state
-                    .fork_snapshot_rows(parent.fork_version(), child.descriptor.branch_id())
-                    .map_err(branch_error)?
-                    .is_empty(),
-                // Checked-out source state (or a parentless match, which the
-                // filter forbids): fail closed.
-                _ => true,
-            };
-            if depends {
-                return Err(LifecycleError::BranchHasRecoveryDependentChildren { branch_id });
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn delete_branch(
         &mut self,
         branch_id: BranchId,
@@ -899,122 +828,13 @@ impl LifecycleBranchCatalog {
         }
     }
 
-    /// #3795: the eager fork child: durable when the caller supplies a table
-    /// builder and every chunk of its rows can be written, else the volatile
-    /// materialized copy.
-    fn eager_fork_child(
-        source: &BranchLocalState,
-        branch_config: BranchRuntimeConfig,
-        destination_branch_id: BranchId,
-        destination_generation: CommitBranchGeneration,
-        fork_version: CommitVersion,
-        builder: Option<ForkUnsealedTableBuilder<'_>>,
-    ) -> LifecycleResult<BranchLocalState> {
-        let durable = match builder {
-            Some(builder) => Self::durable_eager_fork_child(
-                source,
-                branch_config,
-                destination_branch_id,
-                fork_version,
-                builder,
-            )?,
-            None => None,
-        };
-        match durable {
-            Some(child) => Ok(child),
-            None => Self::materialized_fork_child(
-                source,
-                branch_config,
-                destination_branch_id,
-                destination_generation,
-                fork_version,
-            ),
-        }
-    }
-
-    /// #3795 (D1): the eager fork child, durable from the fork. The source's
-    /// `<= V` rows are written through `builder` as published table objects, in
-    /// chunks the size snapshot install uses, and installed as the child's own
-    /// L0 tables, so the child's fork-time manifest can name them and its rows
-    /// and floor come from its own artifacts (R3), not its source. `None` when
-    /// there is nothing to write, or a chunk could not be written (over the
-    /// generated-artifact budget, say): the caller then falls back to the
-    /// volatile materialized child, which recovery rebuilds from its source as
-    /// before.
-    fn durable_eager_fork_child(
-        source: &BranchLocalState,
-        branch_config: BranchRuntimeConfig,
-        destination_branch_id: BranchId,
-        fork_version: CommitVersion,
-        builder: ForkUnsealedTableBuilder<'_>,
-    ) -> LifecycleResult<Option<BranchLocalState>> {
-        let rows = source
-            .fork_snapshot_rows(fork_version, destination_branch_id)
-            .map_err(branch_error)?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut child =
-            BranchLocalState::new(destination_branch_id, branch_config).map_err(branch_error)?;
-        for chunk in
-            rows.chunks(crate::branch::state::snapshot::SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE)
-        {
-            // A chunk that cannot be written leaves the fork to the volatile
-            // copy: the fork must not fail where it succeeded before.
-            let Ok(Some(table)) = builder(destination_branch_id, fork_version, chunk.to_vec())
-            else {
-                return Ok(None);
-            };
-            child.install_l0_table(table).map_err(branch_error)?;
-        }
-        // #3515: as `materialized_fork_child`, the child inherits the floor.
-        child.inherit_retained_history(source);
-        Ok(Some(child))
-    }
-
-    /// The eager fork fallback: materialize the source's whole `<= V` state
-    /// into fresh child tables. O(dataset) — kept for a chain past the depth
-    /// limit or outside the shape rules (#3913; #3917 materializes the source
-    /// instead) and for sources with no durable sealed `<= V` table to
-    /// reference (#2527 moved every other shape to the hybrid COW path). #3795: in the durable
-    /// runtime only when `durable_eager_fork_child` could not write them.
-    fn materialized_fork_child(
-        source: &BranchLocalState,
-        branch_config: BranchRuntimeConfig,
-        destination_branch_id: BranchId,
-        destination_generation: CommitBranchGeneration,
-        fork_version: CommitVersion,
-    ) -> LifecycleResult<BranchLocalState> {
-        let rows = source
-            .fork_snapshot_rows(fork_version, destination_branch_id)
-            .map_err(branch_error)?;
-        let mut states =
-            vec![BranchLocalState::new(destination_branch_id, branch_config)
-                .map_err(branch_error)?];
-        if !rows.is_empty() {
-            let request = BranchSnapshotInstallRequest::from_rows(
-                format!(
-                    "branch-lifecycle-fork-at-{}-{}-{}",
-                    destination_branch_id,
-                    destination_generation.get(),
-                    fork_version.as_u64()
-                ),
-                rows,
-            )
-            .map_err(branch_error)?;
-            install_snapshot_rows_into_branches(&mut states, &request).map_err(branch_error)?;
-        }
-        let mut child = states
-            .into_iter()
-            .next()
-            .expect("destination state is always present");
-        // #3515: a materialized fork copies only the source's `<= V` rows, which
-        // the source may have pruned below its retained-history floor — so the
-        // child inherits that floor (the COW twins do the same in `fork.rs`).
-        child.inherit_retained_history(source);
-        Ok(child)
-    }
-
+    /// The one fork shape (#3913, #3918): a child that references the
+    /// source's chain at `fork_version = V` (its owned tables, then its own
+    /// inherited layers, each capped) and copies no row. Every row of the
+    /// source at or below V must be in a table, or the fork is refused: a
+    /// product fork flushes its source first (#3475). A chain that does not
+    /// fit a child (the depth limit or the shape rules) is refused by the
+    /// attach: a product fork materializes its source until it fits (#3917).
     pub(crate) fn fork_at_retained_version(
         &mut self,
         source_branch_id: BranchId,
@@ -1023,42 +843,6 @@ impl LifecycleBranchCatalog {
         fork_version: CommitVersion,
         retained_floor: CommitVersion,
         created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<LifecycleBranchForkOutcome> {
-        self.fork_at_retained_version_with_unsealed_builder(
-            source_branch_id,
-            destination_branch_id,
-            destination_generation,
-            fork_version,
-            retained_floor,
-            created_at,
-            None,
-            None,
-        )
-    }
-
-    /// #2527: the hybrid COW fork entry. `unsealed_table_builder` turns the
-    /// source's unsealed `<= V` rows into ONE child L0 table (the durable
-    /// runtime publishes a real table object so the fork-time child manifest
-    /// covers it across restarts); returning `None` — or passing no builder —
-    /// falls back to the eager whole-state materialization.
-    /// #2855: `sealed_table_is_durable` gates COW eligibility — every in-fork
-    /// sealed table must be durably cataloged, or the fork falls back to the
-    /// eager path (whose layer-less child keeps the delete guard and the
-    /// recovery rebuild sound).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the fork parameter set is fixed by the lifecycle contract; both trailing hooks are optional capabilities"
-    )]
-    pub(crate) fn fork_at_retained_version_with_unsealed_builder(
-        &mut self,
-        source_branch_id: BranchId,
-        destination_branch_id: BranchId,
-        destination_generation: CommitBranchGeneration,
-        fork_version: CommitVersion,
-        retained_floor: CommitVersion,
-        created_at: Option<CommitVersion>,
-        unsealed_table_builder: Option<ForkUnsealedTableBuilder<'_>>,
-        sealed_table_is_durable: Option<ForkSealedTableDurability<'_>>,
     ) -> LifecycleResult<LifecycleBranchForkOutcome> {
         self.require_destination_available(destination_branch_id, destination_generation)?;
         if fork_version < retained_floor {
@@ -1119,54 +903,29 @@ impl LifecycleBranchCatalog {
             });
         }
 
-        // Historical-fork COW (Option A + #2527 hybrid + #3913 chains): build a copy-on-write child
-        // that references the source's fork chain at `fork_version = V` (its owned tables, then its
-        // own inherited layers, each capped) instead of materializing the whole `<= V` state
-        // (O(dataset) reads and a full duplicate — the #2527 seconds-scale `fork_current`).
-        // Unsealed `<= V` rows (active/frozen — bounded by the rotation threshold, so
-        // `fork_current` almost always has some) ride a single small L0 table the caller builds via
-        // `unsealed_table_builder`; it shadows the chain, and its union with the chain is exactly
-        // the `<= V` state. The eager snapshot install remains for: sources whose `<= V` rows are
-        // entirely unsealed (no table to reference), chains that do not fit a child, and callers
-        // without a builder.
-        let has_unsealed = source.has_in_fork_unsealed_rows(fork_version);
-        let cow_chain = cow_fork_chain(source, fork_version, sealed_table_is_durable)?;
-        // #3795: the builder writes the hybrid's unsealed table, or else the
-        // eager child's tables; never both.
-        let (unsealed_table, eager_builder) = match unsealed_table_builder {
-            Some(builder) if cow_chain.is_some() && has_unsealed => {
-                let rows = source
-                    .fork_unsealed_snapshot_rows(fork_version, destination_branch_id)
-                    .map_err(branch_error)?;
-                (builder(destination_branch_id, fork_version, rows)?, None)
-            }
-            builder => (None, builder),
-        };
-        let cow_chain = cow_chain.filter(|_| !has_unsealed || unsealed_table.is_some());
-        let (child, inherited_layer_count, inherited_table_count) = if let Some(chain) = cow_chain {
-            let (mut child, outcome) = source
+        if source.has_in_fork_unsealed_rows(fork_version) {
+            return Err(LifecycleError::SourceHasUnflushedRows {
+                branch_id: source_branch_id,
+            });
+        }
+        let chain = source.fork_chain_at(fork_version).map_err(branch_error)?;
+        let (child, inherited_layer_count, inherited_table_count) = if chain.is_empty() {
+            // No table holds a row at or below the fork version: the child is
+            // an empty branch. It keeps the source's retained history, which
+            // the source's pruning may have raised above the fork version.
+            let mut child = BranchLocalState::new(destination_branch_id, self.branch_config)
+                .map_err(branch_error)?;
+            child.inherit_retained_history(source);
+            (child, 0, 0)
+        } else {
+            let (child, outcome) = source
                 .fork_into_empty_child_with_chain(destination_branch_id, fork_version, chain)
                 .map_err(branch_error)?;
-            if let Some(table) = unsealed_table {
-                // Installed AFTER the layer attach (layers attach only to an
-                // empty child); key-capped `<= V` rows shadow the layer.
-                child.install_l0_table(table).map_err(branch_error)?;
-            }
             (
                 child,
                 outcome.inherited_layer_count(),
                 outcome.inherited_table_count(),
             )
-        } else {
-            let child = Self::eager_fork_child(
-                source,
-                self.branch_config,
-                destination_branch_id,
-                destination_generation,
-                fork_version,
-                eager_builder,
-            )?;
-            (child, 0, 0)
         };
         Self::seed_child_timeline_from_parent(source, &child, fork_version);
         let parent = LifecycleBranchParent::new(source_branch_id, fork_version);
@@ -1197,34 +956,6 @@ impl LifecycleBranchCatalog {
         retained_floor: CommitVersion,
         created_at: Option<CommitVersion>,
     ) -> LifecycleResult<LifecycleBranchForkOutcome> {
-        self.fork_at_retained_timestamp_with_unsealed_builder(
-            source_branch_id,
-            destination_branch_id,
-            destination_generation,
-            timestamp,
-            retained_floor,
-            created_at,
-            None,
-            None,
-        )
-    }
-
-    /// #2527: see [`Self::fork_at_retained_version_with_unsealed_builder`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the fork parameter set is fixed by the lifecycle contract; both trailing hooks are optional capabilities"
-    )]
-    pub(crate) fn fork_at_retained_timestamp_with_unsealed_builder(
-        &mut self,
-        source_branch_id: BranchId,
-        destination_branch_id: BranchId,
-        destination_generation: CommitBranchGeneration,
-        timestamp: Timestamp,
-        retained_floor: CommitVersion,
-        created_at: Option<CommitVersion>,
-        unsealed_table_builder: Option<ForkUnsealedTableBuilder<'_>>,
-        sealed_table_is_durable: Option<ForkSealedTableDurability<'_>>,
-    ) -> LifecycleResult<LifecycleBranchForkOutcome> {
         self.require_destination_available(destination_branch_id, destination_generation)?;
         let source = self.branch_state(source_branch_id)?;
         match source.timestamp_coverage() {
@@ -1251,15 +982,13 @@ impl LifecycleBranchCatalog {
                 branch_id: source_branch_id,
                 reason: "branch has no rows at or before requested timestamp",
             })?;
-        self.fork_at_retained_version_with_unsealed_builder(
+        self.fork_at_retained_version(
             source_branch_id,
             destination_branch_id,
             destination_generation,
             resolved,
             retained_floor,
             created_at,
-            unsealed_table_builder,
-            sealed_table_is_durable,
         )
     }
 
@@ -1526,36 +1255,6 @@ struct LifecycleTableRefDedupKey {
     layer_index: usize,
     level: u8,
     table_index: usize,
-}
-
-/// #2527/#2855/#3913: the source's fork chain at `fork_version`
-/// ([`BranchLocalState::fork_chain_at`]) when it qualifies for the
-/// copy-on-write fork, `None` when it does not. It qualifies when it holds at
-/// least one table, fits a child (the depth limit and chain-shape rules; a
-/// product fork materializes its source until it does, #3917), and
-/// every table in it is durably cataloged. The durability premise is #2855's: a
-/// COW layer over a VOLATILE table (an eager fork child's materialized table;
-/// before #3903, a checkpoint-recovered base) guarantees the child's fork-time
-/// manifest publish fails ("volatile rewrite output without durable catalog
-/// entry"), leaving a child that LOOKS layered without durable coverage; the
-/// eager path handles those sources instead. `None` (cache mode, no recovery)
-/// trusts every table.
-fn cow_fork_chain(
-    source: &BranchLocalState,
-    fork_version: CommitVersion,
-    sealed_table_is_durable: Option<ForkSealedTableDurability<'_>>,
-) -> Result<Option<Vec<BranchInheritedLayer>>, LifecycleError> {
-    let chain = source.fork_chain_at(fork_version).map_err(branch_error)?;
-    if chain.is_empty() || !source.fork_chain_attaches(&chain) {
-        return Ok(None);
-    }
-    let durable = sealed_table_is_durable.is_none_or(|is_durable| {
-        chain
-            .iter()
-            .flat_map(|layer| layer.owned_levels().iter().flatten())
-            .all(|table| is_durable(table.descriptor().identity()))
-    });
-    Ok(durable.then_some(chain))
 }
 
 fn table_ref_dedup_key(table_ref: &BranchTableRef) -> LifecycleTableRefDedupKey {

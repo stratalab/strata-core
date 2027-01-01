@@ -645,9 +645,8 @@ impl ManifestService<'_, TABLE_MANIFEST_SERVICE> {
         )
     }
 
-    /// #2833: remove a branch's table-manifest object outright — the
-    /// layer-less fork paths (eager/materialized and empty forks) own no
-    /// durable tables, and a DELETED predecessor generation's manifest left
+    /// #2833: remove a branch's table-manifest object outright — an empty
+    /// fork owns no durable tables, and a DELETED predecessor generation's manifest left
     /// on disk becomes the re-created branch's recovery provenance.
     /// Idempotent: an already-absent manifest is success (the backend
     /// classifies absence as `AlreadyMissing`, an Ok outcome — #2810).
@@ -2802,7 +2801,7 @@ mod tests {
     }
 
     /// #2833: removal deletes a present manifest and is idempotent when the
-    /// manifest never existed (the fresh-name eager fork's no-op arm).
+    /// manifest never existed (a fork onto a fresh name's no-op arm).
     #[test]
     fn table_manifest_service_remove_deletes_and_tolerates_absent() {
         let backend = RecordingBackend::new();

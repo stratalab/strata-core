@@ -304,8 +304,8 @@ fn durable_reopen_opens_o_tables_and_scans_no_rows() {
 /// Fork-manifest fix: reopening a database with N unflushed `ForkCurrent` children stays O(tables).
 /// Each fork publishes the child's table manifest at fork time (durably recording its COW inherited
 /// layers), so recovery installs lazy readers from manifests for every child instead of
-/// re-materializing the parent's dataset per child (`rebuild_fork_snapshot_rows` — the reopen OOM:
-/// O(forks × dataset) time and memory). The children never flush anything of their own here — this is
+/// re-materializing the parent's dataset per child (the open-time rebuild #3918 deleted — the reopen
+/// OOM: O(forks × dataset) time and memory). The children never flush anything of their own here — this is
 /// exactly the shape that OOM'd the 10M benchmark reopen with 100 forks.
 #[test]
 fn durable_fork_children_reopen_o_tables_and_read_parent_rows() {

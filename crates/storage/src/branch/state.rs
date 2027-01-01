@@ -645,12 +645,12 @@ impl BranchLocalState {
         observed
     }
 
-    /// Historical-fork COW gate: does any not-yet-sealed row (in the active memtable or a frozen table)
-    /// carry a commit version at or below `fork_version`? When `false`, every `<= fork_version` row is
-    /// already in a sealed owned table, so a copy-on-write inherited layer over the owned tables alone
-    /// represents the as-of-`fork_version` view; when `true`, the fork must fall back to materialization
-    /// (an inherited layer cannot reference unsealed rows). The scan is bounded — active + frozen are
-    /// capped by the rotation threshold, not O(dataset).
+    /// Does any not-yet-sealed row (in the active memtable or a frozen table)
+    /// carry a commit version at or below `fork_version`? A fork references its
+    /// source's tables and copies no row, so it is refused while this holds
+    /// (#3918), and the open does not reattach a child to such a source. The
+    /// scan is bounded: active + frozen are capped by the rotation threshold,
+    /// not O(dataset).
     pub(crate) fn has_in_fork_unsealed_rows(&self, fork_version: CommitVersion) -> bool {
         let in_fork = |version: CommitVersion| version.as_u64() <= fork_version.as_u64();
         self.active
@@ -660,23 +660,6 @@ impl BranchLocalState {
                 .frozen
                 .iter()
                 .any(|table| table.iter().any(|row| in_fork(row.row().commit_version())))
-    }
-
-    /// #3822: does this fork child hold rows at or below `fork_version` outside
-    /// the tables `is_durable` confirms? Those rows are its copy of its source:
-    /// its own commits land above the fork version. Until the copy is durable,
-    /// every open rebuilds it from the source (`rebuild_fork_snapshot_rows`), so
-    /// a source that prunes those rows takes them from the child.
-    pub(crate) fn holds_volatile_rows_at_or_below(
-        &self,
-        fork_version: CommitVersion,
-        is_durable: &dyn Fn(&TableIdentity) -> bool,
-    ) -> bool {
-        self.has_in_fork_unsealed_rows(fork_version)
-            || self.owned_levels().iter().flatten().any(|table| {
-                table.facts().commit_range().min() <= fork_version
-                    && !is_durable(table.descriptor().identity())
-            })
     }
 
     /// Recompute the cached table-shape aggregates from the branch's tables. Called
