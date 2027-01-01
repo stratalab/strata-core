@@ -420,18 +420,18 @@ fn recovery_probes_report_nothing_on_a_clean_trajectory() {
     assert_clean("classic+probes+system", 0);
 }
 
-/// Control: a trajectory under pruning whose fork of an eager child became
-/// copy-on-write over the child's durable tables (#3795), so neither prunes
-/// while they share them. Nothing is reported.
+/// Control: a trajectory under pruning whose fork of a fork shares its
+/// source's tables (eager before #3795, a chain since #3913), so neither
+/// prunes while they share them. Nothing is reported.
 #[test]
-fn recovery_probes_report_nothing_on_a_trajectory_whose_eager_fork_is_shared() {
+fn recovery_probes_report_nothing_on_a_trajectory_whose_fork_of_a_fork_is_shared() {
     assert_clean("pruning+system", 4);
 }
 
 /// Control: the same under pruning. The floor rises, reads below it refuse as
 /// the contract requires, and nothing else is reported. (Seed 4 stopped
-/// pruning in #3795: its fork of an eager child became copy-on-write over the
-/// child's now durable tables, and a shared table does not prune.)
+/// pruning in #3795: its fork of a fork shares its source's tables, and a
+/// shared table does not prune.)
 #[test]
 fn recovery_probes_report_nothing_on_a_clean_pruning_trajectory() {
     let counters = assert_clean("pruning+system", 16);
@@ -475,9 +475,9 @@ fn a_fork_child_reads_inherited_history_by_time_after_a_crash() {
     assert_clean("classic+probes+system", 105);
 }
 
-/// Contract (#3798). A hybrid fork copies the source's newest pre-fork rows
-/// into the child's own table, then a lossy crash rolls the source back below
-/// them while the child's table survives. The child fills its timeline from
+/// Contract (#3798). The trajectory's hybrid fork copied the source's newest
+/// pre-fork rows into the child's own table (before #3475), then a lossy crash
+/// rolled the source back below them while the child's table survived. The child fills its timeline from
 /// its own rows as well as its parent's, so a read by time at those commits
 /// answers with them instead of the older state the parent kept.
 #[test]
@@ -495,29 +495,32 @@ fn a_fork_child_of_a_deleted_parent_reads_inherited_history_after_a_reopen() {
     assert_clean("pruning", 128);
 }
 
-/// Contract (#3795). An eager fork child inherited floor v5 and kept it only
-/// in memory, so a crash lost it and reads below the source's pruning stopped
-/// refusing. The fork now publishes the child's manifest, which carries the
-/// floor.
+/// Contract (#3795). The trajectory's fork child (eager until #3475) inherited
+/// floor v5 and kept it only in memory, so a crash lost it and reads below the
+/// source's pruning stopped refusing. A fork now publishes the child's
+/// manifest, which carries the floor, and references its source's tables
+/// instead of copying them (#3475).
 #[test]
-fn an_eager_fork_child_keeps_its_floor_across_a_zero_loss_reopen() {
+fn a_fork_child_keeps_its_floor_across_a_zero_loss_reopen() {
     assert_clean("pruning", 34);
 }
 
-/// Contract (#3795). An eager fork child was rebuilt from its source at every
-/// reopen, after the source had pruned a version it forked: the prefix oracle
-/// reported a gap. The child now holds its forked rows in its own durable
-/// tables.
+/// Contract (#3795). The trajectory's fork child (eager until #3475) was
+/// rebuilt from its source at every reopen, after the source had pruned a
+/// version it forked: the prefix oracle reported a gap. A fork now references
+/// its source's tables (#3475), and nothing rebuilds a child from its source
+/// (#3918).
 #[test]
-fn an_eager_fork_child_keeps_its_versions_across_a_reopen() {
+fn a_fork_child_keeps_its_versions_across_a_reopen() {
     assert_clean("pruning+system", 75);
 }
 
-/// Contract (#3795). The source of an eager fork child pruned a version the
-/// child forked; the rebuild at the next reopen left it out, and the child's
-/// history omitted it silently, with no floor to refuse the read.
+/// Contract (#3795). The source of the trajectory's fork child (eager until
+/// #3475) pruned a version the child forked; the rebuild at the next reopen
+/// left it out, and the child's history omitted it silently, with no floor to
+/// refuse the read. Nothing rebuilds a child from its source any more (#3918).
 #[test]
-fn an_eager_fork_child_keeps_a_row_its_source_pruned() {
+fn a_fork_child_keeps_a_row_its_source_pruned() {
     assert_clean("pruning", 116);
 }
 

@@ -3,22 +3,19 @@
 use super::{branch_reachable_table_identity_exists, BranchLocalState};
 use crate::branch::config::BranchRuntimeConfig;
 use crate::branch::error::{BranchRuntimeError, BranchRuntimeResult};
-use crate::branch::facts::{BranchLevel, BranchTableDescriptor, InheritedLayerStatus};
-use crate::branch::identity::{require_row_branch, rewrite_row_branch};
-use crate::branch::read::{try_for_each_reader_row, BranchOwnedTable};
+use crate::branch::facts::{BranchLevel, BranchTableDescriptor};
+use crate::branch::identity::require_row_branch;
+use crate::branch::read::BranchOwnedTable;
 use crate::row::StorageRow;
 use crate::table::{
     ImmutableTableBuilder, ImmutableTableReader, TableBuilderConfig, TableIdentity,
     TableInternalKeyBytes, TableReaderConfig, TableRuntimeError,
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeSet, fmt};
 use strata_core::{BranchId, CommitVersion, Timestamp};
 
-pub(crate) const SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE: usize = 4_096;
+const SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE: usize = 4_096;
 const _: () = assert!(SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE > 0);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BranchSnapshotMissingBranchPolicy {
@@ -315,111 +312,6 @@ impl BranchLocalState {
         validate_checkpoint_rows(&rows)?;
         Ok(rows)
     }
-
-    /// #2527: only the UNSEALED `<= watermark` rows (active memtable +
-    /// frozen tables), rewritten to the fork target. The hybrid COW fork
-    /// copies exactly these — bounded by the rotation threshold — while the
-    /// sealed rows ride the copy-on-write inherited layer, instead of
-    /// materializing the whole `<= watermark` state (O(dataset) reads and a
-    /// full on-disk duplicate; the #2527 seconds-scale `fork_current`).
-    pub(crate) fn fork_unsealed_snapshot_rows(
-        &self,
-        watermark: CommitVersion,
-        target_branch_id: BranchId,
-    ) -> BranchRuntimeResult<Vec<StorageRow>> {
-        let mut rows_by_key = BTreeMap::<TableInternalKeyBytes, StorageRow>::new();
-        for row in self.active.iter() {
-            insert_own_fork_snapshot_row(
-                &mut rows_by_key,
-                self.branch_id,
-                target_branch_id,
-                watermark,
-                row.row(),
-            )?;
-        }
-        for table in &self.frozen {
-            for row in table.iter() {
-                insert_own_fork_snapshot_row(
-                    &mut rows_by_key,
-                    self.branch_id,
-                    target_branch_id,
-                    watermark,
-                    row.row(),
-                )?;
-            }
-        }
-        Ok(rows_by_key.into_values().collect())
-    }
-
-    pub(crate) fn fork_snapshot_rows(
-        &self,
-        watermark: CommitVersion,
-        target_branch_id: BranchId,
-    ) -> BranchRuntimeResult<Vec<StorageRow>> {
-        if watermark == CommitVersion::ZERO {
-            return Ok(Vec::new());
-        }
-
-        let mut rows_by_key = BTreeMap::<TableInternalKeyBytes, StorageRow>::new();
-        for row in self.active.iter() {
-            insert_own_fork_snapshot_row(
-                &mut rows_by_key,
-                self.branch_id,
-                target_branch_id,
-                watermark,
-                row.row(),
-            )?;
-        }
-        for table in &self.frozen {
-            for row in table.iter() {
-                insert_own_fork_snapshot_row(
-                    &mut rows_by_key,
-                    self.branch_id,
-                    target_branch_id,
-                    watermark,
-                    row.row(),
-                )?;
-            }
-        }
-        for table in self.owned_levels().iter().flatten() {
-            try_for_each_reader_row(table.reader(), |row| {
-                insert_own_fork_snapshot_row(
-                    &mut rows_by_key,
-                    self.branch_id,
-                    target_branch_id,
-                    watermark,
-                    row.row(),
-                )
-            })?;
-        }
-        for layer in &self.inherited_layers {
-            match layer.status() {
-                InheritedLayerStatus::Active | InheritedLayerStatus::Materializing => {}
-                InheritedLayerStatus::Materialized => continue,
-                InheritedLayerStatus::Unavailable => {
-                    return Err(BranchRuntimeError::InvalidInheritedLayer {
-                        reason: "unavailable inherited layers cannot be snapshotted for fork",
-                    });
-                }
-            }
-            let inherited_watermark = watermark.min(layer.fork_version());
-            for table in layer.owned_levels().iter().flatten() {
-                try_for_each_reader_row(table.reader(), |row| {
-                    insert_lower_precedence_fork_snapshot_row(
-                        &mut rows_by_key,
-                        layer.source_branch_id(),
-                        target_branch_id,
-                        inherited_watermark,
-                        row.row(),
-                    )
-                })?;
-            }
-        }
-
-        let rows = rows_by_key.into_values().collect::<Vec<_>>();
-        validate_checkpoint_rows(&rows)?;
-        Ok(rows)
-    }
 }
 
 fn validate_snapshot_request(request: &BranchSnapshotInstallRequest) -> BranchRuntimeResult<()> {
@@ -506,56 +398,6 @@ fn push_checkpoint_row(
     if row.commit_version() <= watermark {
         rows.push(row.clone());
     }
-    Ok(())
-}
-
-fn insert_own_fork_snapshot_row(
-    rows_by_key: &mut BTreeMap<TableInternalKeyBytes, StorageRow>,
-    source_branch_id: BranchId,
-    target_branch_id: BranchId,
-    watermark: CommitVersion,
-    row: &StorageRow,
-) -> BranchRuntimeResult<()> {
-    if row.commit_version() > watermark {
-        return Ok(());
-    }
-    let rewritten = rewrite_row_branch(row, source_branch_id, target_branch_id)?;
-    let key = TableInternalKeyBytes::from_row(&rewritten);
-    match rows_by_key.entry(key) {
-        std::collections::btree_map::Entry::Occupied(existing) => {
-            // #2823 / ACID-005: idempotent recovery replay can leave the
-            // SAME row in a rotated-out source and the replayed memtable.
-            // Byte-identical redundancy collapses to one row; only a
-            // DIVERGENT duplicate (same internal key, different content) is
-            // a corruption signal.
-            if existing.get() != &rewritten {
-                return Err(BranchRuntimeError::InvalidBranchState {
-                    reason: "fork snapshot own rows must not contain divergent duplicate \
-                             internal keys",
-                });
-            }
-        }
-        std::collections::btree_map::Entry::Vacant(slot) => {
-            slot.insert(rewritten);
-        }
-    }
-    Ok(())
-}
-
-fn insert_lower_precedence_fork_snapshot_row(
-    rows_by_key: &mut BTreeMap<TableInternalKeyBytes, StorageRow>,
-    source_branch_id: BranchId,
-    target_branch_id: BranchId,
-    watermark: CommitVersion,
-    row: &StorageRow,
-) -> BranchRuntimeResult<()> {
-    if row.commit_version() > watermark {
-        return Ok(());
-    }
-    let rewritten = rewrite_row_branch(row, source_branch_id, target_branch_id)?;
-    rows_by_key
-        .entry(TableInternalKeyBytes::from_row(&rewritten))
-        .or_insert(rewritten);
     Ok(())
 }
 

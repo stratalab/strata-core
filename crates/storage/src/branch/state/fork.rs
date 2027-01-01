@@ -40,8 +40,8 @@ impl BranchForkOutcome {
 
 impl BranchLocalState {
     /// #3515: the retained-history floor a fork child inherits from its source.
-    /// A child references (COW) or copies (materialized) the source's `<= V`
-    /// tables, which the source may have pruned below its floor — so the child
+    /// A child references the source's `<= V` tables (and a materialization
+    /// later copies them), which the source may have pruned below its floor — so the child
     /// inherits that floor verbatim (pre-floor history is unavailable to it
     /// too). The one place this policy lives; a future rule (e.g. bounding by
     /// the fork version) changes here.
@@ -165,8 +165,8 @@ impl BranchLocalState {
     /// is read capped), and a layer left with no table is dropped. A
     /// materialized layer is skipped: its rows are in this branch's owned
     /// tables. A copied layer keeps its readable status (a materializing layer
-    /// stays materializing). The one definition of a fork's chain: the fork's
-    /// eligibility check and the fork itself both read it.
+    /// stays materializing). The one definition of a fork's chain: the fork,
+    /// its fit test and recovery's reattach all read it.
     pub(crate) fn fork_chain_at(
         &self,
         fork_version: CommitVersion,

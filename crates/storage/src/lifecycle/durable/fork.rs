@@ -53,48 +53,14 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             .require_destination_available(destination, destination_generation)?;
         let _source_guard = self.prepare_fork_source(source, fork_version)?;
         let previous = self.branch_catalog.fork_destination_record(destination);
-        let mut published_tables = Vec::new();
-        let outcome = {
-            let services = &self.services;
-            let budget = &self.budget;
-            let sweep_staged = &self.sweep_staged_names;
-            let data_block_bytes = self.open_plan.lifecycle_config().data_block_bytes();
-            let compression = self.open_plan.lifecycle_config().table_compression();
-            let published_tables = &mut published_tables;
-            let mut builder = |child: BranchId,
-                               fork_version: CommitVersion,
-                               rows: Vec<crate::row::StorageRow>| {
-                super::bootstrap::build_and_publish_fork_table(
-                    services,
-                    budget,
-                    data_block_bytes,
-                    compression,
-                    sweep_staged,
-                    child,
-                    destination_generation,
-                    fork_version,
-                    &rows,
-                    published_tables,
-                )
-            };
-            // #2855: COW only over durably cataloged tables — a volatile
-            // layer target guarantees the child-manifest publish fails.
-            let table_catalog = &self.table_catalog;
-            let is_durable = |identity: &crate::table::TableIdentity| {
-                table_catalog.object_for_identity(identity).is_some()
-            };
-            self.branch_catalog
-                .fork_at_retained_version_with_unsealed_builder(
-                    source,
-                    destination,
-                    destination_generation,
-                    fork_version,
-                    retained_floor,
-                    created_at,
-                    Some(&mut builder),
-                    Some(&is_durable),
-                )?
-        };
+        let outcome = self.branch_catalog.fork_at_retained_version(
+            source,
+            destination,
+            destination_generation,
+            fork_version,
+            retained_floor,
+            created_at,
+        )?;
         // After the fork validates in memory: one it refuses there leaves a
         // dead generation's manifest, which is that generation's only record
         // of its tables while its tombstone may not be durable.
@@ -102,7 +68,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             self.branch_catalog.undo_fork(destination, previous);
             return Err(error);
         }
-        self.record_fork_tables(&outcome, published_tables);
         if let Err(error) = self.publish_branch_catalog() {
             self.undo_failed_fork(destination, previous, FailedForkPublish::BranchCatalog);
             return Err(error);
@@ -145,14 +110,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                 reason: BRANCH_PUBLISH_IN_FLIGHT,
             },
         )?;
-        // A table the catalog does not record (a volatile eager copy, #3795)
-        // keeps every manifest of its branch from publishing until a reopen
-        // rebuilds the copy. A fork of such a source copies: a chain naming
-        // that table is not durable, so the child references none of the
-        // source's tables and needs none of them flushed or published.
-        if self.holds_uncatalogued_table(source)? {
-            return Ok(guard);
-        }
         // A flush seals one frozen table; drain the pool, then seal the
         // active table the same way. A rotation the budget refuses fails the
         // fork with the budget's typed error.
@@ -238,21 +195,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                 self.enqueue_maintenance(MaintenanceTaskRequest::table_object_retention(source));
         }
         Ok(())
-    }
-
-    fn holds_uncatalogued_table(&self, source: BranchId) -> Result<bool, LifecycleError> {
-        let catalog = &self.table_catalog;
-        Ok(self
-            .branch_catalog
-            .branch_state(source)?
-            .owned_levels()
-            .iter()
-            .flatten()
-            .any(|table| {
-                catalog
-                    .object_for_identity(table.descriptor().identity())
-                    .is_none()
-            }))
     }
 
     /// One flush of `source`'s frozen tables, published with the source's

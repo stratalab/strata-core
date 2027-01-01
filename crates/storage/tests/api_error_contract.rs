@@ -267,14 +267,6 @@ fn sample_errors() -> Vec<(&'static str, StorageApiError, StorageApiErrorClass, 
             false,
         ),
         (
-            "BranchHasDependentChildren",
-            StorageApiError::BranchHasDependentChildren {
-                branch_id: branch(),
-            },
-            StorageApiErrorClass::FailedPrecondition,
-            false,
-        ),
-        (
             "IncompatibleLayout",
             StorageApiError::IncompatibleLayout {
                 reason: "pre-V1 layout marker present",
@@ -648,10 +640,6 @@ fn every_storage_api_code_is_pinned_as_a_literal() {
         StorageApiError::MaintenanceRejected { reason: "r" }.code(),
         StorageApiError::IncompatibleLayout { reason: "r" }.code(),
         StorageApiError::WriterLockHeld.code(),
-        StorageApiError::BranchHasDependentChildren {
-            branch_id: branch(),
-        }
-        .code(),
         StorageApiError::IncompatibleFormat {
             format: "f",
             version: 2,
@@ -684,7 +672,6 @@ fn every_storage_api_code_is_pinned_as_a_literal() {
         "failed_precondition.storage_api.maintenance",
         "failed_precondition.storage_api.incompatible_layout",
         "failed_precondition.storage_api.writer_lock",
-        "failed_precondition.storage_api.branch_dependent_children",
         "failed_precondition.storage_api.incompatible_format",
         "failed_precondition.storage_api.storage_pressure",
     ]

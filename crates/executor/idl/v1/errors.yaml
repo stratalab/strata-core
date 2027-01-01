@@ -66,7 +66,6 @@ errors:
   - failed_precondition.engine.space_not_empty
   - failed_precondition.engine.vector_collection_not_empty
   - failed_precondition.engine.graph_not_empty
-  - failed_precondition.engine.branch_has_children
   - failed_precondition.engine.writer_lock
   - already_exists.engine.graph
   - not_found.engine.graph

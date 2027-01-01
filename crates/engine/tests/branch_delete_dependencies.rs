@@ -1,23 +1,12 @@
-//! Deleting a fork source while its children still depend on it (#3196).
+//! Deleting a fork source while its children live.
 //!
-//! The durable runtime refuses while a layer-less (copied) fork child depends
-//! on the source, because its rows are re-materialized from the source at
-//! recovery — deleting the source arms a permanent recovery failure. Cache mode
-//! has no recovery, so it deliberately keeps unrestricted deletes.
-//!
-//! Since #3475 a fork flushes its source and references the source's tables,
-//! and since #3917 a fork past the depth limit of inherited layers
-//! materializes its source's deepest layers instead of copying, so no engine
-//! fork makes a layer-less child. The refusal still binds one a database
-//! written before #3917 holds (the storage API's explicit `Materialize` also
-//! makes one; its test lives there). A copy-on-write child does not block the
-//! delete: its manifest keeps the source's tables. #3918 retires the refusal.
-//!
-//! That divergence is a design decision, not a defect. What was a defect is
-//! how the refusal reached the caller: `failed_precondition.engine.persistence`
-//! — "persistence is temporarily unable to accept the request", hinting "wait
-//! for the database to become ready, then retry". Nothing about waiting helps.
-//! The caller has to delete the child first, and the refusal now says so.
+//! The durable runtime once refused while a layer-less (copied) fork child
+//! depended on the source, because recovery rebuilt the child's rows from it
+//! (#2820, #3196: `failed_precondition.engine.branch_has_children`). No fork
+//! copies rows and nothing rebuilds a child from its source (#3918), so the
+//! refusal and its code are gone: a child references its source's tables,
+//! which stay while any branch names them, and the source deletes in a
+//! durable database as in a cache one.
 
 mod common;
 
@@ -167,8 +156,8 @@ fn durable_delete_of_the_source_of_a_copy_on_write_child_proceeds() {
     assert_eq!(read(&mut reopened, "child"), Some(b"one".to_vec()));
 }
 
-/// Cache mode has no recovery to protect, so it keeps unrestricted deletes.
-/// Pinned so the divergence stays a decision rather than an accident.
+/// The cache twin: a fork source deletes while its child lives, and the
+/// child keeps reading the rows it forked with.
 #[test]
 fn cache_delete_of_a_fork_source_is_unrestricted() {
     let mut cache = open_cache_database().expect("cache open");
@@ -179,4 +168,5 @@ fn cache_delete_of_a_fork_source_is_unrestricted() {
         .expect("branch service")
         .delete(&branch("parent"))
         .expect("cache mode deletes a fork source while its child lives");
+    assert_eq!(read(&mut cache, "child"), Some(b"one".to_vec()));
 }

@@ -1688,9 +1688,9 @@ fn test_a_cache_fork_past_the_depth_limit_materializes_its_sources_deepest_layer
 }
 
 /// A copy-on-write fork of `source` into `child` whose every layer an
-/// explicit `Materialize` then retires: a layer-less child, durable from its
-/// manifest, that the open rebuilds from its source (#3822, DUR-008). Since
-/// #3917 no fork copies, so this is how such a child arises.
+/// explicit `Materialize` then retires: a layer-less child that holds its
+/// source's rows in its own tables, durable from its manifest. No fork copies
+/// rows (#3917, #3918), so this is how such a child arises.
 #[cfg(feature = "localfs")]
 fn fork_a_layer_less_child(
     runtime: &mut StorageRuntime<'static>,
@@ -1706,12 +1706,11 @@ fn fork_a_layer_less_child(
     );
 }
 
-/// #3822, direction control: a layer-less fork child keeps the versions it
-/// holds after its source prunes them. The open's rebuild finds every source
-/// row the child needs already held (`stable` survives the prune; `k`'s
-/// forked version does not), adds nothing, and so the child keeps its own
-/// floor (none: its source had not pruned at the fork) rather than taking the
-/// source's, across a crash.
+/// A layer-less fork child keeps the versions it holds after its source
+/// prunes them (`k`'s forked version), and its own floor (none: its source
+/// had not pruned at the fork) rather than the source's, across a crash.
+/// Nothing rebuilds the child from its source (#3918), so the source's prune
+/// cannot reach it.
 #[cfg(feature = "localfs")]
 #[test]
 fn test_a_durable_fork_child_keeps_versions_its_source_prunes_later() {
@@ -1775,13 +1774,11 @@ fn test_a_durable_fork_child_keeps_versions_its_source_prunes_later() {
     );
 }
 
-/// #3822, direction control: a layer-less fork child that pruned keeps its
-/// own floor even when the rebuild adds rows to it. The child overwrites
-/// `stable` and prunes, dropping the version it held from the fork; its
-/// source never touches `stable` and prunes later, to a higher floor, keeping
-/// that version. The open's rebuild re-adds it to the child (#3824). The
-/// child's own floor already covers what it lacks, so it must not take the
-/// source's and refuse the versions between the two floors, which it holds.
+/// A layer-less fork child that pruned keeps its own floor. The child
+/// overwrites `stable` and prunes, dropping the version it held from the
+/// fork; its source never touches `stable` and prunes later, to a higher
+/// floor. The child must not take the source's floor and refuse the versions
+/// between the two floors, which it holds, across a crash.
 #[cfg(feature = "localfs")]
 #[test]
 fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {

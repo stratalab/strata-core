@@ -590,50 +590,6 @@ fn test_an_open_whose_reattached_manifest_fails_to_publish_fails() {
     assert!(backend.object_snapshot().contains_key(&child_manifest));
 }
 
-/// A child the open finds without a manifest is reattached only when its
-/// source's tables hold every row at or below the fork version. A source
-/// that still holds some of those rows outside its tables keeps today's row
-/// rebuild, so the child still reads every inherited row. The test-only
-/// timestamp fork, which does not flush, leaves that shape (a database
-/// written before the fork flushed its source has it too).
-#[test]
-fn test_a_child_whose_source_holds_unflushed_rows_is_rebuilt_not_reattached() {
-    let backend = backend();
-    let initial = branch_id(0xc9);
-    let child = branch_id(0xca);
-    let mut runtime = open_runtime(initial, backend);
-    commit(&mut runtime, initial, b"unflushed-row");
-    let fork_timestamp = runtime
-        .read_latest_point_or_tombstone_for_branch(
-            initial,
-            &physical_key(initial, b"unflushed-row"),
-        )
-        .expect("source read")
-        .expect("the source's unflushed row")
-        .row()
-        .commit_timestamp();
-    runtime
-        .fork_at_retained_timestamp(
-            initial,
-            child,
-            CommitBranchGeneration::new(1).expect("generation"),
-            fork_timestamp,
-            CommitVersion::ZERO,
-            None,
-        )
-        .expect("test-only fork: no flush");
-    drop(runtime); // A crash: no close, no checkpoint.
-    backend.remove_object(&table_manifest_object(backend, child));
-
-    let runtime = reopen(initial, backend);
-    assert!(reads(&runtime, child, b"unflushed-row"));
-    assert_eq!(
-        inherited_layers(&runtime, child),
-        0,
-        "rebuilt, not reattached"
-    );
-}
-
 /// Forks a chain from `root` to the depth limit, each link committing a row
 /// of its own, and returns the deepest: a fork of it would pass the limit.
 fn grow_a_chain_to_the_depth_limit(runtime: &mut Runtime, root: BranchId) -> BranchId {

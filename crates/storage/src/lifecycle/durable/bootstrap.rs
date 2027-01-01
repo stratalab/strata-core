@@ -644,8 +644,8 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
             &orphaned,
         )?;
         // #3475: a fork child the open found without a manifest references its
-        // source's tables again before the row rebuild would copy them. The
-        // runtime publishes its manifest (`publish_reattached_fork_manifests`).
+        // source's tables again. The runtime publishes its manifest
+        // (`publish_reattached_fork_manifests`).
         let reattached = {
             let table_catalog = &self.table_catalog;
             reattach_fork_children(
@@ -655,7 +655,6 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
                 &|identity| table_catalog.object_for_identity(identity).is_some(),
             )?
         };
-        rebuild_fork_snapshot_rows(&mut branch_catalog)?;
         complete_branch_timelines_after_replay(&branch_catalog)?;
         // #3524: with timelines complete and floors restored, re-establish
         // timestamp coverage so opt-in retention can prune after a reopen.
@@ -1367,16 +1366,15 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// names it).
     ///
     /// #3475: required. A failure fails the fork, which undoes itself
-    /// (`undo_failed_fork`, `lifecycle/durable/fork.rs`); before, it was health debt and recovery rebuilt the
-    /// child's rows from its source. Skipped only for a layer-less child that holds no durable
-    /// table (an empty fork, or an eager fork that kept its rows in memory): it has nothing a
-    /// manifest could name.
+    /// (`undo_failed_fork`, `lifecycle/durable/fork.rs`). Skipped only for a
+    /// child with no inherited layer: a fork below every row its source holds
+    /// creates an empty child, which has nothing a manifest could name.
     pub(super) fn publish_fork_child_table_manifest(
         &mut self,
         outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
     ) -> Result<(), LifecycleError> {
         let child = outcome.descriptor().branch_id();
-        if outcome.inherited_layer_count() == 0 && !self.eager_fork_child_is_durable(child) {
+        if outcome.inherited_layer_count() == 0 {
             return Ok(());
         }
         let child_state = self.branch_catalog.branch_state(child)?;
@@ -1444,116 +1442,19 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
         let _publish_guard = self.claim_fork_destination_publish_slot(destination)?;
-        let mut published_tables = Vec::new();
-        let outcome = {
-            let services = &self.services;
-            let budget = &self.budget;
-            let sweep_staged = &self.sweep_staged_names;
-            let data_block_bytes = self.open_plan.lifecycle_config().data_block_bytes();
-            let compression = self.open_plan.lifecycle_config().table_compression();
-            let published_tables = &mut published_tables;
-            let mut builder = |child: BranchId,
-                               fork_version: CommitVersion,
-                               rows: Vec<crate::row::StorageRow>| {
-                build_and_publish_fork_table(
-                    services,
-                    budget,
-                    data_block_bytes,
-                    compression,
-                    sweep_staged,
-                    child,
-                    destination_generation,
-                    fork_version,
-                    &rows,
-                    published_tables,
-                )
-            };
-            // #2855: COW only over durably cataloged tables — a volatile
-            // layer target guarantees the child-manifest publish fails.
-            let table_catalog = &self.table_catalog;
-            let is_durable = |identity: &crate::table::TableIdentity| {
-                table_catalog.object_for_identity(identity).is_some()
-            };
-            self.branch_catalog
-                .fork_at_retained_timestamp_with_unsealed_builder(
-                    source,
-                    destination,
-                    destination_generation,
-                    timestamp,
-                    retained_floor,
-                    created_at,
-                    Some(&mut builder),
-                    Some(&is_durable),
-                )?
-        };
-        self.record_fork_tables(&outcome, published_tables);
+        let outcome = self.branch_catalog.fork_at_retained_timestamp(
+            source,
+            destination,
+            destination_generation,
+            timestamp,
+            retained_floor,
+            created_at,
+        )?;
         self.remove_stale_fork_child_manifest(outcome.descriptor().branch_id())?;
         self.publish_branch_catalog()?;
         self.publish_fork_child_table_manifest(&outcome)?;
         self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
         Ok(outcome)
-    }
-
-    /// #2527: record the fork's published tables in the durable table
-    /// catalog BEFORE the child manifest publish references them: the hybrid
-    /// fork's unsealed slice, or (#3795) an eager child's chunks. Only tables
-    /// the child holds are recorded: an eager fork that fell back to its
-    /// volatile copy leaves the chunks it wrote unreferenced, and the sweep
-    /// reclaims them. A table it cannot record keeps the child's manifest
-    /// from publishing, which fails the fork (#3475).
-    pub(super) fn record_fork_tables(
-        &mut self,
-        outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
-        published: Vec<(
-            crate::table::TableIdentity,
-            crate::service::TableObjectFacts,
-        )>,
-    ) {
-        let held = self
-            .branch_catalog
-            .branch_state(outcome.descriptor().branch_id())
-            .map(|child| {
-                child
-                    .owned_levels()
-                    .iter()
-                    .flatten()
-                    .map(|table| table.descriptor().identity().clone())
-                    .collect::<Vec<_>>()
-            })
-            // A child the catalog cannot read holds no table: record none.
-            .unwrap_or_default();
-        for (identity, object_facts) in published {
-            if !held.contains(&identity) {
-                continue;
-            }
-            if self
-                .table_catalog
-                .record_table(identity, object_facts)
-                .is_err()
-            {
-                if let Ok(health) = crate::lifecycle::telemetry_health_debt(
-                    "fork table catalog record failed; the fork fails at its manifest publish",
-                ) {
-                    self.record_recovery_health(Some(&health));
-                }
-            }
-        }
-    }
-
-    /// #3795: whether a layer-less fork child holds its rows in durable,
-    /// cataloged tables (`durable_eager_fork_child`), so its manifest can name
-    /// them. An empty fork, or an eager fork that kept its rows in memory, does
-    /// not.
-    fn eager_fork_child_is_durable(&self, child: BranchId) -> bool {
-        self.branch_catalog.branch_state(child).is_ok_and(|state| {
-            let mut tables = state.owned_levels().iter().flatten().peekable();
-            tables.peek().is_some()
-                && tables.all(|table| {
-                    self.table_catalog
-                        .object_for_identity(table.descriptor().identity())
-                        .is_some()
-                })
-        })
     }
 
     /// #3795: before the catalog names a fork child, remove any manifest a
@@ -1586,11 +1487,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     ) -> Result<crate::lifecycle::LifecycleBranchDeleteOutcome, LifecycleError> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        // #2820: the durable live-delete refuses while a fork child's
-        // recovery depends on this branch (replay and cache mode do not
-        // consult this — see the helper's doc).
-        self.branch_catalog
-            .require_no_recovery_dependent_children(branch_id)?;
         let outcome = self
             .branch_catalog
             .delete_branch(branch_id, generation_guard, deleted_at)?;
@@ -3396,7 +3292,7 @@ fn install_non_seeded_checkpoint_state(
 /// W3.1c invariant: every branch leaves recovery with a complete
 /// retained-timeline index, unless its rows contradict it or cannot be read
 /// (R1, R7), and then its reads resolve from its rows. Runs once WAL replay has re-observed the commits
-/// it replays, after `rebuild_fork_snapshot_rows`. Parentless branches
+/// it replays, after `reattach_fork_children`. Parentless branches
 /// complete first, from their own rows (D2-A, #3798). Forked branches then
 /// derive their pre-fork coverage from their parents' completed indexes
 /// (#2521/#2522, #3766) and fill the rest from their own rows. A parentless
@@ -3485,9 +3381,9 @@ fn recovered_timestamp_coverage(
 /// observations merges them inside `seed_from_scan`.
 ///
 /// #3798: each child also fills from its own rows, before any child of its
-/// own seeds from it. A fork can copy pre-fork rows into the child's own table
-/// (the eager and hybrid paths), and that table can survive a crash the
-/// parent's copy did not.
+/// own seeds from it. A child can hold pre-fork rows in its own tables (a
+/// materialized layer, or a copy a database written before #3918 holds), and
+/// those tables can survive a crash the parent's did not.
 ///
 /// #3766: a child settles once its parent has: a parentless parent completed
 /// before this pass, a forked parent once it settled
@@ -3871,9 +3767,9 @@ fn install_non_seeded_checkpoint_rows(
         // re-created (parentless) branch those rows belong to the dead
         // predecessor generation. For a fork child the band also covers its
         // legitimate inherited content, but the checkpoint is never the
-        // authority for it: `rebuild_fork_snapshot_rows` re-materializes a
-        // layer-less child from its live parent, and a covered child rides
-        // its manifest layers — while a stale pre-delete checkpoint for a
+        // authority for it: a child reads it through its manifest's layers,
+        // or from the tables a materialization wrote it into — while a stale
+        // pre-delete checkpoint for a
         // re-created-BY-FORK name is indistinguishable from inheritance by
         // (branch, key, version) alone and resurrected dead generations.
         let branch_rows: Vec<crate::row::StorageRow> = rows
@@ -3959,156 +3855,6 @@ pub(crate) fn combine_non_seeded_checkpoint_rows(
     Ok(())
 }
 
-/// #2527: build and durably publish the hybrid COW fork's unsealed-slice
-/// table — ONE child L0 table over the source's unsealed `<= V` rows
-/// (bounded by the rotation threshold, so this is a small build + one
-/// publish fsync instead of the eager path's O(dataset) materialization).
-/// #3795: also one chunk of an eager child's rows per call.
-/// Runs under the runtime lock, so the table-object mark cannot observe the
-/// published-but-unreferenced object mid-fork; if the fork fails after the
-/// publish, the object is unreachable and the sweep reclaims it. The
-/// identity is content-derived: a replayed fork with identical rows
-/// idempotently loads the existing object, unless a sweep is deleting it
-/// (`require_fork_table_not_swept`, #3823). It also names the child's
-/// generation (#3845): a fork into a re-created branch id must never adopt
-/// the dead generation's object, which the sweep may be reclaiming.
-pub(super) fn build_and_publish_fork_table(
-    services: &crate::lifecycle::LifecycleDurableLocalServices<'_>,
-    budget: &crate::lifecycle::StorageBudgetLedger,
-    data_block_bytes: Option<u32>,
-    compression: crate::format::TableCompression,
-    sweep_staged: &super::inflight::InFlightTableOutputs,
-    child: BranchId,
-    generation: CommitBranchGeneration,
-    fork_version: CommitVersion,
-    rows: &[crate::row::StorageRow],
-    published: &mut Vec<(
-        crate::table::TableIdentity,
-        crate::service::TableObjectFacts,
-    )>,
-) -> Result<Option<crate::branch::read::BranchOwnedTable>, LifecycleError> {
-    use crate::lifecycle::flush::{branch_owned_table, publish_or_load_existing};
-
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    let identity = crate::table::TableIdentity::new(format!(
-        "fork-{}-g{}-{}-{}-{:016x}",
-        child,
-        generation.get(),
-        fork_version.as_u64(),
-        rows.len(),
-        fork_rows_span_digest(rows),
-    ))
-    .map_err(crate::lifecycle::flush::table_error)?;
-    let branch_component = child.to_string();
-    require_fork_table_not_swept(sweep_staged, child, &branch_component, &identity)?;
-    let artifact = crate::table::ImmutableTableBuilder::new(
-        crate::lifecycle::compaction::lifecycle_table_builder_config(
-            data_block_bytes,
-            compression,
-        )?,
-    )
-    .map_err(crate::lifecycle::flush::table_error)?
-    .build_from_storage_rows(identity.clone(), rows)
-    .map_err(crate::lifecycle::flush::table_error)?;
-    crate::lifecycle::budget::require_generated_artifact_budget(
-        budget,
-        artifact.byte_count(),
-        "fork unsealed slice exceeds generated artifact budget",
-    )?;
-    // The adoption marker drives the maintenance dispatcher's benign-race
-    // deferral (#3382). The sweep check above runs before the publish, for
-    // an adopted and a fresh object alike, so the marker is unused here.
-    let (object_facts, _adopted) = publish_or_load_existing(
-        services.table_object(),
-        &branch_component,
-        0,
-        identity.as_str(),
-        artifact.bytes(),
-        artifact.facts(),
-    )?;
-    let reader = services
-        .table_reader()
-        .open_reader(
-            identity.clone(),
-            &object_facts,
-            crate::table::TableReaderConfig::default()
-                .with_eager_filter_unavailable()
-                .deny_runtime_materialization(),
-        )
-        .map_err(crate::lifecycle::flush::table_error)?;
-    let extras = artifact.extras().clone();
-    let table = branch_owned_table(child, identity.clone(), reader, extras)?;
-    published.push((identity, object_facts));
-    Ok(Some(table))
-}
-
-/// #3823: a fork table's name is content-derived, so a retried fork can derive
-/// the name of an earlier attempt's orphan, which a table-object sweep may be
-/// deleting off-lock. The fork refuses a name the sweep has staged (#2553,
-/// DUR-016) before it builds or publishes anything. Adopting the object would
-/// let it vanish under the child's manifest. Publishing it afresh, after the
-/// stage has deleted it but before the stage folds back, would have the
-/// fold-back forget it from the table catalog (#3619). The refusal is a
-/// transient state and leaves nothing on disk: a retry after the fold-back
-/// publishes fresh bytes. The staged names are the whole check, with no
-/// existence probe, because the fork holds the runtime lock: a stage reserves
-/// its names under that lock and keeps them until it folds back, so a name that
-/// is not staged cannot be staged, or deleted, before the child holds it.
-fn require_fork_table_not_swept(
-    sweep_staged: &super::inflight::InFlightTableOutputs,
-    child: BranchId,
-    branch_component: &str,
-    identity: &crate::table::TableIdentity,
-) -> Result<(), LifecycleError> {
-    let object = crate::layout::ObjectLayout::table_object(branch_component, 0, identity.as_str())
-        .map_err(|source| {
-            LifecycleError::lower_layer_with(
-                crate::lifecycle::LifecycleLowerLayer::Layout,
-                "layout failed",
-                source,
-            )
-        })?;
-    if sweep_staged.snapshot().contains(&object) {
-        return Err(LifecycleError::BranchNotWritable {
-            branch_id: child,
-            state: "a table-object sweep is deleting this fork's table",
-        });
-    }
-    Ok(())
-}
-
-/// FNV-1a over every fork row: its internal key, commit timestamp, expiry,
-/// kind and value. A fork table's identity names its content, so a retried
-/// fork that finds an object of the same name (`publish_or_load_existing`)
-/// adopts only one holding exactly these rows (#3795: a first-and-last-key
-/// digest let a crash that re-issued versions adopt different rows).
-fn fork_rows_span_digest(rows: &[crate::row::StorageRow]) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    fn mix(mut hash: u64, bytes: &[u8]) -> u64 {
-        for &byte in bytes {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-        hash
-    }
-    let mut hash = FNV_OFFSET;
-    for row in rows {
-        hash = mix(
-            hash,
-            crate::table::TableInternalKeyBytes::from_row(row).as_slice(),
-        );
-        hash = mix(hash, &row.commit_timestamp().as_micros().to_le_bytes());
-        hash = mix(hash, &row.expires_at().as_micros().to_le_bytes());
-        hash = mix(hash, &[u8::from(row.is_tombstone())]);
-        hash = mix(hash, &(row.value().len() as u64).to_le_bytes());
-        hash = mix(hash, row.value());
-    }
-    hash
-}
-
 /// #3475: reattach each fork child the open found without a manifest to its
 /// source's tables, from its catalog record (the parent link and fork
 /// version), and return the children reattached. A fork publishes its
@@ -4118,8 +3864,8 @@ fn fork_rows_span_digest(rows: &[crate::row::StorageRow]) -> u64 {
 /// publish slot until the crash, so the source's recovered tables are the
 /// ones the fork referenced.
 ///
-/// A child is reattached only when all of these hold; any other child is left
-/// to [`rebuild_fork_snapshot_rows`]:
+/// A child is reattached only when all of these hold; any other child keeps
+/// what it recovered (#3918: nothing copies a source's rows into a child):
 /// - it holds nothing (no row, table or layer) and has no recovered manifest;
 /// - no checkpoint recorded it as holding a durable base (`orphaned`, R2): its
 ///   source may have changed since;
@@ -4227,124 +3973,6 @@ fn reattach_fork_child(
     let current_descriptor = branch_catalog.lookup(descriptor.branch_id())?;
     branch_catalog.replace_active_branch_state_with_descriptor(current_descriptor, staged)?;
     Ok(true)
-}
-
-fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> LifecycleResult<()> {
-    let descriptors = branch_catalog
-        .list_branches(false)
-        .into_iter()
-        .filter(|descriptor| descriptor.parent().is_some())
-        .collect::<Vec<_>>();
-    if descriptors.is_empty() {
-        return Ok(());
-    }
-
-    for _ in 0..descriptors.len() {
-        let mut appended_in_pass = 0;
-        for descriptor in &descriptors {
-            let Some(parent) = descriptor.parent() else {
-                continue;
-            };
-            // A child whose recovered state carries inherited layers is durably COW-covered:
-            // layers only enter recovered state through the child's own table manifest, which the
-            // fork now publishes at fork time. Re-materializing the parent's rows for such a child
-            // is pure redundancy — and O(parent dataset) per child (the reopen OOM). The rebuild
-            // below remains only for layer-less children: eager/historical forks whose materialized
-            // rows are not WAL'd, and a child the open's reattach declined (#3475) after a crash
-            // between the fork's catalog publish and its child-manifest publish.
-            if !branch_catalog
-                .branch_state(descriptor.branch_id())?
-                .inherited_layers()
-                .is_empty()
-            {
-                continue;
-            }
-            // #2820: a deleted source proves no live child depended on it —
-            // `delete_branch` refuses while any layer-less child has
-            // non-empty fork-visible rows, and a layered child's fork publishes
-            // its manifest before it returns (#3475), so reaching a
-            // Deleted source here means this child re-materializes nothing. Skipping is the
-            // recovery-side half of that invariant; dereferencing (the old
-            // behavior) permanently bricked the reopen.
-            if branch_catalog
-                .lookup_descriptor(parent.source_branch_id())
-                .is_ok_and(|source| {
-                    source.status() == crate::lifecycle::LifecycleBranchStatus::Deleted
-                })
-            {
-                continue;
-            }
-            let source = branch_catalog.branch_state(parent.source_branch_id())?;
-            let rows = source
-                .fork_snapshot_rows(parent.fork_version(), descriptor.branch_id())
-                .map_err(branch_error)?;
-            if rows.is_empty() {
-                continue;
-            }
-
-            let mut staged = branch_catalog.branch_state(descriptor.branch_id())?.clone();
-            // A previous reopen's rebuild may already sit durably in the child's
-            // owned tables (a flush seals the re-materialized memtable), and WAL
-            // replay or checkpoint installs may have re-applied rows to the active
-            // memtable. Re-appending any of those would put a second copy of the
-            // internal key into the branch stack — the next flush seals it and the
-            // next compaction fails on the duplicate. Elide by key across the whole
-            // local stack; a duplicate that still surfaces past this probe is real
-            // corruption and fails recovery loudly. One batched probe, in the rows'
-            // key order, decodes each owned data block once rather than once per
-            // row (#3906). Probing before the appends is exact: the rows' internal
-            // keys are unique, so no append can hold a later row's key.
-            let keys = rows
-                .iter()
-                .map(crate::table::TableInternalKeyBytes::from_row)
-                .collect::<Vec<_>>();
-            let present = staged.contains_internal_keys(&keys).map_err(branch_error)?;
-            let mut appended_for_branch = 0;
-            for (row, present) in rows.into_iter().zip(present) {
-                if present {
-                    continue;
-                }
-                staged.append_committed_row(row).map_err(branch_error)?;
-                appended_for_branch += 1;
-            }
-            if appended_for_branch > 0 {
-                // #3822: a child with no floor whose copy the rebuild just
-                // added holds none of the versions the source pruned, so it
-                // takes the source's floor with the coverage that attests it.
-                if rebuilt_child_takes_source_history(
-                    staged.retained_history_floor(),
-                    source.retained_history_floor(),
-                ) {
-                    staged.inherit_retained_history(source);
-                }
-                let current_descriptor = branch_catalog.lookup(descriptor.branch_id())?;
-                branch_catalog
-                    .replace_active_branch_state_with_descriptor(current_descriptor, staged)?;
-                appended_in_pass += appended_for_branch;
-            }
-        }
-        if appended_in_pass == 0 {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
-/// #3822: whether a fork child the open's rebuild added rows to takes its
-/// source's retained history (`inherit_retained_history`: the floor, uncapped,
-/// and its coverage). Only a child that recovered no floor does. Its copy was
-/// volatile (a durable copy holds every source version the rebuild offers,
-/// unless its own prune dropped some, and a prune leaves a floor), so it holds
-/// only the versions the source kept. A child that recovered a floor keeps
-/// it: its manifest recorded either the floor it inherited at the fork, which
-/// is still its source's while its copy is volatile (DUR-008), or its own
-/// prune's floor, which covers every version the rebuild re-adds (#3824). A
-/// source with no floor has pruned nothing.
-fn rebuilt_child_takes_source_history(
-    child_floor: Option<CommitVersion>,
-    source_floor: Option<CommitVersion>,
-) -> bool {
-    child_floor.is_none() && source_floor.is_some()
 }
 
 /// Fresh release-published mirror cell seeded from the tracker's current visible version
@@ -4580,11 +4208,9 @@ fn replay_admitted_record<S>(
 /// live restored branch states after replay, raised to what their retained-history
 /// floors require.
 ///
-/// #3803 (MVCC-007): the timestamp covers each state's own rows and its
-/// copy-on-write inherited layers. A fork child's materialized rows,
-/// including those `rebuild_fork_snapshot_rows` adds after recovery folds
-/// this, are copies of its live source's rows, which the source's state
-/// counts. The checkpoint term covers only the rows its snapshot installs,
+/// #3803 (MVCC-007): the timestamp covers each state's own rows, a
+/// materialized layer's included, and its copy-on-write inherited layers.
+/// The checkpoint term covers only the rows its snapshot installs,
 /// and replay only the WAL it replays. After a flush, commits can live in
 /// tables alone; without this term the timestamp floor restarts at the
 /// default, and the next commit lands at or below the history it follows.
@@ -4738,10 +4364,8 @@ fn replay_wal_into_catalog<S>(
     // above are then ZERO and the allocator would restart below versions
     // the catalog durably references. On the restarted clock every anchored
     // fact silently points at different content: the #2826/#2830 generation
-    // fences eat legitimate new commits, and `rebuild_fork_snapshot_rows`
-    // materializes the parent's NEW-clock slice into fork children. Deleted
-    // descriptors count — a dead generation's anchors are still allocated
-    // versions.
+    // fences eat legitimate new commits. Deleted descriptors count — a dead
+    // generation's anchors are still allocated versions.
     let catalog_anchor_max = branch_catalog
         .list_branches(true)
         .into_iter()
@@ -4837,28 +4461,6 @@ mod coverage_reestablishment_tests {
         assert_eq!(recovered_timestamp_coverage(true, Some(v), unknown), None);
         // Coverage already established (not Unknown) is never overwritten.
         assert_eq!(recovered_timestamp_coverage(true, None, since), None);
-    }
-}
-
-#[cfg(test)]
-mod rebuilt_child_history_tests {
-    use super::rebuilt_child_takes_source_history;
-    use strata_core::CommitVersion;
-
-    // #3822: a rebuilt child takes its source's retained history only when
-    // it recovered no floor and the source has one. A child with a floor keeps
-    // it, even below the source's.
-    #[test]
-    fn rebuilt_child_takes_source_history_truth_table() {
-        let low = Some(CommitVersion::new(3));
-        let high = Some(CommitVersion::new(7));
-        assert!(rebuilt_child_takes_source_history(None, low));
-        assert!(rebuilt_child_takes_source_history(None, high));
-        assert!(!rebuilt_child_takes_source_history(None, None));
-        assert!(!rebuilt_child_takes_source_history(low, high));
-        assert!(!rebuilt_child_takes_source_history(low, low));
-        assert!(!rebuilt_child_takes_source_history(high, low));
-        assert!(!rebuilt_child_takes_source_history(low, None));
     }
 }
 
@@ -5049,90 +4651,5 @@ mod parent_chain_coverage_tests {
         ] {
             assert_eq!(parent_chain_covers_inherited(&coverage), covers, "{name}");
         }
-    }
-}
-
-#[cfg(test)]
-mod fork_table_identity_tests {
-    use super::fork_rows_span_digest;
-    use crate::row::{PhysicalKey, StorageRow, StorageSpaceId};
-    use strata_core::{BranchId, CommitVersion, Timestamp};
-
-    fn row(key: &[u8], version: u64, value: &[u8]) -> StorageRow {
-        StorageRow::put(
-            PhysicalKey::new(
-                BranchId::from_bytes([0x3D; 16]),
-                "fork-identity",
-                StorageSpaceId::engine(0x7A).expect("storage space"),
-                key.to_vec(),
-            )
-            .expect("physical key"),
-            CommitVersion::new(version),
-            Timestamp::from_micros(version * 100),
-            Timestamp::EPOCH,
-            value.to_vec(),
-        )
-    }
-
-    fn rows() -> Vec<StorageRow> {
-        vec![row(b"a", 1, b"x"), row(b"b", 2, b"y"), row(b"c", 3, b"z")]
-    }
-
-    // #3795: a fork table is named by its whole content. The same rows name
-    // the same table (a retried fork adopts it); a change to any field of any
-    // row, the middle one included, names a different table.
-    #[test]
-    fn fork_rows_span_digest_truth_table() {
-        let base = fork_rows_span_digest(&rows());
-        assert_eq!(fork_rows_span_digest(&rows()), base, "same rows");
-        let middle = |changed: StorageRow| {
-            let mut rows = rows();
-            rows[1] = changed;
-            fork_rows_span_digest(&rows)
-        };
-        let key = PhysicalKey::new(
-            BranchId::from_bytes([0x3D; 16]),
-            "fork-identity",
-            StorageSpaceId::engine(0x7A).expect("storage space"),
-            b"b".to_vec(),
-        )
-        .expect("physical key");
-        for (name, changed) in [
-            ("value", row(b"b", 2, b"w")),
-            ("longer value", row(b"b", 2, b"yy")),
-            ("key", row(b"bb", 2, b"y")),
-            ("version", row(b"b", 4, b"y")),
-            (
-                "commit timestamp",
-                StorageRow::put(
-                    key.clone(),
-                    CommitVersion::new(2),
-                    Timestamp::from_micros(201),
-                    Timestamp::EPOCH,
-                    b"y".to_vec(),
-                ),
-            ),
-            (
-                "expiry",
-                StorageRow::put(
-                    key.clone(),
-                    CommitVersion::new(2),
-                    Timestamp::from_micros(200),
-                    Timestamp::from_micros(9_000),
-                    b"y".to_vec(),
-                ),
-            ),
-            (
-                "tombstone",
-                StorageRow::tombstone(
-                    key.clone(),
-                    CommitVersion::new(2),
-                    Timestamp::from_micros(200),
-                ),
-            ),
-        ] {
-            assert_ne!(middle(changed), base, "middle row's {name}");
-        }
-        assert_ne!(fork_rows_span_digest(&rows()[..2]), base, "one row fewer");
     }
 }
