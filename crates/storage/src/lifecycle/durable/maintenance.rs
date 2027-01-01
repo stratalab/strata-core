@@ -27,9 +27,9 @@ use crate::lifecycle::compaction::{
     defer_compaction_for_resource_policy, materialization_request_from_maintenance_task,
     record_lifecycle_compaction_outcome,
     record_lifecycle_table_rewrite_post_operation_score_with_budget,
-    stale_compaction_maintenance_outcome, table_rewrite_outcome_allows_chain_resubmit,
-    table_rewrite_outcome_was_flush_preempted, table_rewrite_score_key_for_branch_with_budget,
-    table_rewrite_score_key_for_task_with_budget,
+    rewrite_output_raced_sweep_outcome, stale_compaction_maintenance_outcome,
+    table_rewrite_outcome_allows_chain_resubmit, table_rewrite_outcome_was_flush_preempted,
+    table_rewrite_score_key_for_branch_with_budget, table_rewrite_score_key_for_task_with_budget,
     table_rewrite_task_request_for_branch_with_budget, LifecycleCompactionScoreKey,
     LifecycleTableRewriteScoreKey,
 };
@@ -2684,9 +2684,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         let materialization = match install {
             Ok(materialization) => materialization,
             Err(error) => {
-                let outcome =
-                    MaintenanceOutcome::new(task.kind(), MaintenanceOutcomeStatus::Failed)
-                        .with_source_error(error);
+                let outcome = materialization_install_failure_outcome(task.kind(), error);
                 return self.finish_locked_publish(task, outcome);
             }
         };
@@ -5373,7 +5371,7 @@ impl MaintenanceTaskRunner for DurableCompactionMaintenanceRunner<'_, '_> {
         {
             return Ok(outcome);
         }
-        let compaction = compact_durable_branch_manifest_backed(
+        let compaction = match compact_durable_branch_manifest_backed(
             self.branch,
             self.table_object,
             self.table_reader,
@@ -5382,9 +5380,28 @@ impl MaintenanceTaskRunner for DurableCompactionMaintenanceRunner<'_, '_> {
             &request,
             Some(self.budget),
             self.sweep_staged,
-        )?;
+        ) {
+            Ok(compaction) => compaction,
+            Err(error) if error.is_rewrite_output_sweep_race() => {
+                return Ok(rewrite_output_raced_sweep_outcome(task.kind(), error));
+            }
+            Err(error) => return Err(error),
+        };
         record_lifecycle_compaction_outcome(&compaction);
         Ok(compaction.maintenance_outcome())
+    }
+}
+
+/// #3940: a background materialization install that failed defers on a sweep
+/// race and fails on anything else; either outcome keeps the error.
+fn materialization_install_failure_outcome(
+    kind: MaintenanceTaskKind,
+    error: LifecycleError,
+) -> MaintenanceOutcome {
+    if error.is_rewrite_output_sweep_race() {
+        rewrite_output_raced_sweep_outcome(kind, error)
+    } else {
+        MaintenanceOutcome::new(kind, MaintenanceOutcomeStatus::Failed).with_source_error(error)
     }
 }
 
@@ -5402,7 +5419,7 @@ struct DurableMaterializationMaintenanceRunner<'a, 'b> {
 impl MaintenanceTaskRunner for DurableMaterializationMaintenanceRunner<'_, '_> {
     fn run_task(&mut self, task: &MaintenanceTask) -> LifecycleResult<MaintenanceOutcome> {
         let request = materialization_request_from_maintenance_task(task)?;
-        Ok(materialize_durable_branch_manifest_backed(
+        match materialize_durable_branch_manifest_backed(
             self.branch,
             self.table_object,
             self.table_reader,
@@ -5412,8 +5429,13 @@ impl MaintenanceTaskRunner for DurableMaterializationMaintenanceRunner<'_, '_> {
             self.table_builder_config,
             Some(self.budget),
             self.sweep_staged,
-        )?
-        .maintenance_outcome())
+        ) {
+            Ok(materialization) => Ok(materialization.maintenance_outcome()),
+            Err(error) if error.is_rewrite_output_sweep_race() => {
+                Ok(rewrite_output_raced_sweep_outcome(task.kind(), error))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -6894,10 +6916,39 @@ fn table_object_service_error(error: crate::service::TableObjectServiceError) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        checkpoint_created_at, persisted_manifest_generation_is_live,
-        persisted_manifest_is_on_disk, pruning_publish_gates_hold,
+        checkpoint_created_at, materialization_install_failure_outcome,
+        persisted_manifest_generation_is_live, persisted_manifest_is_on_disk,
+        pruning_publish_gates_hold,
     };
+    use crate::lifecycle::{LifecycleError, MaintenanceOutcomeStatus, MaintenanceTaskKind};
     use strata_core::Timestamp;
+
+    // #3940: only a sweep race defers a failed materialization install.
+    #[test]
+    fn a_materialization_install_failure_defers_only_on_a_sweep_race() {
+        let raced = LifecycleError::RewriteOutputRacedSweep {
+            object: crate::object::ObjectName::new("tables/raced").expect("object name"),
+        };
+        let outcome =
+            materialization_install_failure_outcome(MaintenanceTaskKind::Materialization, raced);
+        assert_eq!(outcome.status(), MaintenanceOutcomeStatus::Deferred);
+        assert!(outcome.retryable());
+        // The race stays attached: it keeps the chain resubmit from re-queueing.
+        assert_eq!(
+            outcome.source_error().map(LifecycleError::code),
+            Some("unavailable.lifecycle.rewrite_output_sweep_race")
+        );
+
+        let other = LifecycleError::MaintenanceTaskFailed { reason: "other" };
+        let outcome =
+            materialization_install_failure_outcome(MaintenanceTaskKind::Materialization, other);
+        assert_eq!(outcome.status(), MaintenanceOutcomeStatus::Failed);
+        assert!(!outcome.retryable());
+        assert_eq!(
+            outcome.source_error().map(LifecycleError::code),
+            Some("failed_precondition.lifecycle.maintenance_task")
+        );
+    }
 
     // #3837: a persisted manifest is confirmed only for the branch's live
     // generation; an unstamped one keeps the old confirm.

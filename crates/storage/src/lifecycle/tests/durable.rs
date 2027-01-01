@@ -7019,3 +7019,275 @@ fn test_a_background_materialization_whose_branch_dies_mid_build_is_cancelled_at
         }
     }
 }
+
+/// #3940 scaffolding: abandon one background build of `rewrite` (its outputs
+/// stay on disk under their deterministic names), reopen, hold a sweep stage
+/// over those orphans while `race` runs (given the orphans' names), then fold
+/// the stage back.
+fn race_a_sweep_held_over_an_abandoned_rewrite(
+    backend: &'static DurableTestBackend,
+    branch: BranchId,
+    mut runtime: LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
+    rewrite: MaintenanceTaskRequest,
+    retention_scope: BranchId,
+    race: impl FnOnce(
+        &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
+        &[crate::object::ObjectName],
+    ),
+) -> LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource> {
+    runtime
+        .enqueue_maintenance(rewrite)
+        .expect("enqueue attempt A");
+    let step = runtime
+        .start_next_background_table_rewrite_maintenance()
+        .expect("start attempt A")
+        .expect("attempt A starts");
+    let DurableBackgroundMaintenanceStep::Build(pending) = step else {
+        panic!("attempt A: expected a build step");
+    };
+    let built_a = pending.build().expect("build attempt A");
+    let orphaned = runtime.inflight_table_outputs().snapshot();
+    assert!(!orphaned.is_empty(), "attempt A published outputs");
+    drop(built_a);
+    drop(runtime);
+    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::table_object_retention(
+            retention_scope,
+        ))
+        .expect("enqueue retention");
+    runtime
+        .run_next_retention_maintenance()
+        .expect("run retention")
+        .expect("retention outcome");
+    let held_stage = match runtime
+        .start_next_background_quarantine_sweep()
+        .expect("start sweep")
+        .expect("sweep step")
+    {
+        DurableBackgroundMaintenanceStep::SweepStage(inputs) => *inputs,
+        _ => panic!("expected a sweep stage step"),
+    };
+    for name in &orphaned {
+        assert!(
+            runtime
+                .sweep_staged_table_outputs()
+                .snapshot()
+                .contains(name),
+            "the held stage froze attempt A's orphan {name}"
+        );
+    }
+    race(&mut runtime, &orphaned);
+    runtime
+        .finish_quarantine_sweep(held_stage.stage())
+        .expect("finish the held sweep");
+    runtime
+}
+
+/// #3940: a materialization whose deterministic output names a held sweep has
+/// staged defers, in the background publish and in the foreground drain,
+/// exactly as a flush and a compaction do (#2553); neither rings a failure.
+/// The deferral is retryable and names the raced orphan. With the stage folded
+/// back, the retried materialization completes.
+#[test]
+fn test_a_materialization_that_races_a_sweep_defers() {
+    for foreground in [false, true] {
+        let backend: &'static DurableTestBackend =
+            crate::testkit::leak_static(DurableTestBackend::new());
+        let parent = branch_id(0xd5);
+        let child = branch_id(0xd6);
+        let runtime = queue_a_durable_fork_materialization(backend, parent, child);
+        let mut runtime = race_a_sweep_held_over_an_abandoned_rewrite(
+            backend,
+            parent,
+            runtime,
+            MaintenanceTaskRequest::materialization(child),
+            child,
+            |runtime, orphaned| {
+                // Attempt B: the same materialization derives the same names,
+                // the orphans the held stage has staged for deletion.
+                runtime
+                    .enqueue_maintenance(MaintenanceTaskRequest::materialization(child))
+                    .expect("enqueue attempt B");
+                let outcome = if foreground {
+                    runtime
+                        .run_next_materialization_maintenance()
+                        .expect("a sweep race is not a drain failure")
+                        .expect("attempt B runs")
+                } else {
+                    let step = runtime
+                        .start_next_background_table_rewrite_maintenance()
+                        .expect("start attempt B")
+                        .expect("attempt B starts");
+                    let DurableBackgroundMaintenanceStep::Build(pending) = step else {
+                        panic!("attempt B: expected a build step");
+                    };
+                    let built_b = pending.build().expect("build attempt B");
+                    match runtime
+                        .begin_publish_phase(built_b)
+                        .expect("begin attempt B publish")
+                    {
+                        PreparedPublishStep::Done(result) => result.expect("attempt B resolves"),
+                        PreparedPublishStep::OffLock(_) => {
+                            panic!("attempt B adopted sweep-staged names")
+                        }
+                    }
+                };
+                assert_eq!(outcome.task_kind(), MaintenanceTaskKind::Materialization);
+                assert_raced_deferral(&outcome, orphaned);
+                assert!(
+                    runtime.recent_maintenance_failures().is_empty(),
+                    "foreground={foreground}: {:?}",
+                    runtime.recent_maintenance_failures()
+                );
+            },
+        );
+
+        runtime
+            .enqueue_maintenance(MaintenanceTaskRequest::materialization(child))
+            .expect("enqueue attempt C");
+        let outcome = runtime
+            .run_next_materialization_maintenance()
+            .expect("attempt C")
+            .expect("attempt C runs");
+        assert_eq!(
+            outcome.status(),
+            MaintenanceOutcomeStatus::Completed,
+            "foreground={foreground}: the names are free again: {outcome:?}"
+        );
+    }
+}
+
+/// #3940: a deferral for a rewrite that raced a held sweep: retryable, and
+/// naming one of the orphans the stage holds as its source error.
+fn assert_raced_deferral(outcome: &MaintenanceOutcome, orphaned: &[crate::object::ObjectName]) {
+    assert_eq!(
+        outcome.status(),
+        MaintenanceOutcomeStatus::Deferred,
+        "{outcome:?}"
+    );
+    assert!(outcome.retryable(), "{outcome:?}");
+    match outcome.source_error() {
+        Some(LifecycleError::RewriteOutputRacedSweep { object }) => {
+            assert!(orphaned.contains(object), "{object} is not a staged orphan");
+        }
+        other => panic!("expected the sweep race as the source error: {other:?}"),
+    }
+}
+
+/// #3940: a foreground compaction whose deterministic output names a held
+/// sweep has staged defers instead of failing, like the background twin
+/// (`adopted_rewrite_output_defers_while_its_object_is_sweep_staged`). With
+/// four level-zero tables the branch still scores for compaction after the
+/// deferral, so the deferral must not resubmit itself: a drain would loop on
+/// it for as long as the stage stays held.
+#[test]
+fn test_a_foreground_compaction_that_races_a_sweep_defers() {
+    let backend: &'static DurableTestBackend =
+        crate::testkit::leak_static(DurableTestBackend::new());
+    let branch = branch_id(0xd7);
+    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+    for key in [
+        &b"race-row-0"[..],
+        &b"race-row-1"[..],
+        &b"race-row-2"[..],
+        &b"race-row-3"[..],
+    ] {
+        let (built, _outputs) = build_flush_for_frontier_tests(&mut runtime, branch, key, b"value");
+        publish_to_confirmation(&mut runtime, built);
+    }
+    let mut runtime = race_a_sweep_held_over_an_abandoned_rewrite(
+        backend,
+        branch,
+        runtime,
+        MaintenanceTaskRequest::compaction(branch, 0),
+        branch,
+        |runtime, orphaned| {
+            // The reopen queues unrelated work (snapshot pruning); count it.
+            let pending_before = runtime.maintenance_status().pending_tasks();
+            runtime
+                .enqueue_maintenance(MaintenanceTaskRequest::compaction(branch, 0))
+                .expect("enqueue attempt B");
+            let outcome = runtime
+                .run_next_compaction_maintenance()
+                .expect("a sweep race is not a drain failure")
+                .expect("attempt B runs");
+            assert_eq!(outcome.task_kind(), MaintenanceTaskKind::Compaction);
+            assert_raced_deferral(&outcome, orphaned);
+            assert_eq!(
+                runtime.maintenance_status().pending_tasks(),
+                pending_before,
+                "the deferral resubmitted itself"
+            );
+            assert!(runtime
+                .run_next_compaction_maintenance()
+                .expect("poll compaction")
+                .is_none());
+
+            assert!(
+                runtime.recent_maintenance_failures().is_empty(),
+                "{:?}",
+                runtime.recent_maintenance_failures()
+            );
+        },
+    );
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::compaction(branch, 0))
+        .expect("enqueue attempt C");
+    let outcome = runtime
+        .run_next_compaction_maintenance()
+        .expect("attempt C")
+        .expect("attempt C runs");
+    assert_eq!(
+        outcome.status(),
+        MaintenanceOutcomeStatus::Completed,
+        "the names are free again: {outcome:?}"
+    );
+}
+
+/// #3940 direction control: a foreground materialization or compaction whose
+/// output publish fails for another reason still fails the drain; only a sweep
+/// race defers.
+#[test]
+fn test_a_foreground_rewrite_that_fails_for_another_reason_still_fails() {
+    for materialization in [true, false] {
+        let backend: &'static DurableTestBackend =
+            crate::testkit::leak_static(DurableTestBackend::new());
+        let mut runtime = if materialization {
+            queue_a_durable_fork_materialization(backend, branch_id(0xd8), branch_id(0xd9))
+        } else {
+            let branch = branch_id(0xda);
+            let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
+            for (key, value) in [
+                (&b"failing-row-1"[..], &b"value-1"[..]),
+                (&b"failing-row-2"[..], &b"value-2"[..]),
+            ] {
+                let (built, _outputs) =
+                    build_flush_for_frontier_tests(&mut runtime, branch, key, value);
+                publish_to_confirmation(&mut runtime, built);
+            }
+            runtime
+                .enqueue_maintenance(MaintenanceTaskRequest::compaction(branch, 0))
+                .expect("enqueue compaction");
+            runtime
+        };
+        backend.set_publish_failure(Some(PublishFailureKind::FailedBeforeVisibility));
+
+        let error = if materialization {
+            runtime.run_next_materialization_maintenance()
+        } else {
+            runtime.run_next_compaction_maintenance()
+        }
+        .expect_err("a failed output publish fails the drain");
+        assert!(
+            !error.is_rewrite_output_sweep_race(),
+            "materialization={materialization}: {error:?}"
+        );
+        assert_eq!(
+            error.code(),
+            "failed_precondition.lifecycle.rewrite_publication",
+            "materialization={materialization}: {error:?}"
+        );
+        assert_eq!(runtime.maintenance_status().stats().failed(), 1);
+    }
+}
