@@ -9,9 +9,6 @@ use crate::lifecycle::checkpoint::{
     wal_truncation_request_from_maintenance_task, LifecycleCheckpointOutcome,
     LifecycleCheckpointRequest, LifecycleCheckpointStatus,
 };
-use crate::lifecycle::compaction::{
-    materialization_request_from_maintenance_task, materialize_durable_branch,
-};
 use crate::lifecycle::durable::maintenance::{
     checkpoint_created_at, durable_quarantine_service_error, publish_table_manifest_after_flush,
     purge_branch_id_from_task, DurableTableObjectSweepRunner,
@@ -733,6 +730,21 @@ fn close_deferred_compaction_outcome() -> Result<MaintenanceOutcome, LifecycleEr
     .with_reason("compaction is deferred during close"))
 }
 
+/// #3928: the outcome of a materialization the close drain services (see the
+/// runner's `Materialization` arm). Spelled out as `Result` for the mutation
+/// gate, like [`close_deferred_compaction_outcome`].
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Result lets the mutation gate write a viable Err replacement (#3337)"
+)]
+fn close_deferred_materialization_outcome() -> Result<MaintenanceOutcome, LifecycleError> {
+    Ok(MaintenanceOutcome::new(
+        MaintenanceTaskKind::Materialization,
+        MaintenanceOutcomeStatus::Deferred,
+    )
+    .with_reason("materialization is deferred during close"))
+}
+
 /// #3848: the outcome of a close-drained flush whose branch's publish slot a
 /// persist still holds. A spelled-out `Result` rather than `LifecycleResult`,
 /// so the mutation gate can write a constructible `Err` replacement for it
@@ -843,10 +855,17 @@ impl MaintenanceTaskRunner for DurableCloseMaintenanceRunner<'_, '_> {
             // recompacts. The abandoned build's objects are orphans the next
             // open reclaims.
             MaintenanceTaskKind::Compaction => close_deferred_compaction_outcome(),
-            MaintenanceTaskKind::Materialization => {
-                let request = materialization_request_from_maintenance_task(task)?;
-                Ok(materialize_durable_branch(self.branch, &request)?.maintenance_outcome())
-            }
+            // #3928: a materialization still claimed here (an error path or a
+            // worker panic left it, #3929) is not finished either. This runner
+            // holds only the initial branch, so a fork child's materialization
+            // was refused and every close attempt failed; an inline one on the
+            // initial branch would install tables in memory that no catalog
+            // entry or table manifest records (#3678's shape for compaction).
+            // Materialization is optional: the layer it would replace stays
+            // durable and readable, and a later materialization (pressure or
+            // an explicit request) replaces it. Objects an abandoned build
+            // published are orphans the reclaim drive or the next open sweeps.
+            MaintenanceTaskKind::Materialization => close_deferred_materialization_outcome(),
             MaintenanceTaskKind::SnapshotPruning | MaintenanceTaskKind::Retention => {
                 self.run_retention(task)
             }

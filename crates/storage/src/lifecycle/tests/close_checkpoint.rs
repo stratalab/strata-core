@@ -867,6 +867,91 @@ fn close_defers_an_in_flight_compaction_instead_of_running_it_inline() {
     assert!(row_is_present(&reopened, initial, b"compaction-tail"));
 }
 
+/// #3928: a materialization still claimed when the close drain runs (an error
+/// path or a worker panic left it, #3929) goes through the close runner.
+/// That runner holds only the initial branch, so a fork child's
+/// materialization was refused and every close attempt failed. Nor may the
+/// runner materialize inline: the tables would be installed in memory with no
+/// catalog entry and no table manifest, #3678's shape for compaction. The
+/// close defers the materialization instead: it completes, writes no table
+/// object the manifests do not list, and after a reopen the child still holds
+/// its inherited layer and reads its inherited row through it.
+#[test]
+fn close_defers_an_in_flight_materialization_instead_of_running_it_inline() {
+    use crate::lifecycle::{MaintenanceTask, MaintenanceTaskRequest};
+    let backend: &'static CheckpointTestBackend =
+        crate::testkit::leak_static(CheckpointTestBackend::new());
+    let initial = branch_id(0xe5);
+    let fork = branch_id(0xe6);
+    let mut runtime = open_runtime(initial, backend);
+    commit(&mut runtime, initial, b"materialize-base");
+    runtime
+        .rotate_active_for_maintenance()
+        .expect("rotate initial");
+    runtime
+        .flush_frozen(
+            &FlushFrozenRequest::new(
+                initial,
+                None,
+                FlushTableIdentitySeed::new("materialize-seed").expect("seed"),
+                FlushTableObjectId::new("materialize-object").expect("object id"),
+            )
+            .expect("flush request"),
+        )
+        .expect("flush initial");
+    runtime
+        .fork_current(
+            initial,
+            fork,
+            CommitBranchGeneration::new(1).expect("generation"),
+            None,
+        )
+        .expect("fork");
+    let tables_before = table_data_objects(backend);
+    // The child's materialization is left claimed, as an error path that
+    // never finished it would leave it.
+    runtime.set_active_maintenance_for_test(
+        MaintenanceTask::new_for_test(91, MaintenanceTaskRequest::materialization(fork))
+            .expect("task"),
+    );
+    let stats_before = runtime.maintenance_status().stats();
+
+    let close = runtime.close().expect("clean close");
+
+    assert_eq!(close.status(), CloseOutcomeStatus::Complete);
+    let status = runtime.maintenance_status();
+    assert_eq!(status.active_tasks(), 0, "the close drained the claim");
+    assert_eq!(
+        status.stats().deferred(),
+        stats_before.deferred() + 1,
+        "the drained materialization is recorded deferred"
+    );
+    assert_eq!(status.stats().failed(), stats_before.failed());
+    assert!(runtime.recent_maintenance_failures().is_empty());
+    assert_eq!(
+        table_data_objects(backend),
+        tables_before,
+        "close publishes no table object outside what the manifests list"
+    );
+    let (reopened, replayed) = reopen_counting_replay(initial, backend);
+    assert_eq!(replayed, 0, "the close checkpoint covered the WAL");
+    assert!(reopened.current_recovery_health_for_test().is_healthy());
+    assert_eq!(
+        reopened
+            .branch_catalog()
+            .branch_state(fork)
+            .expect("child state")
+            .inherited_layers()
+            .len(),
+        1,
+        "the child still inherits its source's tables: nothing materialized it"
+    );
+    assert!(
+        row_is_present(&reopened, fork, b"materialize-base"),
+        "the child reads its inherited row through the layer its manifest names"
+    );
+}
+
 /// #3848: past its wait for in-flight publishes (a 30 s safety net), the
 /// close re-runs the flush task a detached worker still has active. That
 /// worker holds the branch's publish slot, its older manifest about to land.

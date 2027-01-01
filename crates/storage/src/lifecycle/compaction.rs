@@ -1663,16 +1663,6 @@ pub(crate) fn materialize_cache_branch(
     materialize_branch(branch, request)
 }
 
-pub(crate) fn materialize_durable_branch(
-    branch: &mut BranchLocalState,
-    request: &LifecycleMaterializationRequest,
-) -> LifecycleResult<LifecycleMaterializationOutcome> {
-    let request = request
-        .clone()
-        .with_durability(LifecycleTableRewriteDurability::CheckpointRequiredAfterRewrite);
-    materialize_branch(branch, &request)
-}
-
 pub(crate) fn compaction_request_from_maintenance_task(
     task: &MaintenanceTask,
 ) -> LifecycleResult<LifecycleCompactionRequest> {

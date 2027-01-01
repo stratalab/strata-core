@@ -1679,36 +1679,6 @@ fn materialization_preserves_history_scans_and_tombstones() {
 }
 
 #[test]
-fn durable_materialization_reports_checkpoint_debt() {
-    let parent = branch_id(0x49);
-    let child = branch_id(0x4a);
-    let mut parent_state = BranchLocalState::empty(parent);
-    install_l0_table(
-        &mut parent_state,
-        parent,
-        "durable-materialize-parent",
-        vec![put_row(parent, b"key", 1, 1_000, b"value")],
-    );
-    let (mut child_state, _) = parent_state
-        .fork_into_empty_child(child)
-        .expect("fork child");
-    let request =
-        LifecycleMaterializationRequest::new(child, 0, "durable-materialize").expect("request");
-
-    let outcome = materialize_durable_branch(&mut child_state, &request).expect("outcome");
-
-    assert_eq!(
-        outcome.status(),
-        LifecycleMaterializationStatus::CompletedCheckpointRequired
-    );
-    assert!(outcome.checkpoint_required());
-    assert_eq!(
-        outcome.maintenance_outcome().status(),
-        MaintenanceOutcomeStatus::Completed
-    );
-}
-
-#[test]
 fn cache_runtime_rejects_table_rewrites_after_close() {
     let branch = branch_id(0x62);
     let mut runtime = cache_runtime(branch);
