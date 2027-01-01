@@ -10,6 +10,18 @@ use std::fmt;
 use std::sync::Arc;
 use strata_core::{BranchId, CommitVersion};
 
+/// [`LifecycleError::BranchBusyOffLock`]: a background flush of the branch
+/// is building off the runtime lock.
+pub(crate) const BRANCH_FLUSH_BUILDING: &str = "a background flush of this branch is building";
+/// [`LifecycleError::BranchBusyOffLock`]: a table manifest publish for the
+/// branch holds its publish slot.
+pub(crate) const BRANCH_PUBLISH_IN_FLIGHT: &str =
+    "a table manifest publish for this branch is in flight";
+/// [`LifecycleError::BranchBusyOffLock`]: a table-object sweep is deleting an
+/// object the operation's flush would adopt.
+pub(crate) const BRANCH_SWEEP_DELETING_OUTPUT: &str =
+    "a table-object sweep is deleting this branch's flush output";
+
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub(crate) enum LifecycleError {
@@ -36,6 +48,19 @@ pub(crate) enum LifecycleError {
     BranchNotWritable {
         branch_id: BranchId,
         state: &'static str,
+    },
+    /// #3475: background work on the branch holds state off the runtime lock
+    /// that an operation which flushes the branch and publishes its manifest
+    /// itself (a fork does its source's) must wait for: a flush building, a
+    /// manifest publish persisting, or a table-object sweep deleting an object
+    /// the operation's flush would adopt. The work finishes only after it
+    /// re-takes the runtime lock, so the operation cannot wait under that
+    /// lock: the storage API drops the lock and retries
+    /// (`retry_while_branch_busy_off_lock`, `api/runtime/error.rs`). The codes
+    /// are `BranchNotWritable`'s; `reason` is one of the `BRANCH_*` constants.
+    BranchBusyOffLock {
+        branch_id: BranchId,
+        reason: &'static str,
     },
     /// The branch is the source of a live fork whose RECOVERY re-materializes
     /// from it, so deleting it would arm a permanent recovery failure.
@@ -440,7 +465,9 @@ impl LifecycleError {
             Self::InvalidOpenPlan { .. } => "invalid_argument.lifecycle.open_plan",
             Self::BranchAlreadyExists { .. } => "already_exists.lifecycle.branch",
             Self::BranchNotFound { .. } => "not_found.lifecycle.branch",
-            Self::BranchNotWritable { .. } => "failed_precondition.lifecycle.branch",
+            Self::BranchNotWritable { .. } | Self::BranchBusyOffLock { .. } => {
+                "failed_precondition.lifecycle.branch"
+            }
             Self::BranchHasRecoveryDependentChildren { .. } => {
                 "failed_precondition.lifecycle.branch_dependent_children"
             }
@@ -822,6 +849,16 @@ impl PartialEq for LifecycleError {
                     branch_id: right_branch,
                     reason: right_reason,
                 },
+            )
+            | (
+                Self::BranchBusyOffLock {
+                    branch_id: left_branch,
+                    reason: left_reason,
+                },
+                Self::BranchBusyOffLock {
+                    branch_id: right_branch,
+                    reason: right_reason,
+                },
             ) => left_branch == right_branch && left_reason == right_reason,
             (
                 Self::BranchStateMismatch {
@@ -1001,6 +1038,9 @@ impl fmt::Display for LifecycleError {
             }
             Self::BranchNotWritable { branch_id, state } => {
                 write!(formatter, "branch {branch_id} is not writable: {state}")
+            }
+            Self::BranchBusyOffLock { branch_id, reason } => {
+                write!(formatter, "branch {branch_id} is not writable: {reason}")
             }
             Self::BranchHasRecoveryDependentChildren { branch_id } => {
                 write!(

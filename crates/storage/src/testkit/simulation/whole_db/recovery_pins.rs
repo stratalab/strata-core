@@ -99,9 +99,12 @@ struct KnownGap {
 /// that flips the pin removes the entries.
 const KNOWN_GAPS: [KnownGap; 2] = [
     // A parent deleted and re-created at the same creation point lends its
-    // history to an older fork child after a crash
-    // (`pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child` and
-    // `pin_3818_a_recreated_parent_lends_its_history_to_a_fork_at_version_child`).
+    // history to an older fork child after a crash. The deterministic pin
+    // `pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child`
+    // (api/tests/fork_reopen.rs) holds the shape. #3475 moved the simulator's
+    // trajectories off it (seeds 104 and 1782 no longer reach it, nor do
+    // 12,000 seeds of `pruning+held`), but the gap remains, so the gate still
+    // tolerates the class while #3818 is open.
     KnownGap {
         profile: "pruning+held",
         class: GapClass::Finding("version.answered_off_timeline[fork_current+reopened]"),
@@ -516,37 +519,6 @@ fn an_eager_fork_child_keeps_its_versions_across_a_reopen() {
 #[test]
 fn an_eager_fork_child_keeps_a_row_its_source_pruned() {
     assert_clean("pruning", 116);
-}
-
-/// Gate-7 pin (#3818, the same-creation-point case). `pool-b3` forks from
-/// `default` at v1, and `pool-b2` forks from `pool-b3`. `pool-b3` is then
-/// deleted and re-created as a fork of `default` at v4, with no commit in
-/// between, so both generations share a creation point and #3766's fence
-/// passes. After the crash, `pool-b2`'s parent link resolves to the new
-/// generation, and a read at v2, which only the new generation inherited,
-/// answers instead of refusing. Reached by the held-sweep grammar's
-/// `fork_retry` (#3856). The fix flips this pin.
-#[test]
-fn pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child() {
-    let facts = run("pruning+held", 104).expect("the trajectory completes");
-    assert_eq!(
-        classes(&facts),
-        BTreeSet::from(["version.answered_off_timeline[fork_current+reopened]".to_owned()])
-    );
-}
-
-/// Gate-7 pin (#3818, a fork-at-version child). `pool-b3` forks from `pool-b0`
-/// at v11, and `pool-b0` is deleted and re-created as a fork of `default` at
-/// v13 with no commit in between. After the reopen, a read of `pool-b3` at v3
-/// resolves through the new generation and answers instead of refusing.
-/// Reached by the #3857 gate at 2,000 seeds. The fix flips this pin.
-#[test]
-fn pin_3818_a_recreated_parent_lends_its_history_to_a_fork_at_version_child() {
-    let facts = run("pruning+held", 1782).expect("the trajectory completes");
-    assert_eq!(
-        classes(&facts),
-        BTreeSet::from(["version.answered_off_timeline[fork_at_version+reopened]".to_owned()])
-    );
 }
 
 /// The #3864 trajectory: a flush of `default` is queued just before a clean

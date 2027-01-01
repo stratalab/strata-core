@@ -87,15 +87,56 @@ fn assemble_shell_with_config_and_wal_segment_size(
     config: LifecycleConfig,
     segment_size: u64,
 ) -> LifecycleResult<LifecycleDurableLocalShell<'static>> {
+    assemble_shell_with_plan(
+        branch,
+        backend,
+        StorageOpenPlan::new(
+            StorageMode::DurableLocalStandard,
+            LifecycleCodecId::identity(),
+            RecoveryStrictness::Strict,
+            config,
+        )
+        .expect("open plan"),
+        segment_size,
+    )
+}
+
+/// A shell whose recovery may return degraded health (an explicitly allowed
+/// lossy fallback), so a test can read the faults a strict open refuses on.
+pub(in crate::lifecycle::tests) fn assemble_lossy_shell(
+    branch: BranchId,
+    backend: &'static CheckpointTestBackend,
+) -> LifecycleResult<LifecycleDurableLocalShell<'static>> {
+    let config = LifecycleConfig::new(
+        1024,
+        16,
+        LifecycleCloseTimeoutPolicy::ReturnTypedTimeout,
+        LifecycleLossyRecoveryPolicy::ExplicitlyAllowed,
+    )
+    .expect("lossy lifecycle config");
+    assemble_shell_with_plan(
+        branch,
+        backend,
+        StorageOpenPlan::new(
+            StorageMode::DurableLocalStandard,
+            LifecycleCodecId::identity(),
+            RecoveryStrictness::AllowExplicitLossyFallback,
+            config,
+        )
+        .expect("lossy open plan"),
+        crate::service::WalServiceConfig::default().segment_size(),
+    )
+}
+
+fn assemble_shell_with_plan(
+    branch: BranchId,
+    backend: &'static CheckpointTestBackend,
+    plan: StorageOpenPlan,
+    segment_size: u64,
+) -> LifecycleResult<LifecycleDurableLocalShell<'static>> {
     LifecycleDurableLocalShell::assemble(
         LifecycleDurableLocalOpenRequest::new(
-            StorageOpenPlan::new(
-                StorageMode::DurableLocalStandard,
-                LifecycleCodecId::identity(),
-                RecoveryStrictness::Strict,
-                config,
-            )
-            .expect("open plan"),
+            plan,
             DATABASE_ID,
             branch,
             CommitBranchGeneration::new(1).expect("generation"),
@@ -195,8 +236,13 @@ pub(in crate::lifecycle::tests) struct CheckpointTestBackend {
     fail_delete_call: AtomicUsize,
     delete_calls: AtomicUsize,
     fail_manifest_replace_call: AtomicUsize,
+    fail_branch_catalog_replace_call: AtomicUsize,
     fail_table_manifest_replace_call: AtomicUsize,
     uncertain_table_manifest_replace_call: AtomicUsize,
+    /// #3475: the publish with this call number lands its bytes, then reports
+    /// its durability unconfirmed (a rename whose directory sync failed).
+    landed_table_manifest_replace_call: AtomicUsize,
+    landed_branch_catalog_replace_call: AtomicUsize,
     fail_table_object_create_call: AtomicUsize,
     uncertain_table_object_create_call: AtomicUsize,
     corrupt_table_object_create_call: AtomicUsize,
@@ -211,6 +257,7 @@ pub(in crate::lifecycle::tests) struct CheckpointTestBackend {
     durable_manifest: Mutex<Option<Vec<u8>>>,
     unconfirmed_manifest: Mutex<Option<(u64, usize)>>,
     manifest_replace_calls: AtomicUsize,
+    branch_catalog_replace_calls: AtomicUsize,
     table_manifest_replace_calls: AtomicUsize,
     table_object_create_calls: AtomicUsize,
     lock_held: Arc<AtomicBool>,
@@ -269,8 +316,11 @@ impl CheckpointTestBackend {
             fail_delete_call: AtomicUsize::new(0),
             delete_calls: AtomicUsize::new(0),
             fail_manifest_replace_call: AtomicUsize::new(0),
+            fail_branch_catalog_replace_call: AtomicUsize::new(0),
             fail_table_manifest_replace_call: AtomicUsize::new(0),
             uncertain_table_manifest_replace_call: AtomicUsize::new(0),
+            landed_table_manifest_replace_call: AtomicUsize::new(0),
+            landed_branch_catalog_replace_call: AtomicUsize::new(0),
             fail_table_object_create_call: AtomicUsize::new(0),
             uncertain_table_object_create_call: AtomicUsize::new(0),
             corrupt_table_object_create_call: AtomicUsize::new(0),
@@ -279,6 +329,7 @@ impl CheckpointTestBackend {
             durable_manifest: Mutex::new(None),
             unconfirmed_manifest: Mutex::new(None),
             manifest_replace_calls: AtomicUsize::new(0),
+            branch_catalog_replace_calls: AtomicUsize::new(0),
             table_manifest_replace_calls: AtomicUsize::new(0),
             table_object_create_calls: AtomicUsize::new(0),
             lock_held: Arc::new(AtomicBool::new(false)),
@@ -395,13 +446,60 @@ impl CheckpointTestBackend {
         self.fail_delete_call.store(call, Ordering::SeqCst);
     }
 
+    /// How many deletes of an existing object have been issued so far: the
+    /// call number [`Self::fail_delete_on_call`] counts.
+    pub(in crate::lifecycle::tests) fn delete_call_count(&self) -> usize {
+        self.delete_calls.load(Ordering::SeqCst)
+    }
+
+    /// How many table-manifest replaces have been issued so far: the call
+    /// number [`Self::fail_table_manifest_replacement_on_call`] counts.
+    pub(in crate::lifecycle::tests) fn table_manifest_replace_call_count(&self) -> usize {
+        self.table_manifest_replace_calls.load(Ordering::SeqCst)
+    }
+
+    /// Lose `object`, as a crash or an operator could.
+    pub(in crate::lifecycle::tests) fn remove_object(&self, object: &ObjectName) {
+        self.objects.lock().expect("objects").remove(object);
+    }
+
     pub(in crate::lifecycle::tests) fn fail_manifest_replacement_on_call(&self, call: usize) {
         self.fail_manifest_replace_call
             .store(call, Ordering::SeqCst);
     }
 
+    /// Fails the `call`th replace of the durable branch catalog, counted by
+    /// [`Self::branch_catalog_replace_call_count`].
+    pub(in crate::lifecycle::tests) fn fail_branch_catalog_replacement_on_call(&self, call: usize) {
+        self.fail_branch_catalog_replace_call
+            .store(call, Ordering::SeqCst);
+    }
+
+    /// How many branch-catalog replaces have been issued so far.
+    pub(in crate::lifecycle::tests) fn branch_catalog_replace_call_count(&self) -> usize {
+        self.branch_catalog_replace_calls.load(Ordering::SeqCst)
+    }
+
     pub(in crate::lifecycle::tests) fn fail_table_manifest_replacement_on_call(&self, call: usize) {
         self.fail_table_manifest_replace_call
+            .store(call, Ordering::SeqCst);
+    }
+
+    /// #3475: table-manifest publish number `call` lands, then fails.
+    pub(in crate::lifecycle::tests) fn land_then_fail_table_manifest_replacement_on_call(
+        &self,
+        call: usize,
+    ) {
+        self.landed_table_manifest_replace_call
+            .store(call, Ordering::SeqCst);
+    }
+
+    /// #3475: branch-catalog publish number `call` lands, then fails.
+    pub(in crate::lifecycle::tests) fn land_then_fail_branch_catalog_replacement_on_call(
+        &self,
+        call: usize,
+    ) {
+        self.landed_branch_catalog_replace_call
             .store(call, Ordering::SeqCst);
     }
 
@@ -550,6 +648,10 @@ impl CheckpointTestBackend {
         {
             CheckpointPublishKind::DatabaseRecord
         } else if mode == PublishMode::Replace
+            && *name == ObjectLayout::branch_catalog_manifest().expect("branch catalog object")
+        {
+            CheckpointPublishKind::BranchCatalogRecord
+        } else if mode == PublishMode::Replace
             && name.as_str().starts_with("tables/")
             && name.as_str().ends_with("/manifest")
         {
@@ -578,7 +680,7 @@ impl CheckpointTestBackend {
                 Some(CheckpointBackendEvent::TableObjectCreate)
             }
             CheckpointPublishKind::SnapshotCreate => Some(CheckpointBackendEvent::SnapshotCreate),
-            CheckpointPublishKind::Other => None,
+            CheckpointPublishKind::BranchCatalogRecord | CheckpointPublishKind::Other => None,
         };
         if let Some(event) = event {
             self.events.lock().expect("events").push(event);
@@ -605,6 +707,18 @@ impl CheckpointTestBackend {
             }
             CheckpointPublishKind::DatabaseRecord => {
                 self.maybe_fail_database_record_publish(name)?;
+            }
+            CheckpointPublishKind::BranchCatalogRecord => {
+                let call = self
+                    .branch_catalog_replace_calls
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                if self.fail_branch_catalog_replace_call.load(Ordering::SeqCst) == call {
+                    return Err(PublishError::precondition_failed(
+                        name,
+                        "injected branch catalog replace failure",
+                    ));
+                }
             }
             CheckpointPublishKind::TableManifestRecord => {
                 self.maybe_fail_table_manifest_publish(name)?;
@@ -639,6 +753,24 @@ impl CheckpointTestBackend {
             ));
         }
         Ok(())
+    }
+
+    /// #3475: whether this publish, whose bytes just landed, reports failure.
+    /// The call counters were advanced by `maybe_fail_publish`.
+    fn publish_lands_then_fails(&self, kind: CheckpointPublishKind) -> bool {
+        let (landed, calls) = match kind {
+            CheckpointPublishKind::TableManifestRecord => (
+                &self.landed_table_manifest_replace_call,
+                &self.table_manifest_replace_calls,
+            ),
+            CheckpointPublishKind::BranchCatalogRecord => (
+                &self.landed_branch_catalog_replace_call,
+                &self.branch_catalog_replace_calls,
+            ),
+            _ => return false,
+        };
+        let call = landed.load(Ordering::SeqCst);
+        call != 0 && call == calls.load(Ordering::SeqCst)
     }
 
     fn maybe_fail_table_manifest_publish(&self, name: &ObjectName) -> PublishResult<()> {
@@ -719,6 +851,7 @@ impl CheckpointTestBackend {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CheckpointPublishKind {
     DatabaseRecord,
+    BranchCatalogRecord,
     TableManifestRecord,
     TableObjectCreate,
     SnapshotCreate,
@@ -898,6 +1031,16 @@ impl Backend for CheckpointTestBackend {
         let stored_bytes = self.published_bytes(kind, bytes);
         let byte_count = stored_bytes.len() as u64;
         objects.insert(name.clone(), stored_bytes.clone());
+        if self.publish_lands_then_fails(kind) {
+            return Err(PublishError::new(
+                name.clone(),
+                PublishFailureKind::VisibleDurabilityUnconfirmed,
+                BackendError::new(
+                    BackendErrorKind::Unavailable,
+                    "injected: the publish landed, its directory sync failed",
+                ),
+            ));
+        }
         if matches!(kind, CheckpointPublishKind::DatabaseRecord)
             && self.take_unconfirmed_manifest_publish(bytes)
         {

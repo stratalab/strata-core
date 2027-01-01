@@ -69,7 +69,7 @@ Scope: durable local mode. Cache mode has no recovery.
 | Timestamp clock | Rows, WAL, checkpoint, timestamp floors | Max of three terms; the restored-state term counts each branch's timestamp floor (MVCC-007) | R5 | Fixed: #3807, #3806 |
 | Retained timeline | Derived from rows. Checkpoint groups (timeline segments) and replayed WAL stamps add `committed_at` | Groups, replay observation, own rows for parentless branches (#3798), parent chain for fork children, or their own and inherited rows when no chain covers them (#3790) | R1, R2 | #3766, #3790. Not repaired: a group an older binary saved without commits a flushed table holds (#3814, #3876) |
 | Floor and timestamp coverage | Table-manifest retained-history extension | Manifest install; inherited at fork. The next commit after a reopen lands at or above every floor (#3806) | R3, R5, R6 | Fixed: #3795, #3801, #3806, #3822 (a rebuilt child with no floor takes its source's). Not repaired: a child whose copy became durable without its floor (forked before #3794, or flushed under an older binary) (#3874) |
-| Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: the child's fork tables and manifest (#3795); a fallback copy holds nothing durable | Copy-on-write: manifest; a child whose fork-time publish failed is published by its source's delete (#3835). Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | Fixed: #3795, #3809, #3835; #3822 (rows: a source does not prune while a child's copy is volatile). Open: #3872 |
+| Fork inheritance | Copy-on-write: the child's manifest (inherited layers). Eager: the child's fork tables and manifest (#3795); a fallback copy holds nothing durable | Copy-on-write: manifest, required at the fork (#3475); a child a crash in the fork left without one is reattached to its source's tables, and one a checkpoint recorded as a durable base is a missing base (R2). Eager: `rebuild_fork_snapshot_rows` from the source, every open | R3 | Fixed: #3795, #3809, #3835; #3822 (rows: a source does not prune while a child's copy is volatile). Open: #3872 |
 | Clear | Removed by D3 (#3793) | None | R4 | None |
 | Flush watermark | Database manifest `flushed_through_commit_id` | Bounds `replay_start`; validated against coverage at publish and at open, which a version below the floor needs no row for (#3804, #3829) | R1, R2 | Fixed: #3804, #3829 |
 | Table objects | Manifests and the release ledger | Mark, sweep, purge. A manifest recovery skips as dead is removed at the delete, by a publish in flight at the delete (#3837), and at every open, so the mark stops counting its tables as live (#3834) | R4 | Fixed: #3834, #3805, #3835, #3837 |
@@ -222,7 +222,9 @@ comes back with a durable design that every recovery path respects (R4).
   removes most eager forks, but it is a larger change to COW-001..006 and the
   inherited-layer limits. B was later adopted on top of A, for a fork of a fork
   whose chain fits the depth limit and names only durable tables (#3915,
-  #3913).
+  #3913). Since #3475 a fork flushes its source first and references its
+  tables, so only a fork past the depth limit, or of a chain that breaks a
+  shape rule or names a volatile table, still copies.
 - C: keep re-derivation and patch each gap: re-inherit the floor at recovery,
   and make the source's clear and prune respect eager dependents. The second
   part couples a source's retention to its children's fork points.
@@ -334,9 +336,10 @@ over-budget fork's fallback copy, the crash window, children forked before
 
   A live branch names whatever it shares with the deleted one in its own
   manifest (inherited layers), so the removal frees nothing a live branch can
-  recover. A copy-on-write child whose fork-time manifest publish failed gets
-  its manifest published by the source's delete, or the delete fails (#3835,
-  done).
+  recover. A copy-on-write child's fork-time manifest publish is required
+  (#3475): a failed one fails the fork, which undoes itself, so no live child
+  holds layers that no manifest records, and the source's delete no longer
+  publishes one for it (#3835's fix, now removed).
 
 ## Recovery order
 
@@ -350,10 +353,17 @@ The code's order (`LifecycleRecoveryRuntime::recover`, then
 3. Catalog replay, pending releases, then the non-seeded branches' manifests,
    orphans, checkpoint rows, combine and timeline groups.
 4. WAL replay, ending with clock restoration.
-5. Fork rebuild, then timeline completion: parentless branches from their own
-   rows (M1's site, #3798), then fork children from their parents and their
-   own rows.
+5. Fork reattach: a child the branch catalog names with no manifest gets its
+   layers again from its source's recovered tables (#3475). Then the fork
+   rebuild, then timeline completion:
+   parentless branches from their own rows (M1's site, #3798), then fork
+   children from their parents and their own rows.
 6. Coverage re-establishment, then format upgrade.
+7. The reattach publish, once the runtime is assembled and before any
+   maintenance is queued: the branch catalog durably, then each reattached
+   child's manifest. The reattach rests on a catalog that may not be durable,
+   and a manifest published over one that then reverts would name a branch the
+   catalog does not. A failed publish of either fails the open.
 
 ARCH-004's statement of the order diverges from this. Only the seeded branch's
 manifest precedes flush-watermark validation, the combines precede replay, and

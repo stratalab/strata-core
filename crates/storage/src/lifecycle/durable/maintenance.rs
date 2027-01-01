@@ -320,7 +320,13 @@ impl DurableBackgroundMaintenanceBuild<'_> {
                             &|identity| durable_identities.contains(identity),
                         )?;
                     collection.has_durable_rows |= branch_has_durable;
-                    collection.record_durable_base(branch.branch_id(), branch_has_durable);
+                    collection.record_durable_base(
+                        branch.branch_id(),
+                        crate::lifecycle::checkpoint::branch_has_durable_base(
+                            branch,
+                            branch_has_durable,
+                        ),
+                    );
                     if let Some(boundary) = branch_boundary {
                         collection.flush_boundary = Some(
                             collection
@@ -4228,6 +4234,12 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
     /// drain's interleave and the table-object mark/sweep all defer on this condition.
     pub(crate) fn has_active_build_task(&self) -> bool {
         self.maintenance.has_active_build_task()
+    }
+
+    /// #3475: whether a flush of `branch_id` is building off the runtime lock
+    /// (executor passthrough).
+    pub(super) fn has_active_flush_for_branch(&self, branch_id: BranchId) -> bool {
+        self.maintenance.has_active_flush_for_branch(branch_id)
     }
 
     /// Whether any low-tier maintenance (retention / pruning / quarantine / purge / repair /

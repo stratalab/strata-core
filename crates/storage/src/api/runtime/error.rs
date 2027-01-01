@@ -338,6 +338,35 @@ pub(super) fn map_open_lifecycle_error(error: LifecycleError) -> StorageApiError
     }
 }
 
+/// #3475: how long a fork waits out background work on its source (a flush
+/// building, a manifest publish persisting, a sweep deleting an output) before
+/// it refuses. Each holds the source for one table build or one manifest write
+/// and its fsync; the bound only stops stuck work from hanging the fork.
+pub(super) const FORK_SOURCE_PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// #3475: run `operation` until it returns anything but
+/// [`LifecycleError::BranchBusyOffLock`], or until `wait` has passed.
+/// Every try takes and drops the runtime lock, so the publish holding the
+/// slot can take the lock, finish, and free it in between. `Err` from
+/// `operation` is an API error that ends the wait at once; `Ok` carries the
+/// lifecycle result.
+pub(super) fn retry_while_branch_busy_off_lock<T>(
+    wait: std::time::Duration,
+    mut operation: impl FnMut() -> StorageApiResult<Result<T, LifecycleError>>,
+) -> StorageApiResult<T> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match operation()? {
+            Err(LifecycleError::BranchBusyOffLock { .. })
+                if std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result.map_err(map_lifecycle_error),
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "storage API keeps lifecycle error mapping in one exhaustive registry"
@@ -353,7 +382,8 @@ pub(super) fn map_lifecycle_error(error: LifecycleError) -> StorageApiError {
         },
         LifecycleError::WriterLockHeld => StorageApiError::WriterLockHeld,
         LifecycleError::InvalidLifecycleState { reason }
-        | LifecycleError::PinnedViewReleaseBlocked { reason, .. } => {
+        | LifecycleError::PinnedViewReleaseBlocked { reason, .. }
+        | LifecycleError::BranchBusyOffLock { reason, .. } => {
             StorageApiError::InvalidRuntimeState { reason }
         }
         // Recovery-integrity failures are permanent: the durable state is
@@ -560,8 +590,8 @@ pub(crate) fn map_maintenance_outcome_for_test(
 #[cfg(test)]
 mod tests {
     use super::{
-        branch_error, commit_error, map_lifecycle_error, BATCH_TOO_LARGE_REASON,
-        KEY_TOO_LARGE_REASON, ROW_TOO_LARGE_REASON,
+        branch_error, commit_error, map_lifecycle_error, retry_while_branch_busy_off_lock,
+        BATCH_TOO_LARGE_REASON, KEY_TOO_LARGE_REASON, ROW_TOO_LARGE_REASON,
     };
     use crate::api::{StorageApiError, StorageApiErrorClass, StorageApiLowerLayer};
     use crate::branch::error::BranchRuntimeError;
@@ -859,6 +889,99 @@ mod tests {
         // It must NOT collapse into the generic state code, which is shared
         // with branch-not-writable, guard-unavailable and quiesce-unavailable.
         assert_ne!(refusal.code(), "failed_precondition.storage_api.state");
+    }
+
+    fn publish_in_flight() -> LifecycleError {
+        LifecycleError::BranchBusyOffLock {
+            branch_id: strata_core::BranchId::from_bytes([0x34; strata_core::BranchId::BYTE_LEN]),
+            reason: crate::lifecycle::BRANCH_PUBLISH_IN_FLIGHT,
+        }
+    }
+
+    /// #3475: a publish-in-flight refusal is retried until the attempt
+    /// returns anything else, which ends the wait with that result.
+    #[test]
+    fn a_publish_in_flight_is_retried_until_the_attempt_lands() {
+        let mut attempts = 0;
+        let landed = retry_while_branch_busy_off_lock(std::time::Duration::from_secs(5), || {
+            attempts += 1;
+            Ok(if attempts < 3 {
+                Err(publish_in_flight())
+            } else {
+                Ok(attempts)
+            })
+        })
+        .expect("the third attempt lands");
+        assert_eq!((landed, attempts), (3, 3));
+    }
+
+    /// #3475: past the wait the refusal reaches the caller, as the generic
+    /// transient state with its own reason.
+    #[test]
+    fn a_publish_in_flight_past_the_wait_reaches_the_caller() {
+        let mut attempts = 0;
+        let refusal =
+            retry_while_branch_busy_off_lock::<()>(std::time::Duration::from_millis(20), || {
+                attempts += 1;
+                Ok(Err(publish_in_flight()))
+            })
+            .expect_err("the slot never frees");
+        assert!(
+            attempts > 1,
+            "the refusal was retried before the wait ran out"
+        );
+        assert_eq!(
+            publish_in_flight().code(),
+            "failed_precondition.lifecycle.branch"
+        );
+        assert_eq!(refusal.code(), "failed_precondition.storage_api.state");
+        assert!(matches!(
+            refusal,
+            StorageApiError::InvalidRuntimeState { reason }
+                if reason == crate::lifecycle::BRANCH_PUBLISH_IN_FLIGHT
+        ));
+    }
+
+    /// #3475, direction control: any other lifecycle error, and any API error
+    /// from the attempt, ends the wait at once.
+    #[test]
+    fn other_errors_end_the_publish_in_flight_wait_at_once() {
+        let mut attempts = 0;
+        let refusal =
+            retry_while_branch_busy_off_lock::<()>(std::time::Duration::from_secs(5), || {
+                attempts += 1;
+                Ok(Err(LifecycleError::BranchNotFound {
+                    branch_id: strata_core::BranchId::from_bytes(
+                        [0x35; strata_core::BranchId::BYTE_LEN],
+                    ),
+                }))
+            })
+            .expect_err("a missing branch is not waited out");
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            refusal.code(),
+            map_lifecycle_error(LifecycleError::BranchNotFound {
+                branch_id: strata_core::BranchId::from_bytes(
+                    [0x35; strata_core::BranchId::BYTE_LEN]
+                ),
+            })
+            .code()
+        );
+
+        let mut attempts = 0;
+        let refusal =
+            retry_while_branch_busy_off_lock::<()>(std::time::Duration::from_secs(5), || {
+                attempts += 1;
+                Err(StorageApiError::InvalidRuntimeState {
+                    reason: "the runtime closed",
+                })
+            })
+            .expect_err("an API error is not waited out");
+        assert_eq!(attempts, 1);
+        assert!(matches!(
+            refusal,
+            StorageApiError::InvalidRuntimeState { reason } if reason == "the runtime closed"
+        ));
     }
 
     /// Writer-lock contention crosses the API boundary as its own code, not as

@@ -122,6 +122,7 @@ use diagnostics::{
 use error::commit_error;
 use error::{
     branch_error, default_branch_generation, map_lifecycle_error, map_open_lifecycle_error,
+    retry_while_branch_busy_off_lock, FORK_SOURCE_PUBLISH_WAIT,
 };
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) use error::{
@@ -2553,6 +2554,62 @@ impl<'a> StorageRuntime<'a> {
         timestamp: Option<Timestamp>,
     ) -> StorageApiResult<BranchOutcome> {
         let generation = branch_generation_or_default(request.expected_generation())?;
+        let outcome = match &self.inner {
+            StorageRuntimeInner::Cache(slot) => {
+                let (retained_floor, created_at) = self.fork_floor_and_created_at(source)?;
+                let mut runtime = slot.lock();
+                runtime
+                    .fork_at_retained_version(
+                        source,
+                        request.branch_id(),
+                        generation,
+                        version,
+                        retained_floor,
+                        created_at,
+                    )
+                    .map_err(map_lifecycle_error)?
+            }
+            // #3475: the fork publishes its source's manifest, so a background
+            // publish of the source holding its slot refuses it. That publish
+            // frees the slot only under the runtime lock, so the fork waits it
+            // out here, off the lock, re-reading its inputs on every attempt:
+            // commits and compactions land while the lock is free.
+            StorageRuntimeInner::DurableOwned(slot) => {
+                retry_while_branch_busy_off_lock(FORK_SOURCE_PUBLISH_WAIT, || {
+                    let (retained_floor, created_at) = self.fork_floor_and_created_at(source)?;
+                    let mut runtime = slot.lock();
+                    Ok(runtime.fork_at_retained_version(
+                        source,
+                        request.branch_id(),
+                        generation,
+                        version,
+                        retained_floor,
+                        created_at,
+                    ))
+                })?
+            }
+            StorageRuntimeInner::Closed => {
+                return Err(StorageApiError::InvalidRuntimeState {
+                    reason: "branch operation requires an open runtime",
+                });
+            }
+        };
+        let branch = map_branch_descriptor(outcome.descriptor());
+        Ok(BranchOutcome::new(BranchOperation::Forked, vec![branch])
+            .with_generations(None, Some(branch.generation()))
+            .with_fork_facts(
+                outcome.source_branch_id(),
+                outcome.fork_version(),
+                timestamp,
+            ))
+    }
+
+    /// The retained floor and `created_at` stamp a fork of `source` passes
+    /// the lifecycle, read before each attempt takes the runtime lock.
+    fn fork_floor_and_created_at(
+        &self,
+        source: BranchId,
+    ) -> StorageApiResult<(CommitVersion, Option<CommitVersion>)> {
         // #2521: a history-less source (the legitimate empty-fork case) has
         // no retained floor; zero matches its zero fork version.
         // #2852: a source whose timeline degraded after a lossy crash (content
@@ -2572,45 +2629,7 @@ impl<'a> StorageRuntime<'a> {
         // recovery's generation fence drops dead-predecessor WAL records at
         // `version <= created_at`, so the stamp must upper-bound every commit
         // a deleted prior generation of this branch id could have made.
-        let created_at = current_visible(self);
-        let outcome = match &self.inner {
-            StorageRuntimeInner::Cache(slot) => {
-                let mut runtime = slot.lock();
-                runtime.fork_at_retained_version(
-                    source,
-                    request.branch_id(),
-                    generation,
-                    version,
-                    retained_floor,
-                    created_at,
-                )
-            }
-            StorageRuntimeInner::DurableOwned(slot) => {
-                let mut runtime = slot.lock();
-                runtime.fork_at_retained_version(
-                    source,
-                    request.branch_id(),
-                    generation,
-                    version,
-                    retained_floor,
-                    created_at,
-                )
-            }
-            StorageRuntimeInner::Closed => {
-                return Err(StorageApiError::InvalidRuntimeState {
-                    reason: "branch operation requires an open runtime",
-                });
-            }
-        }
-        .map_err(map_lifecycle_error)?;
-        let branch = map_branch_descriptor(outcome.descriptor());
-        Ok(BranchOutcome::new(BranchOperation::Forked, vec![branch])
-            .with_generations(None, Some(branch.generation()))
-            .with_fork_facts(
-                outcome.source_branch_id(),
-                outcome.fork_version(),
-                timestamp,
-            ))
+        Ok((retained_floor, current_visible(self)))
     }
 
     fn delete_branch_request(&self, request: &BranchRequest) -> StorageApiResult<BranchOutcome> {
@@ -3852,22 +3871,6 @@ impl<'a> StorageRuntime<'a> {
             StorageRuntimeInner::Closed => Err(StorageApiError::InvalidRuntimeState {
                 reason: "fork requires an open runtime",
             }),
-        }
-    }
-
-    /// #3835: hold a branch's table-manifest publish slot, as a background
-    /// persist in flight does, until the returned guard drops. `None` outside a
-    /// durable runtime, or when the slot is already held.
-    #[cfg(all(test, feature = "localfs"))]
-    pub(crate) fn hold_branch_publish_slot_for_test(
-        &self,
-        branch_id: BranchId,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
-        match &self.inner {
-            StorageRuntimeInner::DurableOwned(slot) => {
-                slot.lock().hold_branch_publish_slot_for_test(branch_id)
-            }
-            StorageRuntimeInner::Cache(_) | StorageRuntimeInner::Closed => None,
         }
     }
 

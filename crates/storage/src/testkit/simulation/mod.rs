@@ -414,7 +414,16 @@ mod tests {
         // so the checkpoints taken while one of the trajectories' forks lives
         // now complete and reclaim the WAL and snapshots behind them (every
         // other fact unchanged).
-        assert_eq!(outcome.bytes_reclaimed(), 26069, "{outcome:?}");
+        // Re-pinned for #3475: a fork flushes its source and its child
+        // references the source's tables rather than copying rows into tables
+        // of its own, so a deleted fork child leaves no tables of its own to
+        // reclaim (the trajectories and every other fact unchanged).
+        // Re-pinned for #3913's lazy chains: a chain child no longer copies its
+        // inherited layers into tables of its own after its first write, so a
+        // deleted child leaves fewer tables to purge, while two more snapshot
+        // prunes run and free more than the purges did (the trajectories and
+        // every other fact unchanged).
+        assert_eq!(outcome.bytes_reclaimed(), 16906, "{outcome:?}");
         assert_eq!(outcome.clean_closes(), 1, "{outcome:?}");
         assert_eq!(outcome.orphaned_snapshots_planted(), 1, "{outcome:?}");
     }

@@ -22,6 +22,7 @@ mod concurrent_history;
 mod diagnostics;
 #[cfg(all(feature = "localfs", feature = "perf-trace"))]
 mod disk_resident_reads;
+mod fork_flush;
 #[cfg(feature = "localfs")]
 mod fork_reopen;
 mod historical_scan_limit;

@@ -1,0 +1,635 @@
+//! Fork redesign step 2 (#3475, #3915): the durable fork's failure and
+//! recovery contract. A fork flushes its source and publishes the source's
+//! manifest, then publishes its catalog, then the child's manifest; each
+//! failure fails the fork and leaves no child. A child a crash left without a
+//! manifest is reattached at the next open, unless a checkpoint already
+//! recorded it as holding a durable base: then the lost manifest is a fault.
+
+use super::checkpoint::shared::{
+    assemble_lossy_shell, assemble_shell, branch_id, durable_batch, generation_guard, open_runtime,
+    physical_key, CheckpointTestBackend,
+};
+use super::*;
+use crate::commit::{
+    CommitBranchGeneration, CommitBranchGenerationGuard, CommitManualTimestampSource,
+};
+use crate::object::ObjectName;
+use strata_core::{BranchId, CommitVersion};
+
+type Runtime = LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>;
+
+fn backend() -> &'static CheckpointTestBackend {
+    crate::testkit::leak_static(CheckpointTestBackend::new())
+}
+
+fn commit(runtime: &mut Runtime, branch: BranchId, key: &'static [u8]) -> CommitVersion {
+    runtime
+        .execute_durable_commit(durable_batch(branch, key, b"value"), generation_guard())
+        .expect("durable commit")
+        .commit_version()
+        .expect("a mutating commit has a version")
+}
+
+fn flush(runtime: &mut Runtime, branch: BranchId, seed: &str) {
+    runtime
+        .rotate_active_for_branch_for_maintenance(branch)
+        .expect("rotate");
+    runtime
+        .flush_frozen(
+            &FlushFrozenRequest::new(
+                branch,
+                None,
+                FlushTableIdentitySeed::new(seed).expect("seed"),
+                FlushTableObjectId::new(seed).expect("object id"),
+            )
+            .expect("flush request"),
+        )
+        .expect("flush");
+}
+
+/// The production fork entry, at the source's latest version.
+fn fork(
+    runtime: &mut Runtime,
+    source: BranchId,
+    child: BranchId,
+    generation: u64,
+    version: CommitVersion,
+) -> LifecycleResult<LifecycleBranchForkOutcome> {
+    runtime.fork_at_retained_version(
+        source,
+        child,
+        CommitBranchGeneration::new(generation).expect("generation"),
+        version,
+        CommitVersion::ZERO,
+        None,
+    )
+}
+
+fn reads(runtime: &Runtime, branch: BranchId, key: &'static [u8]) -> bool {
+    runtime
+        .read_view_for_branch(branch)
+        .expect("read view")
+        .latest(&physical_key(branch, key))
+        .expect("latest read")
+        .is_some()
+}
+
+fn reopen(initial: BranchId, backend: &'static CheckpointTestBackend) -> Runtime {
+    let mut shell = assemble_shell(initial, backend).expect("shell");
+    let request =
+        LifecycleRecoveryRequest::from_open_plan(shell.open_plan()).expect("recovery request");
+    let outcome = LifecycleRecoveryRuntime::new(&mut shell)
+        .recover(&request)
+        .expect("recovery outcome");
+    shell.complete_recovery(&outcome).expect("open runtime")
+}
+
+fn table_manifest_object(backend: &CheckpointTestBackend, branch: BranchId) -> ObjectName {
+    let component = format!("{branch}");
+    backend
+        .object_snapshot()
+        .keys()
+        .find(|name| {
+            let name = name.as_str();
+            name.contains(&component) && name.ends_with("manifest")
+        })
+        .cloned()
+        .expect("the branch's table manifest object")
+}
+
+/// The table objects `branch`'s durable table manifest names: its own tables
+/// and its inherited layers' tables.
+fn durable_table_objects(backend: &CheckpointTestBackend, branch: BranchId) -> Vec<ObjectName> {
+    let manifest = crate::format::decode_table_manifest(
+        &backend.object_snapshot()[&table_manifest_object(backend, branch)],
+    )
+    .expect("a table manifest");
+    let inherited = manifest
+        .inherited_layers()
+        .iter()
+        .flat_map(|layer| layer.levels().iter());
+    manifest
+        .levels()
+        .iter()
+        .chain(inherited)
+        .flat_map(|level| level.tables().iter())
+        .map(|table| table.object().clone())
+        .collect()
+}
+
+/// The catalog names no such branch, not even a tombstone: a failed fork is
+/// undone exactly, so the retry forks at the same generation.
+fn assert_no_child(runtime: &Runtime, child: BranchId, what: &str) {
+    assert!(
+        runtime.branch_catalog().lookup_descriptor(child).is_err(),
+        "{what}: a failed fork leaves no child"
+    );
+}
+
+fn inherited_layers(runtime: &Runtime, branch: BranchId) -> usize {
+    runtime
+        .branch_catalog()
+        .branch_state(branch)
+        .expect("branch state")
+        .inherited_layers()
+        .len()
+}
+
+/// The child's manifest publish is required: when it fails, the fork fails
+/// and the child is gone from the catalog, in memory and on disk. Before, the
+/// failure was health debt, and the child lived on with no manifest.
+#[test]
+fn test_a_fork_whose_child_manifest_fails_to_publish_fails_and_leaves_no_child() {
+    let backend = backend();
+    let initial = branch_id(0xc1);
+    let child = branch_id(0xc2);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    // The source holds nothing to flush, so the fork's first table-manifest
+    // publish is the child's.
+    backend
+        .fail_table_manifest_replacement_on_call(backend.table_manifest_replace_call_count() + 1);
+
+    fork(&mut runtime, initial, child, 1, version).expect_err("the child's manifest failed");
+    assert_no_child(&runtime, child, "in memory");
+    runtime.close().expect("close");
+    let mut runtime = reopen(initial, backend);
+    assert_no_child(&runtime, child, "after a reopen");
+
+    fork(&mut runtime, initial, child, 1, version).expect("the retry forks at the same generation");
+    assert!(reads(&runtime, child, b"source-row"));
+}
+
+/// The fork publishes its source's manifest before its catalog, so every
+/// table the child will reference is durable first. When that publish fails
+/// the fork fails before the catalog names a child.
+#[test]
+fn test_a_fork_whose_sources_manifest_fails_to_publish_fails_and_leaves_no_child() {
+    let backend = backend();
+    let initial = branch_id(0xc3);
+    let child = branch_id(0xc4);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"unflushed-row");
+    backend
+        .fail_table_manifest_replacement_on_call(backend.table_manifest_replace_call_count() + 1);
+
+    fork(&mut runtime, initial, child, 1, version).expect_err("the source's manifest failed");
+    assert_no_child(&runtime, child, "in memory");
+    assert!(reads(&runtime, initial, b"unflushed-row"));
+
+    fork(&mut runtime, initial, child, 1, version).expect("the retry publishes the source");
+    assert!(reads(&runtime, child, b"unflushed-row"));
+    assert_eq!(inherited_layers(&runtime, child), 1);
+}
+
+/// A fork into a reused branch id removes the dead generation's manifest
+/// before its catalog publish: a crash after the catalog publish must find
+/// no manifest rather than a stale one. When the removal fails the fork
+/// fails. Before, the failure was health debt and the fork went on.
+#[test]
+fn test_a_fork_that_cannot_remove_a_stale_manifest_fails_and_leaves_no_child() {
+    let backend = backend();
+    let initial = branch_id(0xc5);
+    let name = branch_id(0xc6);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    fork(&mut runtime, initial, name, 1, version).expect("generation 1");
+    let manifest = table_manifest_object(backend, name);
+    let bytes = backend.object_snapshot()[&manifest].clone();
+    runtime
+        .delete_branch(
+            name,
+            CommitBranchGenerationGuard::exact(CommitBranchGeneration::new(1).expect("g1")),
+            None,
+        )
+        .expect("delete generation 1");
+    // The delete removes its manifest; a delete that failed to would leave it.
+    backend.replace_object_bytes(&manifest, bytes);
+    backend.fail_delete_on_call(backend.delete_call_count() + 1);
+
+    fork(&mut runtime, initial, name, 2, version).expect_err("the stale manifest stays");
+    assert_eq!(
+        runtime
+            .branch_catalog()
+            .lookup_descriptor(name)
+            .expect("the dead generation's record")
+            .generation()
+            .get(),
+        1,
+        "a failed fork leaves the dead generation's record as it was"
+    );
+
+    fork(&mut runtime, initial, name, 2, version).expect("the retry removes the stale manifest");
+    assert!(reads(&runtime, name, b"source-row"));
+}
+
+/// The fork removes a dead generation's manifest only once it has validated
+/// in memory. A fork it refuses there, at a version below its floor for one,
+/// leaves that manifest as it was: while the delete's tombstone may not be
+/// durable, it is the dead generation's only record of its tables.
+#[test]
+fn test_a_fork_refused_in_memory_leaves_a_dead_generations_manifest() {
+    let backend = backend();
+    let initial = branch_id(0xdb);
+    let name = branch_id(0xdc);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    fork(&mut runtime, initial, name, 1, version).expect("generation 1");
+    let manifest = table_manifest_object(backend, name);
+    let bytes = backend.object_snapshot()[&manifest].clone();
+    runtime
+        .delete_branch(
+            name,
+            CommitBranchGenerationGuard::exact(CommitBranchGeneration::new(1).expect("g1")),
+            None,
+        )
+        .expect("delete generation 1");
+    // The delete removes its manifest; a delete that failed to would leave it.
+    backend.replace_object_bytes(&manifest, bytes.clone());
+
+    let error = runtime
+        .fork_at_retained_version(
+            initial,
+            name,
+            CommitBranchGeneration::new(2).expect("g2"),
+            version,
+            CommitVersion::new(version.as_u64() + 1),
+            None,
+        )
+        .expect_err("a fork below its floor is refused");
+    assert!(
+        matches!(error, LifecycleError::BranchHistoryUnavailable { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        backend.object_snapshot().get(&manifest),
+        Some(&bytes),
+        "the refused fork leaves the dead generation's manifest"
+    );
+}
+
+/// The branch catalog is the fork's second publish. When it fails, the fork
+/// fails and drops the child from the in-memory catalog too, so the session
+/// and the next open agree that no child exists.
+#[test]
+fn test_a_fork_whose_catalog_fails_to_publish_fails_and_leaves_no_child() {
+    let backend = backend();
+    let initial = branch_id(0xcb);
+    let child = branch_id(0xcc);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    backend
+        .fail_branch_catalog_replacement_on_call(backend.branch_catalog_replace_call_count() + 1);
+
+    let error = fork(&mut runtime, initial, child, 1, version).expect_err("the catalog failed");
+    assert!(
+        matches!(
+            error,
+            LifecycleError::LowerLayer {
+                layer: crate::lifecycle::LifecycleLowerLayer::Service,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_no_child(&runtime, child, "in memory");
+    runtime.close().expect("close");
+    let mut runtime = reopen(initial, backend);
+    assert_no_child(&runtime, child, "after a reopen");
+
+    fork(&mut runtime, initial, child, 1, version).expect("the retry forks at the same generation");
+    assert!(reads(&runtime, child, b"source-row"));
+}
+
+/// A failed publish can still land: a rename whose directory sync failed
+/// reports failure with the bytes in place. When the child's manifest lands
+/// and its publish fails, the fork removes it before it drops the child from
+/// the catalog. Left behind, it would name a branch the catalog does not, and
+/// every later open would refuse it.
+#[test]
+fn test_a_fork_whose_child_manifest_lands_but_fails_leaves_no_manifest_behind() {
+    let backend = backend();
+    let initial = branch_id(0xd3);
+    let child = branch_id(0xd4);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    backend.land_then_fail_table_manifest_replacement_on_call(
+        backend.table_manifest_replace_call_count() + 1,
+    );
+
+    fork(&mut runtime, initial, child, 1, version).expect_err("the child's manifest failed");
+    assert_no_child(&runtime, child, "in memory");
+    assert!(runtime.current_recovery_health().is_healthy());
+    runtime.close().expect("close");
+    let mut runtime = reopen(initial, backend);
+    assert_no_child(&runtime, child, "after a reopen");
+
+    fork(&mut runtime, initial, child, 1, version).expect("the retry forks at the same generation");
+    assert!(reads(&runtime, child, b"source-row"));
+}
+
+/// The same landed manifest, but its removal fails too. The fork keeps the
+/// child, in memory and in the catalog, rather than drop the branch a manifest
+/// on disk names, and records health debt, which stops pruning, so the
+/// source's tables stay for the next open to recover the child over.
+#[test]
+fn test_a_fork_whose_landed_child_manifest_cannot_be_removed_keeps_the_child() {
+    let backend = backend();
+    let initial = branch_id(0xd5);
+    let child = branch_id(0xd6);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    backend.land_then_fail_table_manifest_replacement_on_call(
+        backend.table_manifest_replace_call_count() + 1,
+    );
+    backend.fail_delete_on_call(backend.delete_call_count() + 1);
+
+    fork(&mut runtime, initial, child, 1, version).expect_err("the child's manifest failed");
+    assert!(
+        reads(&runtime, child, b"source-row"),
+        "the child stays in memory"
+    );
+    assert!(!runtime.current_recovery_health().is_healthy());
+    runtime.close().expect("close");
+    let runtime = reopen(initial, backend);
+    assert!(
+        reads(&runtime, child, b"source-row"),
+        "the child recovers from its manifest"
+    );
+}
+
+/// When the catalog lands and its publish fails, the fork republishes the
+/// catalog without the child, so a fork the caller saw fail does not reappear
+/// at the next open. Before, the in-memory undo left the disk naming a child
+/// the session did not know, and the next open reattached it over source
+/// tables the session was free to prune.
+#[test]
+fn test_a_fork_whose_catalog_lands_but_fails_leaves_no_child_after_a_reopen() {
+    let backend = backend();
+    let initial = branch_id(0xd7);
+    let child = branch_id(0xd8);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    backend.land_then_fail_branch_catalog_replacement_on_call(
+        backend.branch_catalog_replace_call_count() + 1,
+    );
+
+    fork(&mut runtime, initial, child, 1, version).expect_err("the catalog failed");
+    assert_no_child(&runtime, child, "in memory");
+    assert!(runtime.current_recovery_health().is_healthy());
+    runtime.close().expect("close");
+    let mut runtime = reopen(initial, backend);
+    assert_no_child(&runtime, child, "after a reopen");
+
+    fork(&mut runtime, initial, child, 1, version).expect("the retry forks at the same generation");
+    assert!(reads(&runtime, child, b"source-row"));
+}
+
+/// The landed catalog again, and the republish that would drop the child
+/// fails too. The disk still names the child, so the fork records health
+/// debt: pruning stops, and the next open reattaches the child over source
+/// tables the session kept.
+#[test]
+fn test_a_fork_whose_landed_catalog_cannot_be_republished_records_debt() {
+    let backend = backend();
+    let initial = branch_id(0xd9);
+    let child = branch_id(0xda);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    let next = backend.branch_catalog_replace_call_count() + 1;
+    backend.land_then_fail_branch_catalog_replacement_on_call(next);
+    backend.fail_branch_catalog_replacement_on_call(next + 1);
+
+    fork(&mut runtime, initial, child, 1, version).expect_err("the catalog failed");
+    assert_no_child(&runtime, child, "in memory");
+    assert!(!runtime.current_recovery_health().is_healthy());
+    runtime.close().expect("close");
+    let runtime = reopen(initial, backend);
+    assert!(
+        reads(&runtime, child, b"source-row"),
+        "the next open reattaches the child"
+    );
+    assert_eq!(inherited_layers(&runtime, child), 1);
+}
+
+/// A table the source flushed whose manifest publish failed is manifest debt
+/// (#3741). The fork publishes the source's manifest before its catalog, so
+/// every table the child's manifest names is one its source's durable
+/// manifest lists.
+#[test]
+fn test_a_fork_publishes_its_sources_manifest_debt_before_the_child_names_it() {
+    let backend = backend();
+    let initial = branch_id(0xcd);
+    let child = branch_id(0xce);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"indebted-row");
+    runtime
+        .rotate_active_for_branch_for_maintenance(initial)
+        .expect("rotate");
+    backend
+        .fail_table_manifest_replacement_on_call(backend.table_manifest_replace_call_count() + 1);
+    runtime
+        .flush_frozen(
+            &FlushFrozenRequest::new(
+                initial,
+                None,
+                FlushTableIdentitySeed::new("indebted").expect("seed"),
+                FlushTableObjectId::new("indebted").expect("object id"),
+            )
+            .expect("flush request"),
+        )
+        .expect("the flush installs despite the failed manifest publish");
+
+    fork(&mut runtime, initial, child, 1, version).expect("fork");
+    let child_tables = durable_table_objects(backend, child);
+    assert_eq!(
+        child_tables.len(),
+        1,
+        "the child references the flushed table"
+    );
+    assert_eq!(
+        durable_table_objects(backend, initial),
+        child_tables,
+        "the source's durable manifest lists the table the child names"
+    );
+    runtime.close().expect("close");
+    let runtime = reopen(initial, backend);
+    assert!(reads(&runtime, child, b"indebted-row"));
+}
+
+/// R2: once a checkpoint records a layered child as holding a durable base,
+/// a lost manifest is a recorded fault, not a silent reattach: the source may
+/// have changed since the fork, so its tables no longer prove the child's.
+/// Strict recovery refuses the open.
+#[test]
+fn test_a_layered_child_whose_manifest_is_lost_after_a_checkpoint_is_a_missing_base() {
+    let backend = backend();
+    let initial = branch_id(0xc7);
+    let child = branch_id(0xc8);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    fork(&mut runtime, initial, child, 1, version).expect("fork");
+    assert_eq!(inherited_layers(&runtime, child), 1);
+    runtime
+        .close()
+        .expect("close: the checkpoint records the child's base");
+    backend.remove_object(&table_manifest_object(backend, child));
+
+    let mut shell = assemble_shell(initial, backend).expect("shell");
+    let request =
+        LifecycleRecoveryRequest::from_open_plan(shell.open_plan()).expect("recovery request");
+    let outcome = LifecycleRecoveryRuntime::new(&mut shell)
+        .recover(&request)
+        .expect("recovery outcome");
+    let error = shell
+        .complete_recovery(&outcome)
+        .expect_err("a recorded base whose manifest is gone is not reattached");
+    assert_eq!(error.code(), "corruption.lifecycle.recovery");
+
+    // An open that allows the loss names the fault, and does not reattach.
+    let mut shell = assemble_lossy_shell(initial, backend).expect("lossy shell");
+    let request =
+        LifecycleRecoveryRequest::from_open_plan(shell.open_plan()).expect("recovery request");
+    let outcome = LifecycleRecoveryRuntime::new(&mut shell)
+        .recover(&request)
+        .expect("recovery outcome");
+    let reopened = shell.complete_recovery(&outcome).expect("lossy open");
+    let health = reopened.open_outcome().recovery_health();
+    assert!(
+        health.faults().iter().any(|fault| fault.kind()
+            == crate::lifecycle::RecoveryFaultKind::MissingTableManifestBase
+            && fault.affected_branch() == Some(child)),
+        "the lost manifest is the child's missing base: {health:?}"
+    );
+    assert_eq!(inherited_layers(&reopened, child), 0, "not reattached");
+}
+
+/// The open reattaches a child the catalog names without a manifest on the
+/// strength of the catalog it read, which may be visible but not durable. So
+/// it publishes the child's manifest only after it re-publishes that catalog
+/// durably: a manifest over a catalog that then reverted would name a branch
+/// the catalog does not. An open whose re-publish fails publishes nothing and
+/// fails; the next one reattaches the child.
+#[test]
+fn test_an_open_publishes_a_reattached_childs_manifest_only_over_a_durable_catalog() {
+    let backend = backend();
+    let initial = branch_id(0xdd);
+    let child = branch_id(0xde);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    fork(&mut runtime, initial, child, 1, version).expect("fork");
+    let child_manifest = table_manifest_object(backend, child);
+    drop(runtime); // A crash: no close, no checkpoint.
+    backend.remove_object(&child_manifest);
+    backend
+        .fail_branch_catalog_replacement_on_call(backend.branch_catalog_replace_call_count() + 1);
+
+    let mut shell = assemble_shell(initial, backend).expect("shell");
+    let request =
+        LifecycleRecoveryRequest::from_open_plan(shell.open_plan()).expect("recovery request");
+    let outcome = LifecycleRecoveryRuntime::new(&mut shell)
+        .recover(&request)
+        .expect("recovery outcome");
+    assert!(
+        shell.complete_recovery(&outcome).is_err(),
+        "the catalog re-publish failed, so the open fails"
+    );
+    assert!(
+        !backend.object_snapshot().contains_key(&child_manifest),
+        "no manifest is published over a catalog not known durable"
+    );
+
+    let runtime = reopen(initial, backend);
+    assert!(reads(&runtime, child, b"source-row"));
+    assert_eq!(inherited_layers(&runtime, child), 1, "reattached");
+    assert!(backend.object_snapshot().contains_key(&child_manifest));
+}
+
+/// A reattached child's manifest publish that fails fails the open rather
+/// than leave the child holding layers no manifest records; the next open
+/// reattaches it again.
+#[test]
+fn test_an_open_whose_reattached_manifest_fails_to_publish_fails() {
+    let backend = backend();
+    let initial = branch_id(0xdf);
+    let child = branch_id(0xe0);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    flush(&mut runtime, initial, "source-flush");
+    fork(&mut runtime, initial, child, 1, version).expect("fork");
+    let child_manifest = table_manifest_object(backend, child);
+    drop(runtime); // A crash: no close, no checkpoint.
+    backend.remove_object(&child_manifest);
+    backend
+        .fail_table_manifest_replacement_on_call(backend.table_manifest_replace_call_count() + 1);
+
+    let mut shell = assemble_shell(initial, backend).expect("shell");
+    let request =
+        LifecycleRecoveryRequest::from_open_plan(shell.open_plan()).expect("recovery request");
+    let outcome = LifecycleRecoveryRuntime::new(&mut shell)
+        .recover(&request)
+        .expect("recovery outcome");
+    assert!(
+        shell.complete_recovery(&outcome).is_err(),
+        "the reattached child's manifest did not publish, so the open fails"
+    );
+    assert!(!backend.object_snapshot().contains_key(&child_manifest));
+
+    let runtime = reopen(initial, backend);
+    assert!(reads(&runtime, child, b"source-row"));
+    assert_eq!(inherited_layers(&runtime, child), 1, "reattached");
+    assert!(backend.object_snapshot().contains_key(&child_manifest));
+}
+
+/// A child the open finds without a manifest is reattached only when its
+/// source's tables hold every row at or below the fork version. A source
+/// that still holds some of those rows outside its tables keeps today's row
+/// rebuild, so the child still reads every inherited row. The test-only
+/// timestamp fork, which does not flush, leaves that shape (a database
+/// written before the fork flushed its source has it too).
+#[test]
+fn test_a_child_whose_source_holds_unflushed_rows_is_rebuilt_not_reattached() {
+    let backend = backend();
+    let initial = branch_id(0xc9);
+    let child = branch_id(0xca);
+    let mut runtime = open_runtime(initial, backend);
+    commit(&mut runtime, initial, b"unflushed-row");
+    let fork_timestamp = runtime
+        .read_latest_point_or_tombstone_for_branch(
+            initial,
+            &physical_key(initial, b"unflushed-row"),
+        )
+        .expect("source read")
+        .expect("the source's unflushed row")
+        .row()
+        .commit_timestamp();
+    runtime
+        .fork_at_retained_timestamp(
+            initial,
+            child,
+            CommitBranchGeneration::new(1).expect("generation"),
+            fork_timestamp,
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("test-only fork: no flush");
+    drop(runtime); // A crash: no close, no checkpoint.
+    backend.remove_object(&table_manifest_object(backend, child));
+
+    let runtime = reopen(initial, backend);
+    assert!(reads(&runtime, child, b"unflushed-row"));
+    assert_eq!(
+        inherited_layers(&runtime, child),
+        0,
+        "rebuilt, not reattached"
+    );
+}

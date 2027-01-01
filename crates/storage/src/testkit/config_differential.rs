@@ -40,11 +40,16 @@ use crate::testkit::TestkitError;
 #[derive(Clone, Copy, Debug)]
 struct WorkloadShape {
     pre_fork_ops: usize,
+    /// Whether the run forks after the pre-fork ops. #3475: a fork publishes
+    /// its source's manifest and its child's, so it is refused when they
+    /// cannot fit the manifest-catalog budget.
+    fork: bool,
     post_fork_rounds: usize,
 }
 
 const MATRIX_SHAPE: WorkloadShape = WorkloadShape {
     pre_fork_ops: 6,
+    fork: true,
     post_fork_rounds: 6,
 };
 /// Bounded retry budget for pressure-rejected commits under small budgets.
@@ -330,6 +335,12 @@ fn run_workload_under_config(
     }
     checkpoints.push(vec![(branch, snapshot_branch(&runtime, branch, outcome)?)]);
 
+    if !shape.fork {
+        drain_maintenance_round(&mut runtime, branch);
+        checkpoints.push(vec![(branch, snapshot_branch(&runtime, branch, outcome)?)]);
+        return Ok((checkpoints, model));
+    }
+
     // Phase 2: fork, then alternate commits across both branches with
     // maintenance interleaved — the paths most likely to diverge.
     runtime
@@ -427,8 +438,12 @@ pub fn run_low_memory_pressure_equivalence(root: &Path, seed: u64) -> Result<usi
         mode: ConfigMode::DurableStandard,
         budget: ConfigBudget::LowMemory,
     };
+    // No fork: after 1,200 ops the default branch's table manifest outgrows
+    // this profile's 7 KiB manifest-catalog budget, so a fork, which must
+    // publish it, is refused (#3475).
     let shape = WorkloadShape {
         pre_fork_ops: 1200,
+        fork: false,
         post_fork_rounds: 0,
     };
     let (checkpoints, model) = run_workload_under_config(root, case, seed, shape, &mut outcome)?;

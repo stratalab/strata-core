@@ -36,6 +36,7 @@ use strata_core::{BranchId, CommitVersion};
 mod bootstrap;
 mod close;
 mod footprint;
+mod fork;
 mod inflight;
 mod maintenance;
 mod publish_slots;

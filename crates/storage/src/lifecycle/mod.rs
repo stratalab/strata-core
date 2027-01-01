@@ -74,7 +74,7 @@ pub(crate) use background::{
 pub(crate) use branch_lifecycle::{
     LifecycleBranchCatalog, LifecycleBranchCreateOutcome, LifecycleBranchDeleteOutcome,
     LifecycleBranchDescriptor, LifecycleBranchForkOutcome, LifecycleBranchParent,
-    LifecycleBranchStatus, RecoveryExclusivityToken,
+    LifecycleBranchStatus, LifecycleForkDestinationRecord, RecoveryExclusivityToken,
 };
 #[allow(
     unused_imports,
@@ -168,7 +168,10 @@ pub(crate) use durable::{SweepStageInputs, SweepStaged};
     unused_imports,
     reason = "lifecycle scaffold exports define the local surface for later slices"
 )]
-pub(crate) use error::{LifecycleError, LifecycleLowerLayer};
+pub(crate) use error::{
+    LifecycleError, LifecycleLowerLayer, BRANCH_FLUSH_BUILDING, BRANCH_PUBLISH_IN_FLIGHT,
+    BRANCH_SWEEP_DELETING_OUTPUT,
+};
 #[allow(
     unused_imports,
     reason = "lifecycle scaffold exports define the local surface for later slices"

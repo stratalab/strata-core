@@ -233,6 +233,7 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
             pending_releases,
             initial_branch_id,
             dead_manifests,
+            reattached,
         } = match self.prepare_catalog_and_replay(recovery) {
             Ok(values) => values,
             Err(error) => {
@@ -273,8 +274,11 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
         // build's format yet — upgrade an older manifest now, before the
         // runtime admits a single write, so no v2 event record or timeline
         // segment can ever sit beside a manifest a 1.2.5 binary would open. A
-        // failed open leaves the manifest at its old version (the database
-        // stays openable by the build that wrote it).
+        // failed recovery leaves the manifest at its old version (the database
+        // stays openable by the build that wrote it). An open that fails after
+        // this point (listing snapshots, publishing a reattached fork child's
+        // manifest, #3475) leaves it upgraded: this build opens it again, the
+        // build that wrote it refuses it.
         if let Err(error) = self
             .services
             .manifest()
@@ -394,6 +398,7 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
         };
         // BS2.3: seed a published snapshot for every recovered branch before any read observes it.
         runtime.republish_all_branch_snapshots();
+        runtime.publish_reattached_fork_manifests(&reattached)?;
         // Space-reclamation contract §3.1: a reopened database starts in the
         // reclaim-only scope (background drains admit only the reclaim tier
         // until the first commit applies); a created one has no backlog.
@@ -638,6 +643,18 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
             checkpoint_watermark,
             &orphaned,
         )?;
+        // #3475: a fork child the open found without a manifest references its
+        // source's tables again before the row rebuild would copy them. The
+        // runtime publishes its manifest (`publish_reattached_fork_manifests`).
+        let reattached = {
+            let table_catalog = &self.table_catalog;
+            reattach_fork_children(
+                &mut branch_catalog,
+                &present_manifests,
+                &orphaned,
+                &|identity| table_catalog.object_for_identity(identity).is_some(),
+            )?
+        };
         rebuild_fork_snapshot_rows(&mut branch_catalog)?;
         complete_branch_timelines_after_replay(&branch_catalog)?;
         // #3524: with timelines complete and floors restored, re-establish
@@ -651,6 +668,7 @@ impl<'a, S> LifecycleDurableLocalShell<'a, S> {
             pending_releases,
             initial_branch_id,
             dead_manifests,
+            reattached,
         })
     }
 
@@ -1343,53 +1361,32 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         self.branch_catalog.list_branches(include_deleted)
     }
 
-    #[allow(
-        dead_code,
-        reason = "fork-at-history surface exposed for durable callers"
-    )]
-    /// Publish the forked child's table manifest at fork time, durably recording its COW
-    /// inherited-layer references. This is what makes the fork's parent-table references visible
-    /// to manifest-based recovery (O(tables) reopen instead of the O(parent dataset)
-    /// `rebuild_fork_snapshot_rows` re-materialization) and to table-object reachability (the
-    /// child's references pin shared parent objects against GC across reopen — the COW invariant:
-    /// an object is deletable only when unreachable from *every* branch's durable manifest).
+    /// Publish the forked child's table manifest at fork time, durably recording its inherited
+    /// layers: recovery reads the child's tables from it, and table-object reachability pins the
+    /// source objects it names (an object is deletable only when no branch's durable manifest
+    /// names it).
     ///
-    /// Skipped for a layer-less child that holds no durable tables (an empty fork, or an eager
-    /// fork whose tables could not be written): the manifest builder refuses its volatile table,
-    /// and recovery rebuilds it from its source. #3795: an eager child whose rows were written as
-    /// durable tables (`durable_eager_fork_child`) publishes its manifest like a COW child. The
-    /// fork removed any stale manifest of the branch id before the catalog publish
-    /// (`remove_stale_fork_child_manifest`). Publish failure does not fail the fork (the catalog
-    /// is already durable); it records health debt, and the child recovers through the gated
-    /// rebuild fallback instead.
-    fn publish_fork_child_table_manifest(
+    /// #3475: required. A failure fails the fork, which undoes itself
+    /// (`undo_failed_fork`, `lifecycle/durable/fork.rs`); before, it was health debt and recovery rebuilt the
+    /// child's rows from its source. Skipped only for a layer-less child that holds no durable
+    /// table (an empty fork, or an eager fork that kept its rows in memory): it has nothing a
+    /// manifest could name.
+    pub(super) fn publish_fork_child_table_manifest(
         &mut self,
         outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
-    ) {
+    ) -> Result<(), LifecycleError> {
         let child = outcome.descriptor().branch_id();
         if outcome.inherited_layer_count() == 0 && !self.eager_fork_child_is_durable(child) {
-            return;
+            return Ok(());
         }
-        let publish_result = self
-            .branch_catalog
-            .branch_state(outcome.descriptor().branch_id())
-            .map_err(branch_error)
-            .and_then(|child| {
-                crate::lifecycle::table_manifest::publish_table_manifest_for_branch_with_budget(
-                    child,
-                    self.services.table_manifest(),
-                    &mut self.table_catalog,
-                    Some(&self.budget),
-                )
-                .map(|_| ())
-            });
-        if publish_result.is_err() {
-            if let Ok(health) = crate::lifecycle::telemetry_health_debt(
-                "fork child table manifest publish failed; recovery falls back to fork rebuild",
-            ) {
-                self.record_recovery_health(Some(&health));
-            }
-        }
+        let child_state = self.branch_catalog.branch_state(child)?;
+        crate::lifecycle::table_manifest::publish_table_manifest_for_branch_with_budget(
+            child_state,
+            self.services.table_manifest(),
+            &mut self.table_catalog,
+            Some(&self.budget),
+        )
+        .map(|_| ())
     }
 
     /// #3836: claim the fork destination's publish slot before the fork
@@ -1400,7 +1397,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// tables as the child's. While the slot is held the fork refuses as a
     /// transient state; a retry once that persist has recorded removes its
     /// manifest as stale.
-    fn claim_fork_destination_publish_slot(
+    pub(super) fn claim_fork_destination_publish_slot(
         &mut self,
         destination: BranchId,
     ) -> Result<BranchPublishGuard, LifecycleError> {
@@ -1428,75 +1425,9 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             destination_generation,
             created_at,
         )?;
-        self.remove_stale_fork_child_manifest(&outcome);
+        self.remove_stale_fork_child_manifest(outcome.descriptor().branch_id())?;
         self.publish_branch_catalog()?;
-        self.publish_fork_child_table_manifest(&outcome);
-        self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
-        Ok(outcome)
-    }
-
-    #[allow(
-        dead_code,
-        reason = "fork-at-history surface exposed for durable callers"
-    )]
-    pub(crate) fn fork_at_retained_version(
-        &mut self,
-        source: BranchId,
-        destination: BranchId,
-        destination_generation: CommitBranchGeneration,
-        fork_version: CommitVersion,
-        retained_floor: CommitVersion,
-        created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
-        require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
-        let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let _publish_guard = self.claim_fork_destination_publish_slot(destination)?;
-        let mut published_tables = Vec::new();
-        let outcome = {
-            let services = &self.services;
-            let budget = &self.budget;
-            let sweep_staged = &self.sweep_staged_names;
-            let data_block_bytes = self.open_plan.lifecycle_config().data_block_bytes();
-            let compression = self.open_plan.lifecycle_config().table_compression();
-            let published_tables = &mut published_tables;
-            let mut builder = |child: BranchId,
-                               fork_version: CommitVersion,
-                               rows: Vec<crate::row::StorageRow>| {
-                build_and_publish_fork_table(
-                    services,
-                    budget,
-                    data_block_bytes,
-                    compression,
-                    sweep_staged,
-                    child,
-                    destination_generation,
-                    fork_version,
-                    &rows,
-                    published_tables,
-                )
-            };
-            // #2855: COW only over durably cataloged tables — a volatile
-            // layer target guarantees the child-manifest publish fails.
-            let table_catalog = &self.table_catalog;
-            let is_durable = |identity: &crate::table::TableIdentity| {
-                table_catalog.object_for_identity(identity).is_some()
-            };
-            self.branch_catalog
-                .fork_at_retained_version_with_unsealed_builder(
-                    source,
-                    destination,
-                    destination_generation,
-                    fork_version,
-                    retained_floor,
-                    created_at,
-                    Some(&mut builder),
-                    Some(&is_durable),
-                )?
-        };
-        self.record_fork_tables(&outcome, published_tables);
-        self.remove_stale_fork_child_manifest(&outcome);
-        self.publish_branch_catalog()?;
-        self.publish_fork_child_table_manifest(&outcome);
+        self.publish_fork_child_table_manifest(&outcome)?;
         self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
         Ok(outcome)
     }
@@ -1556,9 +1487,9 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                 )?
         };
         self.record_fork_tables(&outcome, published_tables);
-        self.remove_stale_fork_child_manifest(&outcome);
+        self.remove_stale_fork_child_manifest(outcome.descriptor().branch_id())?;
         self.publish_branch_catalog()?;
-        self.publish_fork_child_table_manifest(&outcome);
+        self.publish_fork_child_table_manifest(&outcome)?;
         self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
         Ok(outcome)
     }
@@ -1568,10 +1499,9 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// fork's unsealed slice, or (#3795) an eager child's chunks. Only tables
     /// the child holds are recorded: an eager fork that fell back to its
     /// volatile copy leaves the chunks it wrote unreferenced, and the sweep
-    /// reclaims them. Best-effort like the manifest itself: on failure the
-    /// recovered child is layer-less and the recovery rebuild re-materializes
-    /// it.
-    fn record_fork_tables(
+    /// reclaims them. A table it cannot record keeps the child's manifest
+    /// from publishing, which fails the fork (#3475).
+    pub(super) fn record_fork_tables(
         &mut self,
         outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
         published: Vec<(
@@ -1602,7 +1532,7 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
                 .is_err()
             {
                 if let Ok(health) = crate::lifecycle::telemetry_health_debt(
-                    "fork table catalog record failed; recovery falls back to fork rebuild",
+                    "fork table catalog record failed; the fork fails at its manifest publish",
                 ) {
                     self.record_recovery_health(Some(&health));
                 }
@@ -1630,31 +1560,22 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// deleted predecessor of its branch id left on disk (#2833). Fork children
     /// keep the manifest recovery finds (they are exempt from the #2830 fence),
     /// so a crash between the catalog publish and the child's own manifest
-    /// publish must find no manifest rather than a stale one: the child is then
-    /// rebuilt from its source. A missing manifest is not an error. Best-effort:
-    /// on failure recovery health carries the debt.
-    fn remove_stale_fork_child_manifest(
+    /// publish must find no manifest rather than a stale one: the open then
+    /// reattaches the child from its catalog record. A missing manifest is not
+    /// an error. #3475: required, so a failure fails the fork; before, it was
+    /// health debt and recovery could serve the dead generation's tables.
+    pub(super) fn remove_stale_fork_child_manifest(
         &mut self,
-        outcome: &crate::lifecycle::LifecycleBranchForkOutcome,
-    ) {
-        let child = outcome.descriptor().branch_id();
-        if self
-            .services
+        child: BranchId,
+    ) -> Result<(), LifecycleError> {
+        self.services
             .table_manifest()
             .remove_manifest(child)
-            .is_err()
-        {
-            if let Ok(health) = crate::lifecycle::telemetry_health_debt(
-                "fork child stale table manifest removal failed; recovery may serve a \
-                 dead generation's provenance",
-            ) {
-                self.record_recovery_health(Some(&health));
-            }
-        } else {
-            // #3835: whatever the id's confirmed manifest was, it is gone now,
-            // and the new child's layers are recorded only by its own publish.
-            self.table_catalog.forget_confirmed_manifest(child);
-        }
+            .map_err(super::manifest_error)?;
+        // #3835: whatever the id's confirmed manifest was, it is gone now,
+        // and the new child's layers are recorded only by its own publish.
+        self.table_catalog.forget_confirmed_manifest(child);
+        Ok(())
     }
 
     pub(crate) fn delete_branch(
@@ -1670,7 +1591,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         // consult this — see the helper's doc).
         self.branch_catalog
             .require_no_recovery_dependent_children(branch_id)?;
-        self.record_unrecorded_child_layers(branch_id)?;
         let outcome = self
             .branch_catalog
             .delete_branch(branch_id, generation_guard, deleted_at)?;
@@ -1735,6 +1655,33 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         let _ = self.services.table_manifest().remove_manifest(branch_id);
     }
 
+    /// #3475: publish the manifest of each fork child the open reattached.
+    /// Reattach rests on the branch catalog as recovery read it, which is
+    /// visible but not known durable (#3671's class). A manifest published
+    /// over a catalog that then reverts at a power loss would name a branch
+    /// the catalog does not, which every later open refuses. So the catalog is
+    /// re-published durably first. A failed publish fails the open, which
+    /// reattaches the child again.
+    fn publish_reattached_fork_manifests(
+        &mut self,
+        children: &[BranchId],
+    ) -> Result<(), LifecycleError> {
+        if children.is_empty() {
+            return Ok(());
+        }
+        self.publish_branch_catalog()?;
+        // No maintenance has been queued yet, so no publish slot is held.
+        for &child in children {
+            crate::lifecycle::table_manifest::publish_table_manifest_for_branch_with_budget(
+                self.branch_catalog.branch_state(child)?,
+                self.services.table_manifest(),
+                &mut self.table_catalog,
+                Some(&self.budget),
+            )?;
+        }
+        Ok(())
+    }
+
     /// #3834: remove the table manifests manifest recovery skipped as dead (a
     /// Deleted branch's, or a re-created branch's predecessor's, #2830), so the
     /// reclaim mark, which counts every manifest on disk, stops keeping their
@@ -1758,71 +1705,11 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         }
     }
 
-    /// #3835: a copy-on-write child of `source` whose inherited layers no
-    /// durable manifest records (its fork-time manifest publish failed) would
-    /// recover by rebuilding from `source`, and recovery skips a Deleted
-    /// source, so deleting it would lose every row the child inherited. Before
-    /// the delete, publish each such child's manifest, holding the child's
-    /// publish slot (DUR-008). A busy slot, a publish of the child in flight,
-    /// refuses the delete as a transient state; a failed publish fails it with
-    /// its own error. Either way a retry may succeed, and deleting or
-    /// materializing the child also clears the dependency.
-    fn record_unrecorded_child_layers(&mut self, source: BranchId) -> Result<(), LifecycleError> {
-        let unrecorded: Vec<BranchId> = self
-            .branch_catalog
-            .list_branches(false)
-            .into_iter()
-            .filter(|child| {
-                child
-                    .parent()
-                    .is_some_and(|parent| parent.source_branch_id() == source)
-            })
-            .map(crate::lifecycle::LifecycleBranchDescriptor::branch_id)
-            .filter(|&child| {
-                !self.table_catalog.has_confirmed_manifest(child)
-                    && self
-                        .branch_catalog
-                        .branch_state(child)
-                        .is_ok_and(|state| !state.inherited_layers().is_empty())
-            })
-            .collect();
-        for child in unrecorded {
-            let Some(_publish_guard) = self.try_acquire_branch_publish_guard(child) else {
-                return Err(LifecycleError::BranchNotWritable {
-                    branch_id: source,
-                    state: "a fork child's table manifest publish is in flight",
-                });
-            };
-            let state = self
-                .branch_catalog
-                .branch_state(child)
-                .map_err(branch_error)?;
-            crate::lifecycle::table_manifest::publish_table_manifest_for_branch_with_budget(
-                state,
-                self.services.table_manifest(),
-                &mut self.table_catalog,
-                Some(&self.budget),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// #3835 test seam: claim `branch_id`'s publish slot, as a background
-    /// persist in flight holds it, until the returned guard drops.
-    #[cfg(all(test, feature = "localfs"))]
-    pub(crate) fn hold_branch_publish_slot_for_test(
-        &mut self,
-        branch_id: BranchId,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
-        self.try_acquire_branch_publish_guard(branch_id)
-            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send>)
-    }
-
     /// Publish a fresh `BranchCatalogManifest` reflecting the current
     /// catalog state. Called after every durable catalog mutation. The
     /// runtime's `branch_catalog_sequence` is incremented monotonically
     /// so recovery can resolve concurrent-writer scenarios.
-    fn publish_branch_catalog(&mut self) -> LifecycleResult<()> {
+    pub(super) fn publish_branch_catalog(&mut self) -> LifecycleResult<()> {
         let entries = self
             .branch_catalog
             .durable_entries()
@@ -3213,6 +3100,9 @@ struct PreparedCatalogAndReplay {
     initial_branch_id: BranchId,
     /// #3834: the manifests recovery skipped as dead, for the open to remove.
     dead_manifests: Vec<BranchId>,
+    /// #3475: the fork children reattached to their sources' tables, whose
+    /// manifests the open publishes.
+    reattached: Vec<BranchId>,
 }
 
 /// The non-seeded table manifests recovery found on disk, by verdict.
@@ -4082,7 +3972,7 @@ pub(crate) fn combine_non_seeded_checkpoint_rows(
 /// (`require_fork_table_not_swept`, #3823). It also names the child's
 /// generation (#3845): a fork into a re-created branch id must never adopt
 /// the dead generation's object, which the sweep may be reclaiming.
-fn build_and_publish_fork_table(
+pub(super) fn build_and_publish_fork_table(
     services: &crate::lifecycle::LifecycleDurableLocalServices<'_>,
     budget: &crate::lifecycle::StorageBudgetLedger,
     data_block_bytes: Option<u32>,
@@ -4219,6 +4109,106 @@ fn fork_rows_span_digest(rows: &[crate::row::StorageRow]) -> u64 {
     hash
 }
 
+/// #3475: reattach each fork child the open found without a manifest to its
+/// source's tables, from its catalog record (the parent link and fork
+/// version), and return the children reattached. A fork publishes its
+/// catalog before its child's manifest, so a crash between the two leaves
+/// exactly this: a record naming a child that holds nothing. The fork flushed
+/// and published its source first, and held the runtime lock and the source's
+/// publish slot until the crash, so the source's recovered tables are the
+/// ones the fork referenced.
+///
+/// A child is reattached only when all of these hold; any other child is left
+/// to [`rebuild_fork_snapshot_rows`]:
+/// - it holds nothing (no row, table or layer) and has no recovered manifest;
+/// - no checkpoint recorded it as holding a durable base (`orphaned`, R2): its
+///   source may have changed since;
+/// - its source is live and holds no row at or below the fork version outside
+///   its tables, and every table of the chain is durable, so the child's
+///   manifest can name it;
+/// - a source that is itself waiting to be reattached goes first.
+fn reattach_fork_children(
+    branch_catalog: &mut LifecycleBranchCatalog,
+    present_manifests: &[BranchId],
+    orphaned: &[BranchId],
+    table_is_durable: &dyn Fn(&crate::table::TableIdentity) -> bool,
+) -> LifecycleResult<Vec<BranchId>> {
+    let mut pending = Vec::new();
+    for descriptor in branch_catalog.list_branches(false) {
+        let child = descriptor.branch_id();
+        if descriptor.parent().is_none()
+            || present_manifests.contains(&child)
+            || orphaned.contains(&child)
+            || !branch_catalog.branch_state(child)?.is_empty()
+        {
+            continue;
+        }
+        pending.push(descriptor);
+    }
+    let mut reattached = Vec::new();
+    while !pending.is_empty() {
+        let waiting_sources = pending
+            .iter()
+            .map(|descriptor| descriptor.branch_id())
+            .collect::<Vec<_>>();
+        let (waiting, ready): (Vec<_>, Vec<_>) = pending.into_iter().partition(|descriptor| {
+            descriptor
+                .parent()
+                .is_some_and(|parent| waiting_sources.contains(&parent.source_branch_id()))
+        });
+        if ready.is_empty() {
+            break;
+        }
+        for descriptor in ready {
+            if reattach_fork_child(branch_catalog, &descriptor, table_is_durable)? {
+                reattached.push(descriptor.branch_id());
+            }
+        }
+        pending = waiting;
+    }
+    Ok(reattached)
+}
+
+/// One child of [`reattach_fork_children`]: whether it was reattached.
+fn reattach_fork_child(
+    branch_catalog: &mut LifecycleBranchCatalog,
+    descriptor: &crate::lifecycle::LifecycleBranchDescriptor,
+    table_is_durable: &dyn Fn(&crate::table::TableIdentity) -> bool,
+) -> LifecycleResult<bool> {
+    let Some(parent) = descriptor.parent() else {
+        return Ok(false);
+    };
+    let source_id = parent.source_branch_id();
+    if branch_catalog
+        .lookup_descriptor(source_id)
+        .is_ok_and(|source| source.status() == crate::lifecycle::LifecycleBranchStatus::Deleted)
+    {
+        return Ok(false);
+    }
+    let source = branch_catalog.branch_state(source_id)?;
+    if source.has_in_fork_unsealed_rows(parent.fork_version()) {
+        return Ok(false);
+    }
+    let chain = source
+        .fork_chain_at(parent.fork_version())
+        .map_err(branch_error)?;
+    let durable = chain
+        .iter()
+        .flat_map(|layer| layer.owned_levels().iter().flatten())
+        .all(|table| table_is_durable(table.descriptor().identity()));
+    if chain.is_empty() || !durable || !source.fork_chain_attaches(&chain) {
+        return Ok(false);
+    }
+    let mut staged = branch_catalog.branch_state(descriptor.branch_id())?.clone();
+    staged.inherit_retained_history(source);
+    staged
+        .attach_inherited_layers(chain)
+        .map_err(branch_error)?;
+    let current_descriptor = branch_catalog.lookup(descriptor.branch_id())?;
+    branch_catalog.replace_active_branch_state_with_descriptor(current_descriptor, staged)?;
+    Ok(true)
+}
+
 fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> LifecycleResult<()> {
     let descriptors = branch_catalog
         .list_branches(false)
@@ -4240,8 +4230,8 @@ fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> Li
             // fork now publishes at fork time. Re-materializing the parent's rows for such a child
             // is pure redundancy — and O(parent dataset) per child (the reopen OOM). The rebuild
             // below remains only for layer-less children: eager/historical forks whose materialized
-            // rows are not WAL'd, and the crash window where the fork's catalog publish landed but
-            // its child-manifest publish did not.
+            // rows are not WAL'd, and a child the open's reattach declined (#3475) after a crash
+            // between the fork's catalog publish and its child-manifest publish.
             if !branch_catalog
                 .branch_state(descriptor.branch_id())?
                 .inherited_layers()
@@ -4251,8 +4241,8 @@ fn rebuild_fork_snapshot_rows(branch_catalog: &mut LifecycleBranchCatalog) -> Li
             }
             // #2820: a deleted source proves no live child depended on it —
             // `delete_branch` refuses while any layer-less child has
-            // non-empty fork-visible rows, and (#3835) first publishes the
-            // manifest of a layered child that has none, so reaching a
+            // non-empty fork-visible rows, and a layered child's fork publishes
+            // its manifest before it returns (#3475), so reaching a
             // Deleted source here means this child re-materializes nothing. Skipping is the
             // recovery-side half of that invariant; dereferencing (the old
             // behavior) permanently bricked the reopen.

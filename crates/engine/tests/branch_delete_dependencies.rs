@@ -1,9 +1,14 @@
 //! Deleting a fork source while its children still depend on it (#3196).
 //!
-//! The durable runtime refuses, because a layer-less fork's rows are
-//! re-materialized from its source at recovery — deleting the source arms a
-//! permanent recovery failure. Cache mode has no recovery, so it deliberately
-//! keeps unrestricted deletes.
+//! The durable runtime refuses while a layer-less (copied) fork child depends
+//! on the source, because its rows are re-materialized from the source at
+//! recovery — deleting the source arms a permanent recovery failure. Cache mode
+//! has no recovery, so it deliberately keeps unrestricted deletes.
+//!
+//! Since #3475 a fork flushes its source and references the source's tables,
+//! so a fork is copied only past the depth limit of inherited layers. A
+//! copy-on-write child does not block the delete: its manifest keeps the
+//! source's tables. The copy, and this refusal with it, goes in #3918.
 //!
 //! That divergence is a design decision, not a defect. What was a defect is
 //! how the refusal reached the caller: `failed_precondition.engine.persistence`
@@ -16,6 +21,62 @@ mod common;
 use strata_engine::{Database, KvKey, KvValue};
 
 use common::{branch, open_cache_database, open_durable_database, space};
+
+/// The storage layer's default depth limit of inherited layers
+/// (`DEFAULT_MAX_INHERITED_LAYERS`, storage `branch/config.rs`). A fork whose
+/// chain would pass it is copied. If the limit grows, the last fork below is
+/// copy-on-write, and the refusal test fails at its `expect_err`.
+const DEPTH_LIMIT: usize = 15;
+
+fn put(database: &mut Database, name: &str, value: &[u8]) {
+    database
+        .kv(branch(name), space("default"))
+        .expect("kv service")
+        .put(
+            KvKey::new("row").expect("key"),
+            KvValue::new(value.to_vec()),
+        )
+        .expect("write");
+}
+
+fn read(database: &mut Database, name: &str) -> Option<Vec<u8>> {
+    database
+        .kv(branch(name), space("default"))
+        .expect("kv service")
+        .get(&KvKey::new("row").expect("key"))
+        .expect("read")
+        .map(|value| value.as_bytes().to_vec())
+}
+
+/// Forks a chain `DEPTH_LIMIT` deep from "parent", each link writing a row
+/// (the next fork flushes it into a table of its own, one more layer), then
+/// forks "child" from its tip, past the limit, so "child" is a copy.
+/// Returns the tip: the source the copy depends on.
+fn seed_a_copied_fork_child(database: &mut Database) -> String {
+    database
+        .branches()
+        .expect("branch service")
+        .create(branch("parent"))
+        .expect("create the chain root");
+    put(database, "parent", b"root");
+    let mut source = "parent".to_owned();
+    for depth in 1..=DEPTH_LIMIT {
+        let link = format!("link-{depth:02}");
+        database
+            .branches()
+            .expect("branch service")
+            .fork_current(&branch(&source), branch(&link))
+            .expect("fork a chain link");
+        put(database, &link, link.as_bytes());
+        source = link;
+    }
+    database
+        .branches()
+        .expect("branch service")
+        .fork_current(&branch(&source), branch("child"))
+        .expect("fork past the depth limit");
+    source
+}
 
 fn seed_and_fork(database: &mut Database) {
     // The source must not be the default branch: that has its own refusal, and
@@ -56,13 +117,17 @@ fn seed_and_fork(database: &mut Database) {
 fn durable_delete_of_a_fork_source_names_the_children_that_block_it() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let mut durable = open_durable_database(tempdir.path()).expect("durable open");
-    seed_and_fork(&mut durable);
+    let source = seed_a_copied_fork_child(&mut durable);
+    assert_eq!(
+        read(&mut durable, "child"),
+        Some(source.as_bytes().to_vec())
+    );
 
     let error = durable
         .branches()
         .expect("branch service")
-        .delete(&branch("parent"))
-        .expect_err("the fork source cannot be deleted while its child lives");
+        .delete(&branch(&source))
+        .expect_err("the fork source cannot be deleted while its copied child lives");
     let status = error.status();
 
     assert_eq!(
@@ -84,8 +149,28 @@ fn durable_delete_of_a_fork_source_names_the_children_that_block_it() {
     durable
         .branches()
         .expect("branch service")
-        .delete(&branch("parent"))
+        .delete(&branch(&source))
         .expect("the source is deletable once nothing depends on it");
+}
+
+/// Direction control: a copy-on-write child does not block its source's
+/// delete, and keeps reading the source's rows, across a reopen too.
+#[test]
+fn durable_delete_of_the_source_of_a_copy_on_write_child_proceeds() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let mut durable = open_durable_database(tempdir.path()).expect("durable open");
+    seed_and_fork(&mut durable);
+
+    durable
+        .branches()
+        .expect("branch service")
+        .delete(&branch("parent"))
+        .expect("a copy-on-write child does not block its source's delete");
+    assert_eq!(read(&mut durable, "child"), Some(b"one".to_vec()));
+    durable.close().expect("close");
+
+    let mut reopened = open_durable_database(tempdir.path()).expect("reopen");
+    assert_eq!(read(&mut reopened, "child"), Some(b"one".to_vec()));
 }
 
 /// Cache mode has no recovery to protect, so it keeps unrestricted deletes.
