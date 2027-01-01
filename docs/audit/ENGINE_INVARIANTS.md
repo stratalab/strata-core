@@ -2641,13 +2641,31 @@ the adoption marker. Rewrite — `adopted_read_failure_error`
 (`lifecycle/rewrite_publication.rs`) guards the adoption exact-bytes check and the
 adopted reopen/warm arms of `publish_rewrite_artifact`; `partial_publish_error` passes
 the typed race through unwrapped. Dispatcher — `is_rewrite_output_sweep_race` arms in
-`finish_background_build_error`, `begin_flush_publish`, `begin_compaction_publish`
-(`lifecycle/durable/maintenance.rs`) and `FlushDrainOutcome::record_error`
-(`lifecycle/flush.rs`) all defer. Tests:
+`finish_background_build_error`, `begin_flush_publish`, `begin_compaction_publish`,
+`materialization_install_failure_outcome` (the background materialization install) and the
+foreground `DurableCompactionMaintenanceRunner` and `DurableMaterializationMaintenanceRunner`
+(`lifecycle/durable/maintenance.rs`), the compaction drain behind `maintenance(Compact)`
+(`compact_branch_to_fixed_point_with_resource_policy`, `lifecycle/compaction.rs`), and
+`FlushDrainOutcome::record_error` (`lifecycle/flush.rs`), all defer. The install-phase arms
+for materialization and the foreground and drain compaction arms came late (#3940): until
+then those races failed, and in the foreground failed the whole drain. Their deferral
+(`rewrite_output_raced_sweep_outcome`, `lifecycle/compaction.rs`) is retryable and keeps the
+race as its source error, as the flush drain does. The error is what keeps
+`table_rewrite_outcome_allows_chain_resubmit` from re-queueing the rewrite: a foreground
+deferral leaves the branch's score unchanged, so a resubmit would race the same held stage
+again, and a drain would loop on it until the stage folds back. Tests:
 `adopted_flush_output_vanishing_mid_build_is_a_sweep_race_not_a_failure`,
 `adopted_rewrite_output_vanishing_mid_build_is_a_sweep_race_not_a_failure`,
-`background_build_sweep_race_defers_instead_of_recording_failure`, and the fail-closed
-directions `fresh_flush_output_vanishing_mid_build_still_fails_closed`,
+`background_build_sweep_race_defers_instead_of_recording_failure`, and in
+`lifecycle/tests/durable.rs` `test_a_materialization_that_races_a_sweep_defers` (background
+and foreground) and `test_a_foreground_compaction_that_races_a_sweep_defers` (which also
+checks the deferral does not resubmit itself); the truth tables
+`a_materialization_install_failure_defers_only_on_a_sweep_race`
+(`lifecycle/durable/maintenance.rs`) and
+`a_compaction_drain_defers_on_a_sweep_race_and_fails_on_anything_else`
+(`lifecycle/tests/compaction/mod.rs`); and the fail-closed directions
+`test_a_foreground_rewrite_that_fails_for_another_reason_still_fails`,
+`fresh_flush_output_vanishing_mid_build_still_fails_closed`,
 `fresh_rewrite_output_vanishing_mid_build_still_fails_closed`,
 `adopted_rewrite_output_with_conflicting_bytes_still_fails_closed`. Content-complete ids:
 `output_content_identity` (`table/compaction.rs`) and `rewrite_output_identity_salt`
@@ -3424,8 +3442,8 @@ as an orphan the sweep has already staged. The attempt can then go wrong in two 
   fold-back forgets it.
 
 **Status: VIOLATED for foreground flushes (#3851).** Two sites check `sweep_staged_names`:
-- `verify_output_objects_not_swept`, at the install of background flush and rewrite outputs
-  (#2553);
+- `verify_output_objects_not_swept`, at the install of background flush outputs and of
+  every rewrite's outputs, foreground included (#2553, #3940);
 - `require_fork_table_not_swept`, before every fork table build and publish (#3823).
 
 `adopted_output_swept` (#3382) is not a staged-name check. After a read of an adopted object

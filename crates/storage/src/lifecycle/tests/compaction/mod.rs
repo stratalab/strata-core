@@ -740,6 +740,63 @@ fn compaction_candidate_reports_single_l0_promotion() {
     );
 }
 
+/// #3940: the compaction drain behind `maintenance(Compact)` defers when a
+/// rewrite races a held table-object sweep, retryable and keeping the race as
+/// its source error; any other error still fails the drain.
+#[test]
+fn a_compaction_drain_defers_on_a_sweep_race_and_fails_on_anything_else() {
+    let branch = branch_id(0x5f);
+    for raced in [true, false] {
+        let mut state = BranchLocalState::empty(branch);
+        for index in 0..2_u64 {
+            install_l0_table(
+                &mut state,
+                branch,
+                &format!("drain-race-l0-{index}"),
+                vec![put_row(
+                    branch,
+                    format!("drain-race-{index}").as_bytes(),
+                    index + 1,
+                    (index + 1) * 1_000,
+                    b"value",
+                )],
+            );
+        }
+        let request = LifecycleCompactionDrainRequest::new(branch, "drain-race").expect("request");
+        let result =
+            crate::lifecycle::compaction::compact_branch_to_fixed_point_with_resource_policy(
+                &mut state,
+                &request,
+                crate::lifecycle::config::LifecycleCompactionIoPolicy::Unlimited,
+                |_, _| {
+                    Err(if raced {
+                        LifecycleError::RewriteOutputRacedSweep {
+                            object: crate::object::ObjectName::new("tables/raced").expect("name"),
+                        }
+                    } else {
+                        LifecycleError::MaintenanceTaskFailed { reason: "other" }
+                    })
+                },
+            );
+        if raced {
+            let outcome = result
+                .expect("a sweep race defers the drain")
+                .maintenance_outcome();
+            assert_eq!(outcome.status(), MaintenanceOutcomeStatus::Deferred);
+            assert!(outcome.retryable());
+            assert_eq!(
+                outcome.source_error().map(LifecycleError::code),
+                Some("unavailable.lifecycle.rewrite_output_sweep_race")
+            );
+        } else {
+            assert_eq!(
+                result.expect_err("another error fails the drain").code(),
+                "failed_precondition.lifecycle.maintenance_task"
+            );
+        }
+    }
+}
+
 #[test]
 fn compaction_fixed_point_drain_empty_branch_is_idempotent() {
     let branch = branch_id(0x5e);

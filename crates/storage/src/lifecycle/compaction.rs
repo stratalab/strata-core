@@ -1642,6 +1642,25 @@ pub(crate) fn record_lifecycle_compaction_outcome(outcome: &LifecycleCompactionO
     );
 }
 
+/// #3940 (the #2553 family): the outcome of a rewrite whose deterministic
+/// output names a held table-object sweep has staged: a foreground compaction
+/// or materialization, the compaction drain, or a background materialization
+/// install. A benign race, not a failure, so it is retryable; a retry after the
+/// sweep folds back publishes fresh bytes. The race stays attached as the
+/// source error, and that keeps the chain resubmit
+/// ([`table_rewrite_outcome_allows_chain_resubmit`]) from re-queueing a rewrite
+/// that would only race the same held stage again.
+pub(crate) fn rewrite_output_raced_sweep_outcome(
+    kind: MaintenanceTaskKind,
+    error: LifecycleError,
+) -> MaintenanceOutcome {
+    MaintenanceOutcome::new(kind, MaintenanceOutcomeStatus::Deferred)
+        .with_reason("rewrite output raced a table-object sweep")
+        .with_effects(0, 0, true)
+        .with_stats(LifecycleStats::new(0, 0, 1, 1, 0))
+        .with_source_error(error)
+}
+
 pub(crate) fn table_rewrite_outcome_allows_chain_resubmit(outcome: &MaintenanceOutcome) -> bool {
     matches!(
         outcome.status(),
@@ -3161,7 +3180,18 @@ where
                     outcome.record_deferred(&deferred);
                     return Ok(outcome.with_final_source_layout(branch.source_layout()));
                 }
-                let compaction = compact_once(branch, &request_for_level)?;
+                let compaction = match compact_once(branch, &request_for_level) {
+                    Ok(compaction) => compaction,
+                    // #3940: a rewrite that raced a held sweep defers the drain.
+                    Err(error) if error.is_rewrite_output_sweep_race() => {
+                        outcome.record_deferred(&rewrite_output_raced_sweep_outcome(
+                            MaintenanceTaskKind::Compaction,
+                            error,
+                        ));
+                        return Ok(outcome.with_final_source_layout(branch.source_layout()));
+                    }
+                    Err(error) => return Err(error),
+                };
                 record_lifecycle_compaction_outcome(&compaction);
                 if compaction.branch_outcome().noop_reason().is_some() {
                     break;
