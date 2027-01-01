@@ -81,6 +81,10 @@ pub(crate) struct BranchLocalState {
     put_rows: u64,
     tombstone_rows: u64,
     shape: BranchShapeAggregates,
+    /// #3912: changes whenever the branch's owned or inherited tables do (at the two
+    /// structural hooks that maintain `shape`), so the cache runtime refolds its
+    /// database-wide table total only after a table set changed.
+    table_set_epoch: u64,
     /// W3.1a: the retained commit-timeline index — observed at row apply,
     /// shared into read views. Starts unseeded (lookups fall back to the
     /// timeline-space scan, which seeds it).
@@ -114,6 +118,7 @@ impl BranchLocalState {
             put_rows: 0,
             tombstone_rows: 0,
             shape: BranchShapeAggregates::empty(config.max_level_count()),
+            table_set_epoch: 0,
             retained_timeline: crate::timeline_index::RetainedCommitTimeline::new(),
             retained_history_floor: None,
         })
@@ -589,6 +594,7 @@ impl BranchLocalState {
         // per-commit fold. The two hot-path mutators that skip this hook (rotation,
         // flush install) apply incremental deltas instead.
         self.shape = self.recompute_shape_aggregates();
+        self.table_set_epoch = self.table_set_epoch.wrapping_add(1);
     }
 
     /// Aggregate observed-row facts from cached per-table summaries instead of a
@@ -719,6 +725,7 @@ impl BranchLocalState {
         installed_tables: usize,
         removed_frozen_resident: u64,
     ) {
+        self.table_set_epoch = self.table_set_epoch.wrapping_add(1);
         self.shape.owned_bytes = self.shape.owned_bytes.saturating_add(new_l0_resident);
         if let Some(level) = self.shape.per_level_bytes.get_mut(level_index) {
             *level = level.saturating_add(new_l0_logical);

@@ -1404,6 +1404,18 @@ impl<'a> ImmutableTableReader<'a> {
         }
     }
 
+    /// The address of the memory holding this reader's resident bytes (`resident_size_bytes`):
+    /// an eager reader's rows, a lazy reader's metadata. Clones of one reader share it, so they
+    /// return one address while any of them is alive, and two live readers that do not share it
+    /// never do: a caller counts a table's resident bytes once however many holders share it
+    /// (#3912). Two readers built apart from equal bytes under one name are two allocations.
+    pub(crate) fn resident_allocation(&self) -> usize {
+        match &self.rows {
+            TableReaderRows::Eager(eager) => Arc::as_ptr(&eager.rows).cast::<()>().addr(),
+            TableReaderRows::Lazy(lazy) => Arc::as_ptr(&lazy.state.metadata).cast::<()>().addr(),
+        }
+    }
+
     pub(crate) fn rows(&self) -> &[TableRow] {
         self.try_rows()
             .expect("lazy table row materialization failed")

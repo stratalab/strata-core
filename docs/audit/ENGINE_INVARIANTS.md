@@ -1941,10 +1941,40 @@ and warns (BS4.5a: durable progress is never wedged by a gauge). Individual pool
 bound their consumers (reader metadata under `table_reader_bytes`, memtables under the
 mutable pools).
 
+The cache total is every live branch's memtables plus every distinct table the live
+branches hold, owned or inherited through a fork's layers, counted once (#3912,
+`distinct_table_resident_bytes`): a table only a fork child keeps alive, after its source
+compacted it away or was deleted, still counts, and a fork that shares its source's tables
+costs nothing. Tables are one table when they share the allocation holding their resident
+bytes (`ImmutableTableReader::resident_allocation`); names and content are not identity, since
+a table rebuilt from equal bytes is resident twice and cache flush names carry no generation.
+The O(tables) fold is kept (`DistinctTableBytes`) until a live branch's
+`(id, generation, table_set_epoch)` changes. The epoch is bumped at the two hooks every change
+to a branch's table set goes through (`refresh_observed_row_facts`, the flush-install shape
+delta); flipping a layer Active to Materializing keeps the same tables and bumps nothing. A
+commit's refresh stays O(branches) in release builds; a debug build checks the kept total
+against a fresh fold on every refresh. The stamps rely on cache mode's catalog: an id and
+generation name one state for its life (re-creation and fork take a higher generation) and the
+epoch only rises within it. Durable manifest recovery resets the epoch and fork undo can reuse
+a generation, so the stamps are not for the durable total, which still counts owned tables only
+(a gauge). The cache total does not count tables held only by a retired read view or an
+in-flight background build's snapshot.
+
 **Audit**: Verify the pool-sum validation (`lifecycle/budget.rs`), the cache hard-cap test
 (`cache_memory_budget_cap_still_fails_closed`, `api/tests/cache.rs`), the durable soft-gauge
 arm (`lifecycle/durable/bootstrap.rs`), and the differential soak
-(`config_differential_soak_across_seeds`).
+(`config_differential_soak_across_seeds`). For the cache total's table term: any new code
+that changes a branch's owned levels or inherited layers must reach one of the two epoch
+hooks (the debug oracle in `DistinctTableBytes::refresh` fails a debug-build test that
+refreshes after the missed change; release builds keep a stale total); check
+`cache_memory_budget_counts_tables_only_fork_children_keep` and
+`cache_memory_budget_counts_a_table_a_source_and_its_fork_children_share_once`
+(`api/tests/cache.rs`), `cache_runtime_total_counts_a_table_only_a_fork_child_keeps`,
+`cache_runtime_total_counts_each_table_fork_children_share_once` and
+`cache_runtime_total_refolds_the_tables_only_after_a_table_set_changes`
+(`lifecycle/tests/budget_runtime.rs`), `distinct_table_bytes_refolds_only_when_a_stamp_changes`
+(`lifecycle/budget.rs`), and `distinct_table_resident_bytes_counts_each_allocation_once`
+(`lifecycle/tests/budget_runtime.rs`).
 
 ### SCALE-003: On-disk format is word-size portable
 

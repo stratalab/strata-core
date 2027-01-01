@@ -1,8 +1,10 @@
 use super::*;
 use crate::backend::memory::MemoryBackend;
 use crate::branch::config::BranchRuntimeConfig;
-use crate::branch::facts::{BranchLevel, BranchTableDescriptor};
-use crate::branch::read::BranchOwnedTable;
+use crate::branch::facts::{
+    BranchLevel, BranchTableDescriptor, InheritedLayerDescriptor, InheritedLayerStatus,
+};
+use crate::branch::read::{BranchInheritedLayer, BranchOwnedTable};
 use crate::branch::state::compaction::BranchCompactionKind;
 use crate::branch::state::BranchLocalState;
 use crate::commit::{
@@ -1668,6 +1670,290 @@ fn cache_runtime_total_sums_resident_bytes_across_all_branches() {
     );
 }
 
+/// Resident bytes of the tables `state` holds through its inherited layers.
+fn inherited_table_bytes(state: &BranchLocalState) -> u64 {
+    state
+        .inherited_layers()
+        .iter()
+        .flat_map(|layer| layer.owned_levels().iter().flatten())
+        .fold(0u64, |total, table| {
+            total.saturating_add(table.approximate_size_bytes())
+        })
+}
+
+/// The identities of the tables `state` holds through its inherited layers.
+fn inherited_table_identities(state: &BranchLocalState) -> Vec<String> {
+    state
+        .inherited_layers()
+        .iter()
+        .flat_map(|layer| layer.owned_levels().iter().flatten())
+        .map(|table| table.descriptor().identity().as_str().to_owned())
+        .collect()
+}
+
+/// Fork `child` from `source` at the visible version; the fork flushes the
+/// source, so the child inherits its tables.
+fn fork_cache_child(
+    runtime: &mut LifecycleCacheRuntime<CommitManualTimestampSource>,
+    source: BranchId,
+    child: BranchId,
+) {
+    let version = runtime
+        .branch_catalog()
+        .branch_state(source)
+        .expect("source state")
+        .max_commit_version()
+        .expect("the source holds a commit");
+    runtime
+        .fork_at_retained_version(
+            source,
+            child,
+            CommitBranchGeneration::new(1).expect("generation"),
+            version,
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("fork");
+}
+
+/// Refresh the runtime's memory total.
+fn refresh_cache_total(runtime: &LifecycleCacheRuntime<CommitManualTimestampSource>) {
+    // Rationale: the budget snapshot refreshes the total; the snapshot itself is not needed.
+    let _ = runtime.budget_snapshot();
+}
+
+fn cache_state(
+    runtime: &LifecycleCacheRuntime<CommitManualTimestampSource>,
+    branch: BranchId,
+) -> &BranchLocalState {
+    runtime
+        .branch_catalog()
+        .branch_state(branch)
+        .expect("branch state")
+}
+
+#[test]
+fn cache_runtime_total_counts_a_table_only_a_fork_child_keeps() {
+    // A fork child's inherited layer keeps its source's tables resident after
+    // the source is deleted: the total counts them, once, though no live
+    // branch owns them.
+    let root = branch_id(0x7b);
+    let source = branch_id(0x7c);
+    let child = branch_id(0x7d);
+    let mut runtime = open_cache_runtime(root, storage_budget(1024 * 1024));
+    runtime
+        .create_branch(
+            source,
+            CommitBranchGeneration::new(1).expect("generation"),
+            None,
+        )
+        .expect("create source");
+    runtime
+        .execute_cache_commit(
+            put_batch(source, physical_key(source, b"shared"), vec![0x35; 4096]),
+            CommitBranchGenerationGuard::not_supplied(),
+        )
+        .expect("commit");
+    fork_cache_child(&mut runtime, source, child);
+    let shared = inherited_table_bytes(cache_state(&runtime, child));
+    assert!(shared > 0, "the child inherits its source's flushed table");
+    assert_eq!(cache_state(&runtime, child).owned_table_count(), 0);
+
+    runtime
+        .delete_branch(
+            source,
+            CommitBranchGenerationGuard::exact(CommitBranchGeneration::new(1).expect("generation")),
+            None,
+        )
+        .expect("delete source");
+
+    refresh_cache_total(&runtime);
+    assert_eq!(
+        runtime.runtime_total_bytes(),
+        fold_resident_bytes(cache_state(&runtime, root))
+            .saturating_add(fold_resident_bytes(cache_state(&runtime, child)))
+            .saturating_add(shared),
+        "the total counts the table only the fork child keeps"
+    );
+}
+
+#[test]
+fn cache_runtime_total_counts_each_table_fork_children_share_once() {
+    // Two children share their source's tables: the total counts each table
+    // once while the source owns it, and keeps counting the ones the children
+    // still hold after the source compacts them into a new table.
+    let root = branch_id(0x7e);
+    let source = branch_id(0x7f);
+    let first = branch_id(0x80);
+    let second = branch_id(0x81);
+    let mut runtime = open_cache_runtime(root, storage_budget(1024 * 1024));
+    runtime
+        .create_branch(
+            source,
+            CommitBranchGeneration::new(1).expect("generation"),
+            None,
+        )
+        .expect("create source");
+    runtime
+        .execute_cache_commit(
+            put_batch(source, physical_key(source, b"older"), vec![0x36; 4096]),
+            CommitBranchGenerationGuard::not_supplied(),
+        )
+        .expect("commit");
+    fork_cache_child(&mut runtime, source, first);
+    runtime
+        .execute_cache_commit(
+            put_batch(source, physical_key(source, b"newer"), vec![0x37; 2048]),
+            CommitBranchGenerationGuard::not_supplied(),
+        )
+        .expect("commit");
+    fork_cache_child(&mut runtime, source, second);
+    assert_eq!(cache_state(&runtime, source).owned_table_count(), 2);
+    let first_tables = inherited_table_identities(cache_state(&runtime, first));
+    let second_tables = inherited_table_identities(cache_state(&runtime, second));
+    assert_eq!(first_tables.len(), 1);
+    assert_eq!(second_tables.len(), 2);
+    assert!(
+        first_tables
+            .iter()
+            .all(|table| second_tables.contains(table)),
+        "the second child holds every table the first does"
+    );
+    let memtables = |runtime: &LifecycleCacheRuntime<CommitManualTimestampSource>| {
+        [root, source, first, second]
+            .into_iter()
+            .fold(0u64, |total, branch| {
+                let state = cache_state(runtime, branch);
+                total
+                    .saturating_add(state.active_byte_count())
+                    .saturating_add(state.frozen_byte_count())
+            })
+    };
+
+    refresh_cache_total(&runtime);
+    let owned = cache_state(&runtime, source).owned_table_byte_count();
+    assert_eq!(
+        inherited_table_bytes(cache_state(&runtime, second)),
+        owned,
+        "the second child inherits exactly the source's tables"
+    );
+    assert_eq!(
+        runtime.runtime_total_bytes(),
+        memtables(&runtime).saturating_add(owned),
+        "a table the source owns and its children inherit counts once"
+    );
+
+    runtime
+        .compact_branch_tables(
+            &LifecycleCompactionRequest::new(
+                source,
+                BranchCompactionKind::CompactL0,
+                "budget-shared-compaction",
+            )
+            .expect("compaction request"),
+        )
+        .expect("compact the source");
+    let compacted: Vec<String> = cache_state(&runtime, source)
+        .owned_levels()
+        .iter()
+        .flatten()
+        .map(|table| table.descriptor().identity().as_str().to_owned())
+        .collect();
+    assert!(
+        !compacted.is_empty() && compacted.iter().all(|table| !second_tables.contains(table)),
+        "the source replaced the tables its children hold with new ones"
+    );
+
+    refresh_cache_total(&runtime);
+    assert_eq!(
+        runtime.runtime_total_bytes(),
+        memtables(&runtime)
+            .saturating_add(cache_state(&runtime, source).owned_table_byte_count())
+            .saturating_add(inherited_table_bytes(cache_state(&runtime, second))),
+        "the tables only the children keep still count, each once"
+    );
+}
+
+#[test]
+fn cache_runtime_total_refolds_the_tables_only_after_a_table_set_changes() {
+    // Every commit refreshes the total; only a change to some branch's tables
+    // refolds them, so a commit's refresh stays O(branches).
+    let root = branch_id(0x82);
+    let source = branch_id(0x83);
+    let mut runtime = open_cache_runtime(root, storage_budget(1024 * 1024));
+    runtime
+        .create_branch(
+            source,
+            CommitBranchGeneration::new(1).expect("generation"),
+            None,
+        )
+        .expect("create source");
+    runtime
+        .execute_cache_commit(
+            put_batch(source, physical_key(source, b"sealed"), vec![0x38; 1024]),
+            CommitBranchGenerationGuard::not_supplied(),
+        )
+        .expect("commit");
+    fork_cache_child(&mut runtime, source, branch_id(0x84));
+    refresh_cache_total(&runtime);
+    let folds = runtime.distinct_table_folds();
+
+    for index in 0..4u8 {
+        runtime
+            .execute_cache_commit(
+                put_batch(
+                    source,
+                    physical_key(source, &[b'k', index]),
+                    vec![0x39; 256],
+                ),
+                CommitBranchGenerationGuard::not_supplied(),
+            )
+            .expect("commit");
+    }
+    refresh_cache_total(&runtime);
+    assert_eq!(
+        runtime.distinct_table_folds(),
+        folds,
+        "commits that change no table set do not refold the tables"
+    );
+
+    // A fork flushes its source into a new table: one refold.
+    fork_cache_child(&mut runtime, source, branch_id(0x85));
+    refresh_cache_total(&runtime);
+    assert_eq!(
+        runtime.distinct_table_folds(),
+        folds + 1,
+        "a table-set change refolds the tables once"
+    );
+
+    // A flush seals the source's rows into a new table and adds no branch:
+    // one refold.
+    runtime
+        .execute_cache_commit(
+            put_batch(source, physical_key(source, b"unsealed"), vec![0x3a; 256]),
+            CommitBranchGenerationGuard::not_supplied(),
+        )
+        .expect("commit");
+    runtime
+        .rotate_active_for_branch_for_maintenance(source)
+        .expect("rotate");
+    refresh_cache_total(&runtime);
+    assert_eq!(
+        runtime.distinct_table_folds(),
+        folds + 1,
+        "a rotation moves rows between memtables and changes no table set"
+    );
+    runtime
+        .flush_frozen(&flush_request(source, "refold"))
+        .expect("flush");
+    refresh_cache_total(&runtime);
+    assert_eq!(
+        runtime.distinct_table_folds(),
+        folds + 2,
+        "a flush refolds the tables once"
+    );
+}
+
 #[test]
 fn multi_branch_combined_resident_over_budget_is_admitted_as_gauge() {
     // BS4.5a: total_bytes is just above active_mutable_bytes, so a single branch can never exceed the
@@ -1901,6 +2187,87 @@ fn budget_owned_table(
     let extras =
         crate::table::TableSummaryExtras::from_rows(reader.rows()).expect("table summary extras");
     BranchOwnedTable::new(branch, descriptor, reader, extras).expect("owned table")
+}
+
+/// A state holding `table` through one inherited layer from `source`.
+fn state_inheriting(
+    child: BranchId,
+    source: BranchId,
+    table: BranchOwnedTable,
+) -> BranchLocalState {
+    let mut state = BranchLocalState::empty(child);
+    state
+        .attach_inherited_layers(vec![BranchInheritedLayer::new(
+            InheritedLayerDescriptor::new(
+                source,
+                CommitVersion::new(10),
+                InheritedLayerStatus::Active,
+                1,
+            ),
+            vec![vec![table]],
+        )
+        .expect("inherited layer")])
+        .expect("attach");
+    state
+}
+
+#[test]
+fn distinct_table_resident_bytes_counts_each_allocation_once() {
+    // The cache memory total counts each resident table once, by the
+    // allocation that holds it, not by its name or content (#3912).
+    let source = branch_id(0x61);
+    let shared_table = || {
+        budget_owned_table(
+            source,
+            BranchLevel::ZERO,
+            "resident-shared",
+            vec![budget_row(source, b"shared", 1, 1, &[0x5a; 512])],
+        )
+    };
+    let table = shared_table();
+    let rebuilt_table = shared_table();
+    assert_eq!(
+        table, rebuilt_table,
+        "a table rebuilt from the same rows under the same name compares equal"
+    );
+    assert_ne!(
+        table.reader().resident_allocation(),
+        rebuilt_table.reader().resident_allocation(),
+        "but holds its own allocation"
+    );
+    let bytes = table.approximate_size_bytes();
+    assert!(bytes > 0);
+    let mut owner = BranchLocalState::empty(source);
+    owner
+        .install_owned_table_at_level(BranchLevel::ZERO, table.clone())
+        .expect("install");
+    let first = state_inheriting(branch_id(0x62), source, table.clone());
+    let second = state_inheriting(branch_id(0x63), source, table);
+    let rebuilt = state_inheriting(branch_id(0x64), source, rebuilt_table);
+
+    let cases: [(&str, Vec<&BranchLocalState>, u64); 6] = [
+        ("no branches", vec![], 0),
+        ("an owned table", vec![&owner], bytes),
+        ("a table only an inherited layer keeps", vec![&first], bytes),
+        (
+            "a table its owner and a child share",
+            vec![&owner, &first],
+            bytes,
+        ),
+        ("a table two children share", vec![&first, &second], bytes),
+        (
+            "equal tables in two allocations",
+            vec![&first, &rebuilt],
+            2 * bytes,
+        ),
+    ];
+    for (case, branches, expected) in cases {
+        assert_eq!(
+            crate::lifecycle::distinct_table_resident_bytes(branches),
+            expected,
+            "{case}"
+        );
+    }
 }
 
 fn budget_row(

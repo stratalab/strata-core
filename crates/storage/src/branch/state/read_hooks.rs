@@ -88,6 +88,11 @@ impl BranchLocalState {
         &self.inherited_layers
     }
 
+    /// Changes whenever the branch's owned or inherited tables do (#3912).
+    pub(crate) const fn table_set_epoch(&self) -> u64 {
+        self.table_set_epoch
+    }
+
     pub(crate) fn active_row_count(&self) -> usize {
         self.active.len()
     }

@@ -22,7 +22,9 @@
 //! zero after the call. This per-allocation admission is intentional, not a
 //! stopgap. The cumulative, steady-state cost those allocations represent is
 //! already captured by the database-wide runtime total (resident owned-table
-//! readers via [`branch_resident_bytes`] plus memtables and the block cache; see
+//! readers via [`branch_resident_bytes`] plus memtables and the block cache; in
+//! cache mode, every distinct table a live branch holds, owned or inherited, via
+//! [`distinct_table_resident_bytes`]; see
 //! [`StorageBudgetLedger::total_used_bytes`]), so charging them cumulatively to
 //! the ledger would double-count: a flush / rewrite / recovery "artifact" or
 //! "reader" becomes a resident owned table the runtime total already counts
@@ -46,14 +48,15 @@ use super::{LifecycleError, LifecycleLowerLayer, LifecycleResult, MaintenanceExe
 use crate::branch::config::BranchRuntimeConfig;
 use crate::branch::state::BranchLocalState;
 use crate::commit::{
-    CommitBatch, CommitBranchApplyTarget, CommitExpiry, CommitLowerLayer, CommitMutation,
-    CommitRuntimeError, CommitRuntimeResult,
+    CommitBatch, CommitBranchApplyTarget, CommitBranchGeneration, CommitExpiry, CommitLowerLayer,
+    CommitMutation, CommitRuntimeError, CommitRuntimeResult,
 };
 use crate::row::StorageRow;
 use crate::table::{TableBlockCache, TableCacheConfig, TableRow};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use strata_core::{CommitVersion, Timestamp};
+use strata_core::{BranchId, CommitVersion, Timestamp};
 
 // BS4.5a: pool split remodelled for the disk-resident regime. Before the flip, table readers held
 // every table fully decoded in RAM, so the reader pool was the dominant one (1/4 of total) and the
@@ -1405,6 +1408,104 @@ pub(crate) fn branch_resident_bytes(branch: &BranchLocalState) -> u64 {
         .saturating_add(branch.owned_table_byte_count())
 }
 
+/// One live branch's table set, as [`DistinctTableBytes`] keys it: a branch's tables change only
+/// with its epoch, and a re-created branch has a new generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BranchTableSetStamp {
+    branch_id: BranchId,
+    generation: CommitBranchGeneration,
+    table_set_epoch: u64,
+}
+
+impl BranchTableSetStamp {
+    pub(crate) const fn new(
+        branch_id: BranchId,
+        generation: CommitBranchGeneration,
+        branch: &BranchLocalState,
+    ) -> Self {
+        Self {
+            branch_id,
+            generation,
+            table_set_epoch: branch.table_set_epoch(),
+        }
+    }
+}
+
+/// #3912: the resident bytes of every distinct table the live branches hold, owned or inherited
+/// through a fork's layers, each counted once however many branches share it. A table only a fork
+/// child keeps alive (its source compacted it away, or was deleted) still counts, and a fork that
+/// shares its source's tables costs nothing. The fold is O(tables), so its result is kept until a
+/// branch's table set changes, and a commit's refresh stays O(branches) (in release builds; a
+/// debug build checks the kept result against a fresh fold on every refresh).
+///
+/// The stamps rest on cache mode's catalog: a branch id and generation name one state for its
+/// whole life (a re-created or forked branch takes a higher generation, and a deleted branch
+/// leaves the live list), and the epoch only rises within that state. Durable recovery and fork
+/// undo do not keep that premise, so this is not for the durable total.
+#[derive(Debug, Default)]
+pub(crate) struct DistinctTableBytes {
+    stamps: Vec<BranchTableSetStamp>,
+    bytes: u64,
+    #[cfg(test)]
+    folds: u64,
+}
+
+impl DistinctTableBytes {
+    /// The distinct table bytes `branches` hold, refolded only if their stamps changed since the
+    /// last call.
+    pub(crate) fn refresh(&mut self, branches: &[(BranchTableSetStamp, &BranchLocalState)]) -> u64 {
+        let unchanged = self
+            .stamps
+            .iter()
+            .eq(branches.iter().map(|(stamp, _)| stamp));
+        if unchanged {
+            // Debug oracle: a table-set change that left a branch's epoch alone would leave the
+            // kept total stale. Every refresh in a debug build checks it against a fresh fold.
+            debug_assert_eq!(
+                self.bytes,
+                distinct_table_resident_bytes(branches.iter().map(|(_, branch)| *branch)),
+                "the kept distinct table total diverged from a fresh fold"
+            );
+        } else {
+            self.stamps = branches.iter().map(|(stamp, _)| *stamp).collect();
+            self.bytes = distinct_table_resident_bytes(branches.iter().map(|(_, branch)| *branch));
+            #[cfg(test)]
+            {
+                self.folds += 1;
+            }
+        }
+        self.bytes
+    }
+
+    /// How many times [`Self::refresh`] refolded the tables.
+    #[cfg(test)]
+    pub(crate) const fn folds(&self) -> u64 {
+        self.folds
+    }
+}
+
+/// The resident bytes of every distinct table `branches` hold, owned or inherited, each counted
+/// once: a fork child's inherited tables share their allocation with the source's.
+pub(crate) fn distinct_table_resident_bytes<'a>(
+    branches: impl IntoIterator<Item = &'a BranchLocalState>,
+) -> u64 {
+    let mut counted = HashSet::new();
+    branches
+        .into_iter()
+        .flat_map(|branch| {
+            branch.owned_levels().iter().flatten().chain(
+                branch
+                    .inherited_layers()
+                    .iter()
+                    .flat_map(|layer| layer.owned_levels().iter().flatten()),
+            )
+        })
+        .filter(|table| counted.insert(table.reader().resident_allocation()))
+        .fold(0u64, |total, table| {
+            total.saturating_add(table.approximate_size_bytes())
+        })
+}
+
 const fn require_nonzero(field: &'static str, value: u64) -> LifecycleResult<()> {
     if value == 0 {
         return Err(LifecycleError::InvalidConfig {
@@ -1413,6 +1514,71 @@ const fn require_nonzero(field: &'static str, value: u64) -> LifecycleResult<()>
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod distinct_table_bytes_tests {
+    use super::*;
+
+    /// A case name, the branches a refresh sees, and the folds expected after it.
+    type RefreshCase<'a> = (
+        &'static str,
+        Vec<(BranchTableSetStamp, &'a BranchLocalState)>,
+        u64,
+    );
+
+    fn stamp(byte: u8, generation: u64, epoch: u64) -> BranchTableSetStamp {
+        BranchTableSetStamp {
+            branch_id: BranchId::from_bytes([byte; BranchId::BYTE_LEN]),
+            generation: CommitBranchGeneration::new(generation).expect("generation"),
+            table_set_epoch: epoch,
+        }
+    }
+
+    #[test]
+    fn distinct_table_bytes_refolds_only_when_a_stamp_changes() {
+        let first = BranchLocalState::empty(BranchId::from_bytes([0x41; BranchId::BYTE_LEN]));
+        let second = BranchLocalState::empty(BranchId::from_bytes([0x42; BranchId::BYTE_LEN]));
+        let mut kept = DistinctTableBytes::default();
+        let cases: [RefreshCase<'_>; 8] = [
+            (
+                "the first refresh folds",
+                vec![(stamp(0x41, 1, 0), &first)],
+                1,
+            ),
+            ("the same stamps keep", vec![(stamp(0x41, 1, 0), &first)], 1),
+            ("a new epoch refolds", vec![(stamp(0x41, 1, 1), &first)], 2),
+            (
+                "a new generation refolds",
+                vec![(stamp(0x41, 2, 1), &first)],
+                3,
+            ),
+            (
+                "another branch at the same generation and epoch refolds",
+                vec![(stamp(0x42, 2, 1), &second)],
+                4,
+            ),
+            (
+                "an added branch refolds",
+                vec![(stamp(0x41, 2, 1), &first), (stamp(0x42, 2, 1), &second)],
+                5,
+            ),
+            (
+                "the same branches keep",
+                vec![(stamp(0x41, 2, 1), &first), (stamp(0x42, 2, 1), &second)],
+                5,
+            ),
+            (
+                "a removed branch refolds",
+                vec![(stamp(0x42, 2, 1), &second)],
+                6,
+            ),
+        ];
+        for (case, branches, folds) in cases {
+            assert_eq!(kept.refresh(&branches), 0, "{case}: no tables");
+            assert_eq!(kept.folds(), folds, "{case}");
+        }
+    }
 }
 
 #[cfg(test)]
