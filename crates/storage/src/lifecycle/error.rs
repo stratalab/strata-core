@@ -1380,7 +1380,6 @@ const fn storage_pressure_reason_name(reason: LifecycleStoragePressureReason) ->
         LifecycleStoragePressureReason::FrozenBacklog => "frozen table backlog",
         LifecycleStoragePressureReason::LevelZeroTableBacklog => "level-zero table backlog",
         LifecycleStoragePressureReason::NonZeroLevelTableBacklog => "nonzero-level table backlog",
-        LifecycleStoragePressureReason::InheritedLayerBacklog => "inherited-layer backlog",
         LifecycleStoragePressureReason::MaintenanceQueueBacklog => "maintenance queue backlog",
     }
 }
@@ -1411,6 +1410,26 @@ mod tests {
 
     fn object_name() -> crate::object::ObjectName {
         crate::layout::ObjectLayout::snapshot(1).expect("snapshot name")
+    }
+
+    /// A storage-pressure refusal names what caused it: every reason renders a
+    /// name of its own, so two causes never read alike.
+    #[test]
+    fn every_storage_pressure_reason_has_a_distinct_name() {
+        let reasons = [
+            LifecycleStoragePressureReason::None,
+            LifecycleStoragePressureReason::ActiveMutableBytes,
+            LifecycleStoragePressureReason::FrozenBacklog,
+            LifecycleStoragePressureReason::LevelZeroTableBacklog,
+            LifecycleStoragePressureReason::NonZeroLevelTableBacklog,
+            LifecycleStoragePressureReason::MaintenanceQueueBacklog,
+        ];
+        let names: std::collections::BTreeSet<&str> = reasons
+            .iter()
+            .map(|reason| super::storage_pressure_reason_name(*reason))
+            .collect();
+        assert_eq!(names.len(), reasons.len(), "two reasons share a name");
+        assert!(names.iter().all(|name| !name.trim().is_empty()));
     }
 
     /// #3382: a wrapped legal race keeps its deferral classification — the

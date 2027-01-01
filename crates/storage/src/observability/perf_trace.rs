@@ -316,10 +316,6 @@ pub struct StoragePerfSnapshot {
     lifecycle_snapshot_pruning_protected: u64,
     lifecycle_snapshot_pruning_failed: u64,
     lifecycle_compaction_score_candidates: u64,
-    lifecycle_materialization_score_candidates: u64,
-    lifecycle_materialization_score_layer_index_sum: u64,
-    lifecycle_materialization_score_table_count: u64,
-    lifecycle_materialization_score_byte_count: u64,
     lifecycle_compaction_selected: u64,
     lifecycle_compaction_selected_level_sum: u64,
     lifecycle_compaction_selected_score_sum: u64,
@@ -1579,26 +1575,6 @@ impl StoragePerfSnapshot {
     /// Compaction score candidates evaluated by lifecycle maintenance.
     pub const fn lifecycle_compaction_score_candidates(self) -> u64 {
         self.lifecycle_compaction_score_candidates
-    }
-
-    /// Materialization score candidates evaluated by lifecycle maintenance.
-    pub const fn lifecycle_materialization_score_candidates(self) -> u64 {
-        self.lifecycle_materialization_score_candidates
-    }
-
-    /// Sum of materialization candidate inherited layer indexes.
-    pub const fn lifecycle_materialization_score_layer_index_sum(self) -> u64 {
-        self.lifecycle_materialization_score_layer_index_sum
-    }
-
-    /// Tables considered by materialization score candidates.
-    pub const fn lifecycle_materialization_score_table_count(self) -> u64 {
-        self.lifecycle_materialization_score_table_count
-    }
-
-    /// Bytes considered by materialization score candidates.
-    pub const fn lifecycle_materialization_score_byte_count(self) -> u64 {
-        self.lifecycle_materialization_score_byte_count
     }
 
     /// Compaction candidates selected by lifecycle maintenance.
@@ -3128,14 +3104,6 @@ static LIFECYCLE_SNAPSHOT_PRUNING_FAILED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
 static LIFECYCLE_COMPACTION_SCORE_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
-static LIFECYCLE_MATERIALIZATION_SCORE_CANDIDATES: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static LIFECYCLE_MATERIALIZATION_SCORE_LAYER_INDEX_SUM: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static LIFECYCLE_MATERIALIZATION_SCORE_TABLE_COUNT: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static LIFECYCLE_MATERIALIZATION_SCORE_BYTE_COUNT: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
 static LIFECYCLE_COMPACTION_SELECTED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
 static LIFECYCLE_COMPACTION_SELECTED_LEVEL_SUM: AtomicU64 = AtomicU64::new(0);
@@ -3855,10 +3823,6 @@ pub fn reset() {
     LIFECYCLE_SNAPSHOT_PRUNING_PROTECTED.store(0, Ordering::Relaxed);
     LIFECYCLE_SNAPSHOT_PRUNING_FAILED.store(0, Ordering::Relaxed);
     LIFECYCLE_COMPACTION_SCORE_CANDIDATES.store(0, Ordering::Relaxed);
-    LIFECYCLE_MATERIALIZATION_SCORE_CANDIDATES.store(0, Ordering::Relaxed);
-    LIFECYCLE_MATERIALIZATION_SCORE_LAYER_INDEX_SUM.store(0, Ordering::Relaxed);
-    LIFECYCLE_MATERIALIZATION_SCORE_TABLE_COUNT.store(0, Ordering::Relaxed);
-    LIFECYCLE_MATERIALIZATION_SCORE_BYTE_COUNT.store(0, Ordering::Relaxed);
     LIFECYCLE_COMPACTION_SELECTED.store(0, Ordering::Relaxed);
     LIFECYCLE_COMPACTION_SELECTED_LEVEL_SUM.store(0, Ordering::Relaxed);
     LIFECYCLE_COMPACTION_SELECTED_SCORE_SUM.store(0, Ordering::Relaxed);
@@ -4424,14 +4388,6 @@ pub fn snapshot() -> StoragePerfSnapshot {
         lifecycle_snapshot_pruning_failed: LIFECYCLE_SNAPSHOT_PRUNING_FAILED
             .load(Ordering::Relaxed),
         lifecycle_compaction_score_candidates: LIFECYCLE_COMPACTION_SCORE_CANDIDATES
-            .load(Ordering::Relaxed),
-        lifecycle_materialization_score_candidates: LIFECYCLE_MATERIALIZATION_SCORE_CANDIDATES
-            .load(Ordering::Relaxed),
-        lifecycle_materialization_score_layer_index_sum:
-            LIFECYCLE_MATERIALIZATION_SCORE_LAYER_INDEX_SUM.load(Ordering::Relaxed),
-        lifecycle_materialization_score_table_count: LIFECYCLE_MATERIALIZATION_SCORE_TABLE_COUNT
-            .load(Ordering::Relaxed),
-        lifecycle_materialization_score_byte_count: LIFECYCLE_MATERIALIZATION_SCORE_BYTE_COUNT
             .load(Ordering::Relaxed),
         lifecycle_compaction_selected: LIFECYCLE_COMPACTION_SELECTED.load(Ordering::Relaxed),
         lifecycle_compaction_selected_level_sum: LIFECYCLE_COMPACTION_SELECTED_LEVEL_SUM
@@ -6486,32 +6442,6 @@ pub(crate) fn record_lifecycle_compaction_score_candidate(
         return;
     }
     LIFECYCLE_COMPACTION_SCORE_CANDIDATES.fetch_add(1, Ordering::Relaxed);
-}
-
-#[cfg(not(feature = "perf-trace"))]
-pub(crate) fn record_lifecycle_materialization_score_candidate(
-    _layer_index: usize,
-    _score: u64,
-    _table_count: usize,
-    _byte_count: u64,
-) {
-}
-
-#[cfg(feature = "perf-trace")]
-pub(crate) fn record_lifecycle_materialization_score_candidate(
-    layer_index: usize,
-    _score: u64,
-    table_count: usize,
-    byte_count: u64,
-) {
-    if !recording_enabled() {
-        return;
-    }
-    LIFECYCLE_MATERIALIZATION_SCORE_CANDIDATES.fetch_add(1, Ordering::Relaxed);
-    LIFECYCLE_MATERIALIZATION_SCORE_LAYER_INDEX_SUM
-        .fetch_add(as_u64(layer_index), Ordering::Relaxed);
-    LIFECYCLE_MATERIALIZATION_SCORE_TABLE_COUNT.fetch_add(as_u64(table_count), Ordering::Relaxed);
-    LIFECYCLE_MATERIALIZATION_SCORE_BYTE_COUNT.fetch_add(byte_count, Ordering::Relaxed);
 }
 
 #[cfg(not(feature = "perf-trace"))]

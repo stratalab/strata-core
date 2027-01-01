@@ -198,7 +198,8 @@ fn branch_inherited_layer_constructor_rejects_count_and_source_mismatches() {
     ));
     assert!(!post_fork.to_string().contains("secret-payload"));
 
-    let view_error = BranchReadView::new_with_inherited(
+    // #3913: a re-created name reads its earlier generation's layer.
+    BranchReadView::new_with_inherited(
         child,
         MutableTable::new(),
         Vec::new(),
@@ -211,11 +212,7 @@ fn branch_inherited_layer_constructor_rejects_count_and_source_mismatches() {
         )],
         BranchStateFacts::new(child, 0, 0, 0, 1, None, None, None).expect("self inherited facts"),
     )
-    .expect_err("self inheritance rejected");
-    assert!(matches!(
-        view_error,
-        BranchRuntimeError::InvalidInheritedLayer { .. }
-    ));
+    .expect("an earlier generation's layer is readable");
 }
 
 // BS4.4e demoted cross-table internal-key uniqueness to a debug-only invariant check: sealed inherited
@@ -390,7 +387,7 @@ fn branch_inherited_layer_status_and_count_edges_are_enforced() {
             .attach_inherited_layers(vec![unavailable])
             .expect_err("unavailable layer attach rejected"),
         BranchRuntimeError::InvalidInheritedLayer {
-            reason: "unavailable inherited layers cannot attach",
+            reason: "an inherited-layer chain must not hold an unavailable layer",
         },
     );
     assert_eq!(unavailable_child, unavailable_child_before);
@@ -579,21 +576,6 @@ fn branch_fork_and_attach_rejections_do_not_mutate_state() {
         },
     );
     assert_eq!(source_state, source_before);
-
-    let unavailable = branch_inherited_layer(
-        other,
-        CommitVersion::new(1),
-        InheritedLayerStatus::Unavailable,
-        Vec::new(),
-    );
-    assert_eq!(
-        unavailable
-            .clone_active_for_fork()
-            .expect_err("unavailable layer cannot be forked"),
-        BranchRuntimeError::InvalidInheritedLayer {
-            reason: "unavailable inherited layers cannot be forked",
-        },
-    );
 }
 
 #[test]
@@ -790,14 +772,12 @@ fn branch_fork_uses_inherited_rows_when_source_has_no_own_rows() {
         .fork_into_empty_child(child)
         .expect("inherited-only source can fork from retained inherited rows");
 
+    // #3913: a source with no owned table contributes no (empty) layer of
+    // its own; the child references its layer directly.
     assert_eq!(outcome.fork_version(), CommitVersion::new(3));
-    assert_eq!(outcome.inherited_layer_count(), 2);
-    assert_eq!(
-        child_state.inherited_layers()[0].source_branch_id(),
-        inherited_only
-    );
-    assert_eq!(child_state.inherited_layers()[0].table_count(), 0);
-    assert_eq!(child_state.inherited_layers()[1].source_branch_id(), source);
+    assert_eq!(outcome.source_branch_id(), inherited_only);
+    assert_eq!(outcome.inherited_layer_count(), 1);
+    assert_eq!(child_state.inherited_layers()[0].source_branch_id(), source);
     assert_visible_row(
         child_state
             .capture_read_view()
@@ -808,7 +788,7 @@ fn branch_fork_uses_inherited_rows_when_source_has_no_own_rows() {
         &rewrite_row_branch(&row, source, child).expect("rewrite inherited row"),
         BranchRowSource::Inherited {
             source_branch_id: source,
-            layer_index: 1,
+            layer_index: 0,
         },
     );
 }
@@ -1077,7 +1057,8 @@ fn branch_fork_frontier_survives_parent_materialization() {
     let (child_state, child_outcome) = parent_state
         .fork_into_empty_child(child)
         .expect("fork child");
-    assert_eq!(child_outcome.inherited_layer_count(), 2);
+    // #3913: the parent owns no table, so the chain is the grandparent's layer.
+    assert_eq!(child_outcome.inherited_layer_count(), 1);
     let child_key = physical_key(child, b"fork-parent-materialize".to_vec());
     assert_visible_row(
         child_state
@@ -1089,7 +1070,7 @@ fn branch_fork_frontier_survives_parent_materialization() {
         &rewrite_row_branch(&row, grandparent, child).expect("rewrite grandparent row"),
         BranchRowSource::Inherited {
             source_branch_id: grandparent,
-            layer_index: 1,
+            layer_index: 0,
         },
     );
     assert_eq!(
@@ -1125,7 +1106,7 @@ fn branch_fork_frontier_survives_parent_materialization() {
         &rewrite_row_branch(&row, grandparent, child).expect("rewrite grandparent row"),
         BranchRowSource::Inherited {
             source_branch_id: grandparent,
-            layer_index: 1,
+            layer_index: 0,
         },
     );
     let after_materialization_view = child_state
@@ -1150,9 +1131,9 @@ fn branch_fork_frontier_survives_parent_materialization() {
         &rewrite_row_branch(&old_row, grandparent, child).expect("rewrite old grandparent row"),
         BranchRowSource::Inherited {
             source_branch_id: grandparent,
-            layer_index: 1,
+            layer_index: 0,
         },
     );
-    assert_eq!(child_state.inherited_layer_count(), 2);
+    assert_eq!(child_state.inherited_layer_count(), 1);
     assert_eq!(child_state.owned_table_count(), 0);
 }

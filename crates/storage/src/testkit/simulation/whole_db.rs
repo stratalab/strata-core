@@ -2117,15 +2117,17 @@ mod tests {
     #[test]
     fn fork_source_deletion_is_refused_and_recovery_survives() {
         let dir = tempfile::tempdir().expect("tmp");
-        let facts = run_whole_db_sim(dir.path(), 6, 3, 24)
+        // Re-pinned for #3913 (seed 6 to 258): a fork of a fork now references
+        // its source's chain, so seed 6 no longer makes the layer-less child it
+        // refused on. Seed 258 still makes a layer-less child whose recovery
+        // depends on its source.
+        let facts = run_whole_db_sim(dir.path(), 258, 3, 24)
             .expect("a refusal-bearing trajectory completes cleanly");
         assert_eq!(
             facts.deletes_refused, 1,
             "the DUR-008 refusal never fired on the pinned trajectory: {facts:?}"
         );
-        // Re-pinned for slice 13: the reclaim-cadence action and the
-        // clean-close / orphaned-snapshot endings shift every rng draw.
-        assert_eq!(facts.deletes, 1, "legal deletes must still work: {facts:?}");
+        assert_eq!(facts.deletes, 3, "legal deletes must still work: {facts:?}");
     }
 
     /// Promoted from the #2823 gate-7 pin: the trajectory that once refused

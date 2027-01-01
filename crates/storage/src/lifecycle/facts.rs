@@ -108,8 +108,8 @@ impl ModeLifecyclePolicy {
         }
     }
 
-    /// Whether ordinary writes may enqueue flush/compaction/materialization work
-    /// to maintain source/table shape.
+    /// Whether ordinary writes may enqueue flush/compaction work to maintain
+    /// source/table shape (#3913: never a materialization; chains stay lazy).
     pub(crate) const fn may_schedule_post_commit_source_maintenance(self) -> bool {
         self.schedule_post_commit_source_maintenance
     }

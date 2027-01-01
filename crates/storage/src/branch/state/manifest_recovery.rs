@@ -3,7 +3,6 @@
 use super::{compaction, BranchLocalState};
 use crate::branch::config::BranchRuntimeConfig;
 use crate::branch::error::{BranchRuntimeError, BranchRuntimeResult};
-use crate::branch::facts::InheritedLayerStatus;
 use crate::branch::read::{
     BranchInheritedLayer, BranchLayout, BranchOwnedTable, BranchTimestampCoverage,
 };
@@ -68,7 +67,8 @@ impl BranchTableManifestRecoveryRequest {
     }
 
     fn validate(&self) -> BranchRuntimeResult<()> {
-        validate_manifest_recovery_inherited_layers(self.branch_id, &self.inherited_layers)?;
+        // #3913: the chain-shape rules a fork applies, and no stricter.
+        super::fork::validate_inherited_chain_shape(&self.inherited_layers)?;
         validate_manifest_recovery_table_identities(&self.owned_levels, &self.inherited_layers)
     }
 
@@ -172,7 +172,7 @@ impl BranchLocalState {
         staged.timestamp_coverage = request.timestamp_coverage;
         staged.retained_history_floor = request.retained_history_floor;
         compaction::validate_compaction_levels(staged.owned_levels())?;
-        validate_manifest_recovery_inherited_layers(staged.branch_id, &staged.inherited_layers)?;
+        super::fork::validate_inherited_chain_shape(&staged.inherited_layers)?;
         validate_manifest_recovery_table_identities(
             staged.owned_levels(),
             &staged.inherited_layers,
@@ -208,40 +208,6 @@ fn validate_manifest_recovery_table_identities(
         if !seen.insert(table.descriptor().identity().as_str()) {
             return Err(BranchRuntimeError::InvalidBranchState {
                 reason: "table manifest recovery must not contain duplicate table identities",
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_manifest_recovery_inherited_layers(
-    branch_id: BranchId,
-    layers: &[BranchInheritedLayer],
-) -> BranchRuntimeResult<()> {
-    let mut previous_fork_version = None::<CommitVersion>;
-    let mut source_branches = BTreeSet::<[u8; BranchId::BYTE_LEN]>::new();
-    for layer in layers {
-        if layer.source_branch_id() == branch_id {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "table manifest inherited layer source branch must differ from branch",
-            });
-        }
-        if !source_branches.insert(*layer.source_branch_id().as_bytes()) {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "table manifest inherited source branches must be unique",
-            });
-        }
-        if previous_fork_version
-            .is_some_and(|previous| layer.fork_version().as_u64() > previous.as_u64())
-        {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "table manifest inherited layers must be nearest-first by fork version",
-            });
-        }
-        previous_fork_version = Some(layer.fork_version());
-        if layer.status() == InheritedLayerStatus::Unavailable {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "table manifest recovery cannot install unavailable inherited layers",
             });
         }
     }

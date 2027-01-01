@@ -1293,6 +1293,35 @@ fn retained_entry(version: u64) -> crate::timeline_index::RetainedTimelineEntry 
     )
 }
 
+/// Folds every inherited layer of `branch` into its own tables: a layer-less
+/// child that owns its pre-fork rows, the shape a materialized fork child (and
+/// a 1.2.8 durable copy) recovers with. #3913: a fork of a fork no longer
+/// copies, so this is how a test gets one.
+fn materialize_every_layer(catalog: &mut LifecycleBranchCatalog, branch: BranchId) {
+    let state = catalog
+        .branch_state_mut(branch, CommitBranchGenerationGuard::exact(generation(1)))
+        .expect("branch state");
+    // Each pass retires one layer, so the chain's depth bounds the passes.
+    let depth = state.inherited_layer_count();
+    for pass in 0..depth {
+        state
+            .materialize_inherited_layer(
+                &BranchMaterializationRequest::new(
+                    branch,
+                    0,
+                    format!("branch-lifecycle-materialize-{pass}"),
+                )
+                .expect("materialization request"),
+            )
+            .expect("materialize");
+    }
+    assert_eq!(
+        state.inherited_layer_count(),
+        0,
+        "each materialization retires one layer"
+    );
+}
+
 fn create_with_row(catalog: &mut LifecycleBranchCatalog, branch: BranchId, version: u64) {
     catalog
         .create_branch(branch, generation(1), None)
@@ -1392,7 +1421,7 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
     catalog
         .fork_current(orphan, orphan_child, generation(1), None)
         .expect("fork orphan child");
-    // A fork of a fork copies its rows: no inherited layers.
+    // A fork of a fork, its layers then materialized: no inherited layers.
     catalog
         .fork_at_retained_version(
             orphan,
@@ -1403,6 +1432,7 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
             None,
         )
         .expect("fork eager");
+    materialize_every_layer(&mut catalog, eager);
     assert_eq!(
         catalog
             .branch_state(eager)
@@ -1480,7 +1510,7 @@ fn test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_it
     catalog
         .fork_current(root, lost, generation(1), None)
         .expect("fork lost");
-    // A fork of a fork copies its rows: no inherited layers.
+    // A fork of a fork, its layers then materialized: no inherited layers.
     catalog
         .fork_at_retained_version(
             lost,
@@ -1491,6 +1521,7 @@ fn test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_it
             None,
         )
         .expect("fork eager");
+    materialize_every_layer(&mut catalog, eager);
     catalog
         .fork_at_retained_version(
             eager,
@@ -1558,7 +1589,7 @@ fn test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows() 
     catalog
         .fork_current(contradicted, unseeded, generation(1), None)
         .expect("fork unseeded");
-    // A fork of a fork copies its rows: no inherited layers.
+    // A fork of a fork, its layers then materialized: no inherited layers.
     catalog
         .fork_at_retained_version(
             unseeded,
@@ -1569,6 +1600,7 @@ fn test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows() 
             None,
         )
         .expect("fork eager");
+    materialize_every_layer(&mut catalog, eager);
     assert_eq!(
         catalog
             .branch_state(eager)
@@ -1995,4 +2027,328 @@ fn test_an_eager_fork_keeps_its_volatile_copy_when_a_table_cannot_be_written() {
             "refuse={refuse}"
         );
     }
+}
+
+/// Gives `branch` (a fork child) an owned L0 table holding `rows`, below its
+/// inherited layers' precedence and above them in recency.
+fn install_owned_rows(catalog: &mut LifecycleBranchCatalog, branch: BranchId, rows: &[StorageRow]) {
+    let table = owned_state(branch, rows).owned_levels()[0][0].clone();
+    catalog
+        .branch_state_mut(branch, CommitBranchGenerationGuard::exact(generation(1)))
+        .expect("branch state")
+        .install_l0_table(table)
+        .expect("install owned table");
+}
+
+fn latest_value(
+    catalog: &mut LifecycleBranchCatalog,
+    branch: BranchId,
+    key: &'static [u8],
+) -> Option<Vec<u8>> {
+    catalog
+        .capture_read_view(branch)
+        .expect("view")
+        .latest(&physical_key(branch, key))
+        .expect("read")
+        .map(|row| row.row().value().to_vec())
+}
+
+/// The values a prefix scan of `branch` returns, in key order: a scan rewrites
+/// each inherited row's key to the child's, unlike a point read.
+fn scan_values(
+    catalog: &mut LifecycleBranchCatalog,
+    branch: BranchId,
+    prefix: &'static [u8],
+) -> Vec<Vec<u8>> {
+    catalog
+        .capture_read_view(branch)
+        .expect("view")
+        .scan_prefix(
+            &BranchScanBounds::prefix(&physical_key(branch, prefix)),
+            BranchReadBound::latest(),
+        )
+        .expect("scan")
+        .iter()
+        .map(|row| {
+            assert_eq!(row.row().physical_key().branch_id(), branch);
+            row.row().value().to_vec()
+        })
+        .collect()
+}
+
+/// (source, fork version, table count) of each inherited layer, nearest-first.
+fn chain_shape(catalog: &LifecycleBranchCatalog, branch: BranchId) -> Vec<(BranchId, u64, usize)> {
+    catalog
+        .branch_state(branch)
+        .expect("branch state")
+        .inherited_layers()
+        .iter()
+        .map(|layer| {
+            (
+                layer.source_branch_id(),
+                layer.fork_version().as_u64(),
+                layer.table_count(),
+            )
+        })
+        .collect()
+}
+
+/// #3913: a fork of a fork references its source's whole chain: the source's
+/// own tables at the fork version, then each of the source's layers capped at
+/// the earlier of the two fork versions. Nothing is copied.
+#[test]
+fn test_a_fork_of_a_fork_references_its_sources_chain() {
+    let parent = branch_id(120);
+    let middle = branch_id(121);
+    let head = branch_id(122);
+    let historical = branch_id(123);
+    let mut catalog = catalog_with_branch(parent, generation(1));
+    catalog
+        .replace_active_branch_state(
+            parent,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            owned_state(
+                parent,
+                &[
+                    put_row(parent, 4, b"k", b"parent"),
+                    put_row(parent, 4, b"j", b"parent-only"),
+                ],
+            ),
+        )
+        .expect("replace parent");
+    catalog
+        .fork_current(parent, middle, generation(1), None)
+        .expect("fork middle");
+    install_owned_rows(&mut catalog, middle, &[put_row(middle, 6, b"k", b"middle")]);
+
+    let outcome = catalog
+        .fork_at_retained_version(
+            middle,
+            head,
+            generation(1),
+            CommitVersion::new(6),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("fork of a fork at the head");
+    assert_eq!(outcome.inherited_layer_count(), 2);
+    assert_eq!(outcome.inherited_table_count(), 2);
+    assert_eq!(
+        chain_shape(&catalog, head),
+        vec![(middle, 6, 1), (parent, 4, 1)]
+    );
+    assert_eq!(
+        latest_value(&mut catalog, head, b"k"),
+        Some(b"middle".to_vec())
+    );
+    assert_eq!(
+        latest_value(&mut catalog, head, b"j"),
+        Some(b"parent-only".to_vec())
+    );
+
+    // Below the middle's own rows only the capped parent layer remains.
+    let outcome = catalog
+        .fork_at_retained_version(
+            middle,
+            historical,
+            generation(1),
+            CommitVersion::new(5),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("fork of a fork below the source's own rows");
+    assert_eq!(outcome.inherited_layer_count(), 1);
+    assert_eq!(chain_shape(&catalog, historical), vec![(parent, 4, 1)]);
+    assert_eq!(
+        latest_value(&mut catalog, historical, b"k"),
+        Some(b"parent".to_vec())
+    );
+    assert_eq!(
+        catalog
+            .branch_state(historical)
+            .expect("historical state")
+            .owned_table_count(),
+        0,
+        "the fork copied nothing"
+    );
+}
+
+/// #3913: a source layer forked BELOW its fork version is capped at the new
+/// fork version, so the child sees the parent's state as of that version.
+#[test]
+fn test_a_fork_below_the_sources_fork_point_caps_the_inherited_layer() {
+    let parent = branch_id(124);
+    let middle = branch_id(125);
+    let early = branch_id(126);
+    let mut catalog = catalog_with_branch(parent, generation(1));
+    catalog
+        .replace_active_branch_state(
+            parent,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            owned_state(
+                parent,
+                &[
+                    put_row(parent, 3, b"k", b"parent-3"),
+                    put_row(parent, 5, b"k", b"parent-5"),
+                ],
+            ),
+        )
+        .expect("replace parent");
+    catalog
+        .fork_current(parent, middle, generation(1), None)
+        .expect("fork middle at 5");
+    catalog
+        .fork_at_retained_version(
+            middle,
+            early,
+            generation(1),
+            CommitVersion::new(3),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("fork the middle as of 3");
+    assert_eq!(chain_shape(&catalog, early), vec![(parent, 3, 1)]);
+    assert_eq!(
+        latest_value(&mut catalog, early, b"k"),
+        Some(b"parent-3".to_vec())
+    );
+}
+
+/// #3913: a name deleted and re-created as a fork of its own descendant gets a
+/// chain that names its branch id twice (the earlier generation's layer). Each
+/// layer keeps its own tables and cap, so reads, materialization and a further
+/// fork all see the right rows.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_a_name_recreated_as_a_fork_of_its_descendant_references_the_chain() {
+    let name = branch_id(127);
+    let descendant = branch_id(128);
+    let grandchild = branch_id(129);
+    let mut catalog = catalog_with_branch(branch_id(96), generation(1));
+    catalog
+        .create_branch(name, generation(1), None)
+        .expect("create name");
+    catalog
+        .replace_active_branch_state(
+            name,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            owned_state(
+                name,
+                &[
+                    put_row(name, 4, b"k", b"first-generation"),
+                    put_row(name, 4, b"j", b"first-only"),
+                ],
+            ),
+        )
+        .expect("replace name");
+    catalog
+        .fork_current(name, descendant, generation(1), None)
+        .expect("fork descendant");
+    install_owned_rows(
+        &mut catalog,
+        descendant,
+        &[put_row(descendant, 6, b"k", b"descendant")],
+    );
+    catalog
+        .delete_branch(
+            name,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            None,
+        )
+        .expect("delete name");
+
+    let outcome = catalog
+        .fork_at_retained_version(
+            descendant,
+            name,
+            generation(2),
+            CommitVersion::new(6),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("re-create the name as a fork of its descendant");
+    assert_eq!(outcome.inherited_layer_count(), 2);
+    assert_eq!(
+        chain_shape(&catalog, name),
+        vec![(descendant, 6, 1), (name, 4, 1)]
+    );
+    assert_eq!(
+        latest_value(&mut catalog, name, b"k"),
+        Some(b"descendant".to_vec())
+    );
+    assert_eq!(
+        latest_value(&mut catalog, name, b"j"),
+        Some(b"first-only".to_vec())
+    );
+    assert_eq!(
+        scan_values(&mut catalog, name, b"k"),
+        vec![b"descendant".to_vec()]
+    );
+    assert_eq!(
+        scan_values(&mut catalog, name, b"j"),
+        vec![b"first-only".to_vec()]
+    );
+
+    // A fork of the re-created name references the same chain.
+    catalog
+        .fork_at_retained_version(
+            name,
+            grandchild,
+            generation(1),
+            CommitVersion::new(6),
+            CommitVersion::ZERO,
+            None,
+        )
+        .expect("fork the re-created name");
+    assert_eq!(
+        chain_shape(&catalog, grandchild),
+        vec![(descendant, 6, 1), (name, 4, 1)]
+    );
+    assert_eq!(
+        latest_value(&mut catalog, grandchild, b"j"),
+        Some(b"first-only".to_vec())
+    );
+    assert_eq!(
+        scan_values(&mut catalog, grandchild, b"j"),
+        vec![b"first-only".to_vec()]
+    );
+
+    // Materializing the earlier generation's layer copies its rows, k@4
+    // included, into the re-created name's own tables (only internal keys the
+    // name already holds are skipped); the descendant's newer k@6 still wins.
+    catalog
+        .branch_state_mut(name, CommitBranchGenerationGuard::exact(generation(2)))
+        .expect("name state")
+        .materialize_inherited_layer(
+            &BranchMaterializationRequest::new(name, 1, "branch-lifecycle-recreated-name")
+                .expect("materialization request"),
+        )
+        .expect("materialize the earlier generation's layer");
+    assert_eq!(chain_shape(&catalog, name), vec![(descendant, 6, 1)]);
+    // With that layer gone from the chain, k@4 can only be the name's own copy.
+    let k_versions: Vec<u64> = catalog
+        .capture_read_view(name)
+        .expect("view")
+        .history(&physical_key(name, b"k"), BranchHistoryOptions::all())
+        .expect("history")
+        .iter()
+        .map(|row| row.row().commit_version().as_u64())
+        .collect();
+    assert_eq!(k_versions, vec![6, 4]);
+    assert_eq!(
+        latest_value(&mut catalog, name, b"k"),
+        Some(b"descendant".to_vec())
+    );
+    assert_eq!(
+        latest_value(&mut catalog, name, b"j"),
+        Some(b"first-only".to_vec())
+    );
+    assert_eq!(
+        scan_values(&mut catalog, name, b"k"),
+        vec![b"descendant".to_vec()]
+    );
+    assert_eq!(
+        scan_values(&mut catalog, name, b"j"),
+        vec![b"first-only".to_vec()]
+    );
 }

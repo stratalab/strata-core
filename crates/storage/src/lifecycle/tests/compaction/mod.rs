@@ -1869,8 +1869,8 @@ fn storage_pressure_suggests_the_next_table_rewrite_or_flush() {
         Some(MaintenanceTaskKind::Compaction)
     ));
 
-    // fork-cow.3: a lone inherited layer is a healthy COW fork and stays lazy, so materialization
-    // pressure requires a >=2-layer chain (a lone layer produces no materialization suggestion).
+    // #3913: an inherited chain stays lazy. Pressure reports its depth and
+    // never suggests materializing it.
     let far = branch_id(0x4c);
     let near = branch_id(0x4e);
     let child = branch_id(0x4d);
@@ -1878,15 +1878,10 @@ fn storage_pressure_suggests_the_next_table_rewrite_or_flush() {
     let inherited_pressure = collect_storage_pressure(&child_state, empty_maintenance_status());
     assert_eq!(
         inherited_pressure.reason(),
-        LifecycleStoragePressureReason::InheritedLayerBacklog
+        LifecycleStoragePressureReason::None
     );
     assert_eq!(inherited_pressure.inherited_layers(), 2);
-    assert!(matches!(
-        inherited_pressure
-            .suggested_task()
-            .map(MaintenanceTaskRequest::kind),
-        Some(MaintenanceTaskKind::Materialization)
-    ));
+    assert!(inherited_pressure.suggested_task().is_none());
     assert_eq!(inherited_pressure.active_rows(), 0);
 
     let mut executor = LifecycleMaintenanceExecutor::new(8).expect("executor");
@@ -3313,8 +3308,9 @@ fn completed_compaction_resubmits_chain_until_branch_is_healthy() {
 }
 
 #[test]
-fn completed_compaction_resubmits_materialization_when_inheritance_remains() {
-    // fork-cow.3: use a 2-layer chain so materialization is proactively scheduled (a lone layer stays lazy).
+fn a_chain_childs_completed_compaction_resubmits_no_materialization() {
+    // #3913: a compaction on a chain child leaves its layers lazy; nothing
+    // resubmits a materialization for them.
     let far = branch_id(0xa8);
     let near = branch_id(0xaa);
     let child = branch_id(0xa9);
@@ -3362,37 +3358,16 @@ fn completed_compaction_resubmits_materialization_when_inheritance_remains() {
         .expect("run compaction")
         .expect("compaction outcome");
     assert_eq!(compaction.status(), MaintenanceOutcomeStatus::Completed);
-    // Compaction leaves the 2 inherited layers untouched; materialization is resubmitted (2 >= the gate).
     assert_eq!(runtime.branch_state().inherited_layer_count(), 2);
-    assert_eq!(runtime.maintenance_status().pending_tasks(), 1);
-    assert!(
-        runtime
-            .run_next_compaction_maintenance()
-            .expect("run compaction again")
-            .is_none(),
-        "remaining rewrite pressure should be queued as materialization"
-    );
-
-    let materialization = runtime
-        .run_next_materialization_maintenance()
-        .expect("run materialization")
-        .expect("materialization outcome");
-    assert_eq!(
-        materialization.status(),
-        MaintenanceOutcomeStatus::Completed
-    );
-    assert_eq!(
-        materialization.task_kind(),
-        MaintenanceTaskKind::Materialization
-    );
-    // Materialization flattens one layer; the remaining lone layer is a healthy COW fork and stays lazy
-    // (no resubmit), so the branch settles at 1 inherited layer with no pending work.
-    assert_eq!(runtime.branch_state().inherited_layer_count(), 1);
     assert_eq!(runtime.maintenance_status().pending_tasks(), 0);
+    assert!(runtime
+        .run_next_materialization_maintenance()
+        .expect("poll materialization")
+        .is_none());
 }
 
 #[test]
-fn materialization_pressure_competes_with_compaction_score() {
+fn a_chain_childs_pressure_is_its_own_compaction_backlog() {
     let far = branch_id(0xa0);
     let near = branch_id(0xa1);
     let child = branch_id(0xa2);
@@ -3414,66 +3389,21 @@ fn materialization_pressure_competes_with_compaction_score() {
 
     let pressure = collect_storage_pressure(&child_state, empty_maintenance_status());
 
+    // #3913: the layers add no pressure of their own.
     assert_eq!(
         pressure.reason(),
-        LifecycleStoragePressureReason::InheritedLayerBacklog
+        LifecycleStoragePressureReason::LevelZeroTableBacklog
     );
     assert_eq!(pressure.inherited_layers(), 2);
     assert_eq!(pressure.level_zero_tables(), 4);
     assert!(matches!(
         pressure.suggested_task().map(MaintenanceTaskRequest::scope),
-        Some(MaintenanceTaskScope::InheritedLayer { branch_id, .. }) if branch_id == child
+        Some(MaintenanceTaskScope::TableLevel { branch_id, level: 0 }) if branch_id == child
     ));
 }
 
 #[test]
-fn materialization_pressure_selects_highest_pressure_inherited_layer() {
-    let far = branch_id(0xa6);
-    let near = branch_id(0xa7);
-    let child = branch_id(0xa8);
-    let child_state = inherited_chain_state_with_far_backlog(far, near, child, 3);
-
-    let pressure = collect_storage_pressure(&child_state, empty_maintenance_status());
-
-    assert_eq!(
-        pressure.reason(),
-        LifecycleStoragePressureReason::InheritedLayerBacklog
-    );
-    assert_eq!(pressure.inherited_layers(), 2);
-    assert!(matches!(
-        pressure.suggested_task().map(MaintenanceTaskRequest::scope),
-        Some(MaintenanceTaskScope::InheritedLayer {
-            branch_id,
-            layer_index: 1
-        }) if branch_id == child
-    ));
-}
-
-#[cfg(feature = "perf-trace")]
-#[test]
-fn materialization_score_perf_trace_records_layer_candidates() {
-    let _capture = crate::observability::perf_trace::begin_test_capture();
-    let far = branch_id(0xa9);
-    let near = branch_id(0xaa);
-    let child = branch_id(0xab);
-    let child_state = inherited_chain_state_with_far_backlog(far, near, child, 3);
-    crate::observability::perf_trace::reset();
-
-    let pressure = collect_storage_pressure(&child_state, empty_maintenance_status());
-    let perf = crate::observability::perf_trace::snapshot();
-
-    assert_eq!(
-        pressure.reason(),
-        LifecycleStoragePressureReason::InheritedLayerBacklog
-    );
-    assert_eq!(perf.lifecycle_materialization_score_candidates(), 2);
-    assert_eq!(perf.lifecycle_materialization_score_layer_index_sum(), 1);
-    assert_eq!(perf.lifecycle_materialization_score_table_count(), 4);
-    assert!(perf.lifecycle_materialization_score_byte_count() > 0);
-}
-
-#[test]
-fn queued_table_rewrite_runs_highest_scored_work_first() {
+fn a_queued_materialization_runs_after_a_scored_compaction_on_a_chain() {
     let far = branch_id(0xaa);
     let near = branch_id(0xab);
     let child = branch_id(0xac);
@@ -3512,29 +3442,35 @@ fn queued_table_rewrite_runs_highest_scored_work_first() {
             );
         }
     }
-    let compaction = runtime
-        .enqueue_maintenance(MaintenanceTaskRequest::compaction(child, 0))
-        .expect("enqueue compaction");
+    // The materialization is queued first, so only the ranking (a scored
+    // compaction over an unscored materialization) can run the compaction first.
     let materialization = runtime
         .enqueue_maintenance(MaintenanceTaskRequest::materialization_layer(child, 0))
         .expect("enqueue materialization");
+    let compaction = runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::compaction(child, 0))
+        .expect("enqueue compaction");
 
     let first = runtime
         .run_next_table_rewrite_maintenance()
         .expect("run table rewrite")
         .expect("rewrite outcome");
 
-    assert_eq!(first.task_id(), Some(materialization.task_id()));
-    assert_eq!(first.task_kind(), MaintenanceTaskKind::Materialization);
+    // #3913: an inherited layer has no pressure score, so the explicitly
+    // queued materialization ranks below the scored compaction.
+    assert_eq!(first.task_id(), Some(compaction.task_id()));
+    assert_eq!(first.task_kind(), MaintenanceTaskKind::Compaction);
     assert_eq!(first.status(), MaintenanceOutcomeStatus::Completed);
-    assert_eq!(runtime.branch_state().inherited_layer_count(), 1);
+    assert_eq!(runtime.branch_state().inherited_layer_count(), 2);
 
     let second = runtime
-        .run_next_compaction_maintenance()
-        .expect("run compaction")
-        .expect("compaction outcome");
-    assert_eq!(second.task_id(), Some(compaction.task_id()));
-    assert_eq!(second.task_kind(), MaintenanceTaskKind::Compaction);
+        .run_next_table_rewrite_maintenance()
+        .expect("run table rewrite")
+        .expect("rewrite outcome");
+    assert_eq!(second.task_id(), Some(materialization.task_id()));
+    assert_eq!(second.task_kind(), MaintenanceTaskKind::Materialization);
+    assert_eq!(second.status(), MaintenanceOutcomeStatus::Completed);
+    assert_eq!(runtime.branch_state().inherited_layer_count(), 1);
 }
 
 #[test]
@@ -3608,9 +3544,9 @@ fn queued_table_rewrite_runs_compaction_when_it_has_higher_score() {
 }
 
 #[test]
-fn completed_materialization_resubmits_chain_until_branch_is_healthy() {
-    // fork-cow.3: a 3-layer chain flattens by resubmitting materialization until only a healthy lone COW
-    // layer remains (the lazy floor). Two materializations run: 3->2 resubmits (2 >= gate), 2->1 does not.
+fn a_completed_materialization_resubmits_nothing() {
+    // #3913: an explicit materialization folds the one layer it names; the
+    // rest of the chain stays lazy, so nothing is resubmitted.
     let far = branch_id(0xa3);
     let near = branch_id(0xa4);
     let mid = branch_id(0xa5);
@@ -3631,53 +3567,79 @@ fn completed_materialization_resubmits_chain_until_branch_is_healthy() {
 
     let first = runtime
         .run_next_materialization_maintenance()
-        .expect("run first materialization")
-        .expect("first materialization outcome");
+        .expect("run materialization")
+        .expect("materialization outcome");
     assert_eq!(first.status(), MaintenanceOutcomeStatus::Completed);
     assert_eq!(runtime.branch_state().inherited_layer_count(), 2);
-    assert_eq!(runtime.maintenance_status().pending_tasks(), 1);
-
-    let second = runtime
-        .run_next_materialization_maintenance()
-        .expect("run second materialization")
-        .expect("second materialization outcome");
-    assert_eq!(second.status(), MaintenanceOutcomeStatus::Completed);
-    // The remaining lone layer is a healthy COW fork and stays lazy: no third resubmit.
-    assert_eq!(runtime.branch_state().inherited_layer_count(), 1);
     assert_eq!(runtime.maintenance_status().pending_tasks(), 0);
 }
 
 #[test]
-fn lone_inherited_layer_is_below_the_proactive_materialization_gate() {
-    // fork-cow.3: a single Active inherited layer is a healthy COW fork and must not be proactively
-    // materialized; a >=2-layer chain is. This pins the onset gate directly.
-    let one = single_inherited_state(branch_id(0xb8), branch_id(0xb9));
-    let pressure_one = collect_storage_pressure(&one, empty_maintenance_status());
-    assert_eq!(one.inherited_layer_count(), 1);
-    assert_eq!(pressure_one.reason(), LifecycleStoragePressureReason::None);
-    assert!(pressure_one.suggested_task().is_none());
-
-    let two = inherited_chain_state(branch_id(0xba), branch_id(0xbb), branch_id(0xbc));
-    let pressure_two = collect_storage_pressure(&two, empty_maintenance_status());
-    assert_eq!(two.inherited_layer_count(), 2);
-    assert_eq!(
-        pressure_two.reason(),
-        LifecycleStoragePressureReason::InheritedLayerBacklog
-    );
-    assert_eq!(
-        pressure_two
-            .suggested_task()
-            .map(MaintenanceTaskRequest::kind),
-        Some(MaintenanceTaskKind::Materialization)
-    );
+fn no_chain_a_fork_allows_reports_materialization_pressure() {
+    // #3913: chains stay lazy at every depth a fork allows, up to the depth
+    // limit itself (the old policy started at 2 layers and blocked writes
+    // at 16).
+    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
+    for depth in [1, 2, 3, limit] {
+        let child = inherited_chain_state_of_depth(0x60, depth);
+        assert_eq!(child.inherited_layer_count(), depth);
+        let pressure = collect_storage_pressure(&child, empty_maintenance_status());
+        assert_eq!(
+            pressure.reason(),
+            LifecycleStoragePressureReason::None,
+            "depth {depth}"
+        );
+        assert_eq!(
+            pressure.severity(),
+            LifecycleStoragePressureSeverity::None,
+            "depth {depth}"
+        );
+        assert!(pressure.suggested_task().is_none(), "depth {depth}");
+    }
 }
 
 #[test]
-fn lone_cow_layer_stays_lazy_across_maintenance_rounds() {
+fn a_fork_past_the_depth_limit_does_not_attach() {
+    // #3913: the limit sits below the depth the old policy blocked writes at,
+    // and a fork of a chain at the limit cannot attach (the lifecycle copies
+    // it instead).
+    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
+    assert_eq!(limit, 15);
+    let at_limit = inherited_chain_state_of_depth(0x80, limit);
+    let chain = at_limit
+        .fork_chain_at(CommitVersion::new(10_000))
+        .expect("chain");
+    assert_eq!(chain.len(), limit);
+    assert!(at_limit.fork_chain_attaches(&chain));
+
+    let mut past = inherited_chain_state_of_depth(0x90, limit);
+    let past_id = past.branch_id();
+    install_l0_table(
+        &mut past,
+        past_id,
+        "depth-limit-own",
+        vec![put_row(past_id, b"own", 900, 900_000, b"own")],
+    );
+    let chain = past
+        .fork_chain_at(CommitVersion::new(10_000))
+        .expect("chain");
+    assert_eq!(chain.len(), limit + 1);
+    assert!(!past.fork_chain_attaches(&chain));
+}
+
+#[test]
+fn inherited_layers_stay_lazy_across_maintenance_rounds() {
     // fork-cow.3 soak: across many maintenance rounds, and even while the child churns and compacts its
-    // own L0 tables, a single COW inherited layer is never proactively materialized — it stays Active
-    // (count 1) and its inherited reads stay correct throughout.
+    // own L0 tables, an inherited layer is never proactively materialized — it stays Active and its
+    // inherited reads stay correct throughout. #3913: a fork of a fork (two layers) stays lazy too.
+    for depth in [1, 2] {
+        inherited_layers_stay_lazy_across_maintenance_rounds_at(depth);
+    }
+}
+
+fn inherited_layers_stay_lazy_across_maintenance_rounds_at(depth: usize) {
     let parent = branch_id(0xd0);
+    let near = branch_id(0xd2);
     let child = branch_id(0xd1);
     let mut runtime = cache_runtime(child);
     *runtime
@@ -3688,8 +3650,13 @@ fn lone_cow_layer_stays_lazy_across_maintenance_rounds() {
                 crate::commit::CommitBranchGeneration::new(1).expect("generation"),
             ),
         )
-        .expect("branch state") = single_inherited_state(parent, child);
-    let inherited_key = physical_key(child, b"parent");
+        .expect("branch state") = if depth == 1 {
+        single_inherited_state(parent, child)
+    } else {
+        inherited_chain_state(parent, near, child)
+    };
+    let inherited_key = physical_key(child, if depth == 1 { b"parent" } else { b"near" });
+    let inherited_value: &[u8] = if depth == 1 { b"parent" } else { b"near" };
 
     for round in 0..8_u64 {
         install_l0_table(
@@ -3727,12 +3694,12 @@ fn lone_cow_layer_stays_lazy_across_maintenance_rounds() {
                 .run_next_materialization_maintenance()
                 .expect("poll materialization")
                 .is_none(),
-            "a lone COW inherited layer was scheduled for materialization in round {round}"
+            "an inherited layer was scheduled for materialization in round {round}, depth {depth}"
         );
         assert_eq!(
             runtime.branch_state().inherited_layer_count(),
-            1,
-            "lone COW layer must stay lazy in round {round}"
+            depth,
+            "inherited layers must stay lazy in round {round}"
         );
         assert_eq!(
             runtime
@@ -3744,9 +3711,36 @@ fn lone_cow_layer_stays_lazy_across_maintenance_rounds() {
                 .expect("inherited row visible")
                 .row()
                 .value(),
-            b"parent"
+            inherited_value
         );
     }
+}
+
+/// #3913: a branch `depth` forks below a root, each fork's source holding one
+/// table of its own, so the branch inherits `depth` layers. Branch ids start
+/// at `first_id`.
+fn inherited_chain_state_of_depth(first_id: u8, depth: usize) -> BranchLocalState {
+    let id = |offset: usize| branch_id(first_id + u8::try_from(offset).expect("id fits"));
+    let mut state = BranchLocalState::empty(id(0));
+    for level in 0..depth {
+        let branch = state.branch_id();
+        let version = 1 + u64::try_from(level).expect("level fits");
+        install_l0_table(
+            &mut state,
+            branch,
+            &format!("chain-depth-{level}"),
+            vec![put_row(
+                branch,
+                format!("depth-{level}").as_bytes(),
+                version,
+                version * 1_000,
+                b"v",
+            )],
+        );
+        let (child, _) = state.fork_into_empty_child(id(level + 1)).expect("fork");
+        state = child;
+    }
+    state
 }
 
 fn inherited_chain_state(far: BranchId, near: BranchId, child: BranchId) -> BranchLocalState {

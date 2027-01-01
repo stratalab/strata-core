@@ -117,7 +117,7 @@ fn table_summary_extras(reader: &ImmutableTableReader<'_>) -> crate::table::Tabl
     crate::table::TableSummaryExtras::from_rows(reader.rows()).expect("table summary extras")
 }
 
-fn branch_owned_table(
+pub(super) fn branch_owned_table(
     branch: BranchId,
     level: BranchLevel,
     identity: &str,
@@ -346,7 +346,7 @@ fn storage_row(branch_id: BranchId, version: u64) -> StorageRow {
     )
 }
 
-fn storage_row_with(
+pub(super) fn storage_row_with(
     branch_id: BranchId,
     user_key: Vec<u8>,
     version: u64,

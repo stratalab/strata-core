@@ -488,10 +488,9 @@ fn materialization_preserves_range_scan_and_child_immutable_precedence() {
 }
 
 #[test]
-fn materializing_lone_inherited_layer_stays_below_gate_without_mutating_reads() {
-    // fork-cow.3: a lone inherited layer is a healthy COW fork below the proactive materialization gate,
-    // so it reports no InheritedLayerBacklog pressure even mid-materialization — but marking it
-    // Materializing must never change what reads see.
+fn materializing_an_inherited_layer_adds_no_pressure_and_never_changes_reads() {
+    // fork-cow.3: an inherited layer adds no storage pressure (#3913: chains stay lazy), even
+    // mid-materialization — and marking it Materializing must never change what reads see.
     let parent = branch_id(0x7d);
     let child = branch_id(0x7e);
     let mut child_state = materialization_read_state(parent, child);

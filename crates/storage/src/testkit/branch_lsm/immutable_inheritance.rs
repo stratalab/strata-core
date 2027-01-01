@@ -725,10 +725,18 @@ fn check_invalid_inherited_layers(
         ),
         vec![vec![table.clone()]],
     ))?;
+    // #3913: a chain may name a source twice (a re-created name inherits its
+    // earlier generation), but never twice at one fork version.
     let mut child_state = BranchLocalState::empty(child);
     expect_invalid_inherited_layer(child_state.attach_inherited_layers(vec![
         branch_inherited_layer(
-            child,
+            source,
+            CommitVersion::new(1),
+            InheritedLayerStatus::Active,
+            Vec::new(),
+        )?,
+        branch_inherited_layer(
+            source,
             CommitVersion::new(1),
             InheritedLayerStatus::Active,
             Vec::new(),

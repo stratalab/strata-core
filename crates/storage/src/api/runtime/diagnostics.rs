@@ -392,9 +392,6 @@ pub(super) const fn map_storage_pressure_reason(
         LifecycleStoragePressureReason::NonZeroLevelTableBacklog => {
             DiagnosticsStoragePressureReason::NonZeroLevelTableBacklog
         }
-        LifecycleStoragePressureReason::InheritedLayerBacklog => {
-            DiagnosticsStoragePressureReason::InheritedLayerBacklog
-        }
         LifecycleStoragePressureReason::MaintenanceQueueBacklog => {
             DiagnosticsStoragePressureReason::MaintenanceQueueBacklog
         }
