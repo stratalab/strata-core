@@ -5983,8 +5983,9 @@ fn seed_a_hybrid_fork_source(backend: &'static DurableTestBackend, branch: Branc
 
 /// Grows a chain of copy-on-write forks from `root` to the depth limit, each
 /// fork owning one flushed table, then commits and flushes `key` on the
-/// deepest, which it returns: a fork of it would pass the limit, so it copies,
-/// and flushes nothing first.
+/// deepest, which it returns: a fork of it would pass the limit, so it
+/// materializes the deepest's deepest layer first (#3917), and flushes
+/// nothing.
 fn grow_a_chain_to_the_depth_limit(
     backend: &'static DurableTestBackend,
     root: BranchId,
@@ -6040,18 +6041,22 @@ fn grow_a_chain_to_the_depth_limit(
     source
 }
 
-/// #3823: an eager fork whose chunk a sweep stage is deleting keeps its rows
-/// in memory instead, as it does for any chunk it cannot write (#3795), so
-/// the fork still succeeds and its child never names the deleted chunk. A fork
-/// flushes its source (#3475), so the fork that copies is a fork of a source
-/// whose chain is at the depth limit.
+/// #3823, #3917: a retried fork must not take a materialization output a
+/// sweep stage is deleting. A fork past the depth limit materializes its
+/// source's deepest layer; a crash after that output's table write, before
+/// any manifest names it, leaves an orphan under the name the retry derives
+/// again, and the reopen's mark stages it for deletion off the lock. The fork
+/// waits the stage out: it refuses as busy (the storage API retries) and
+/// names no child. Once the stage folds, the fork materializes afresh and its
+/// child reads the whole chain, before and after a reopen.
 #[test]
-fn test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk() {
+fn test_a_fork_whose_source_materialization_races_a_sweep_waits_it_out() {
     let backend: &'static DurableTestBackend =
         crate::testkit::leak_static(DurableTestBackend::new());
     let branch = branch_id(0x7c);
     let child = branch_id(0x7d);
-    let source = grow_a_chain_to_the_depth_limit(backend, branch, b"eager-row", b"eager");
+    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
+    let source = grow_a_chain_to_the_depth_limit(backend, branch, b"deep-row", b"deep");
     let fork =
         |runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>| {
             let fork_version = runtime.visible_version();
@@ -6064,16 +6069,10 @@ fn test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk()
                 None,
             )
         };
-    let child_row = physical_key(child, b"eager-row");
-
-    let chunk = match orphan_the_tables_of_a_crashed_fork(backend, branch, &fork, &|name| {
-        name.as_str().starts_with("tables/") && !name.as_str().ends_with("manifest")
-    })
-    .as_slice()
-    {
-        [chunk] => chunk.clone(),
-        chunks => panic!("an eager fork of a few rows writes one chunk: {chunks:?}"),
-    };
+    let orphans = orphan_the_tables_of_a_crashed_fork(backend, branch, &fork, &|name| {
+        name.as_str().contains("fork-materialization")
+    });
+    assert!(!orphans.is_empty(), "the fork materialized its source");
 
     let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
     mark_table_objects(&mut runtime, branch);
@@ -6085,106 +6084,51 @@ fn test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk()
         DurableBackgroundMaintenanceStep::SweepStage(inputs) => *inputs,
         _ => panic!("expected a sweep stage step"),
     };
+    let staged = runtime.sweep_staged_table_outputs().snapshot();
     assert!(
-        runtime
-            .sweep_staged_table_outputs()
-            .snapshot()
-            .contains(&chunk),
-        "the held stage is deleting the orphaned chunk",
+        orphans.iter().all(|orphan| staged.contains(orphan)),
+        "the held stage is deleting the orphaned outputs",
     );
 
-    let outcome = fork(&mut runtime).expect("the eager fork falls back to memory");
-    assert_eq!(outcome.inherited_layer_count(), 0, "the eager fork");
-    let child_manifest =
-        ObjectLayout::branch_table_manifest(&child.to_string()).expect("manifest layout");
+    let error = fork(&mut runtime).expect_err("the fork waits the stage out");
     assert!(
-        backend.object_metadata(&child_manifest).is_err(),
-        "the child keeps its rows in memory: it publishes no manifest naming the chunk",
+        matches!(
+            error,
+            LifecycleError::BranchBusyOffLock { branch_id, reason }
+                if branch_id == source && reason == crate::lifecycle::BRANCH_SWEEP_DELETING_OUTPUT
+        ),
+        "{error:?}"
+    );
+    assert!(
+        runtime.branch_catalog().lookup(child).is_err(),
+        "a refused fork names no child"
     );
 
-    // The stage deletes the chunk and folds back; the child never named it.
     let swept = runtime
         .finish_quarantine_sweep(held_stage.stage())
         .expect("finish held sweep");
     runtime.forget_swept_table_objects(&swept);
-    assert!(backend.object_metadata(&chunk).is_err());
+    assert!(orphans
+        .iter()
+        .all(|orphan| backend.object_metadata(orphan).is_err()));
+    let outcome = fork(&mut runtime).expect("the retried fork");
+    assert_eq!(
+        outcome.inherited_layer_count(),
+        limit,
+        "a chain at the limit"
+    );
     for reopen in [false, true] {
         if reopen {
             drop(runtime);
             runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
         }
-        let row = runtime
-            .read_latest_point_or_tombstone_for_branch(child, &child_row)
-            .expect("child read")
-            .expect("the child serves its row");
-        assert_eq!(row.row().value(), b"eager");
-    }
-}
-
-/// A volatile eager copy (its chunk could not be written, #3795) holds tables
-/// the catalog does not record, so no manifest of its branch can publish until
-/// a reopen rebuilds the copy. A fork of that child once it holds a row of its
-/// own copies it, as it did before forks flushed their source (#3475): a chain
-/// naming a table the catalog does not record is not durable, so the fork
-/// references none of the source's tables, and its source need not flush.
-#[test]
-fn test_a_fork_of_a_volatile_copy_with_rows_of_its_own_copies_it() {
-    let backend: &'static DurableTestBackend =
-        crate::testkit::leak_static(DurableTestBackend::new());
-    let branch = branch_id(0x5e);
-    let child = branch_id(0x5f);
-    let grandchild = branch_id(0xb5);
-    let source = grow_a_chain_to_the_depth_limit(backend, branch, b"eager-row", b"eager");
-    let fork =
-        |runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
-         source: BranchId,
-         destination: BranchId| {
-            let fork_version = runtime.visible_version();
-            runtime.fork_at_retained_version(
-                source,
-                destination,
-                CommitBranchGeneration::new(1).expect("generation"),
-                fork_version,
-                CommitVersion::ZERO,
-                None,
-            )
-        };
-    orphan_the_tables_of_a_crashed_fork(
-        backend,
-        branch,
-        &|runtime| fork(runtime, source, child),
-        &|name| name.as_str().starts_with("tables/") && !name.as_str().ends_with("manifest"),
-    );
-    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
-    mark_table_objects(&mut runtime, branch);
-    let held_stage = match runtime
-        .start_next_background_quarantine_sweep()
-        .expect("start sweep")
-        .expect("sweep step")
-    {
-        DurableBackgroundMaintenanceStep::SweepStage(inputs) => *inputs,
-        _ => panic!("expected a sweep stage step"),
-    };
-    fork(&mut runtime, source, child).expect("the eager fork keeps its copy in memory");
-    let swept = runtime
-        .finish_quarantine_sweep(held_stage.stage())
-        .expect("finish held sweep");
-    runtime.forget_swept_table_objects(&swept);
-    runtime
-        .execute_durable_commit(
-            durable_put_batch(child, b"own-row", b"own"),
-            generation_guard(),
-        )
-        .expect("a row of the child's own");
-
-    let outcome = fork(&mut runtime, child, grandchild).expect("the fork copies the volatile copy");
-    assert_eq!(outcome.inherited_layer_count(), 0, "the fork copies");
-    for (key, value) in [(&b"eager-row"[..], &b"eager"[..]), (b"own-row", b"own")] {
-        let row = runtime
-            .read_latest_point_or_tombstone_for_branch(grandchild, &physical_key(grandchild, key))
-            .expect("grandchild read")
-            .expect("the grandchild serves the row");
-        assert_eq!(row.row().value(), value);
+        for (key, value) in [(&b"root-row"[..], &b"r"[..]), (b"deep-row", b"deep")] {
+            let row = runtime
+                .read_latest_point_or_tombstone_for_branch(child, &physical_key(child, key))
+                .expect("child read")
+                .expect("the child reads the chain");
+            assert_eq!(row.row().value(), value, "reopen={reopen}");
+        }
     }
 }
 

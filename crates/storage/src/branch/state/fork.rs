@@ -203,11 +203,32 @@ impl BranchLocalState {
 
     /// #3913: whether `chain` (from [`Self::fork_chain_at`]) can attach to a
     /// fresh child of this branch: the chain-shape rules and the depth limit.
-    /// A chain that cannot is still copied, until materialization makes it fit
-    /// (#3917).
+    /// A product fork whose chain cannot materializes its source until it
+    /// does (#3917).
     pub(crate) fn fork_chain_attaches(&self, chain: &[BranchInheritedLayer]) -> bool {
         chain.len() <= self.config.max_inherited_layers()
             && validate_inherited_chain_shape(chain).is_ok()
+    }
+
+    /// #3917: the inherited layer a fork at `fork_version` materializes
+    /// before it can reference this branch's chain: the deepest one in the
+    /// chain (a `Materialized` layer is not: [`Self::fork_chain_at`] skips
+    /// it), while the chain does not fit a child (the depth limit or the
+    /// shape rules). `None` when it fits, when it is empty, or when no such
+    /// layer is left. Each materialization removes the layer, so a fork that
+    /// repeats this until `None` ends.
+    pub(crate) fn layer_to_materialize_for_fork(
+        &self,
+        fork_version: CommitVersion,
+    ) -> BranchRuntimeResult<Option<usize>> {
+        let chain = self.fork_chain_at(fork_version)?;
+        if chain.is_empty() || self.fork_chain_attaches(&chain) {
+            return Ok(None);
+        }
+        Ok(self
+            .inherited_layers
+            .iter()
+            .rposition(|layer| layer.status() != InheritedLayerStatus::Materialized))
     }
 
     fn validate_inherited_attach(
@@ -403,8 +424,80 @@ mod tests {
         );
     }
 
+    /// #3917: a fork materializes its source's deepest layer while the
+    /// source's chain does not fit a child: past the depth limit (here 2), or
+    /// against the shape rules (one source twice at one fork version). A chain
+    /// that fits, or an empty one, asks for nothing.
+    #[test]
+    fn a_fork_materializes_its_sources_deepest_layer_only_while_the_chain_does_not_fit() {
+        let layer = |byte: u8, version: u64| {
+            let layer_source = BranchId::from_bytes([byte; BranchId::BYTE_LEN]);
+            BranchInheritedLayer::new_unchecked_for_test(
+                InheritedLayerDescriptor::new(
+                    layer_source,
+                    CommitVersion::new(version),
+                    InheritedLayerStatus::Active,
+                    1,
+                ),
+                vec![vec![crate::branch::tests::branch_owned_table(
+                    layer_source,
+                    crate::branch::facts::BranchLevel::ZERO,
+                    &format!("fork-materialize-{byte}-{version}"),
+                    vec![crate::branch::tests::storage_row_with(
+                        layer_source,
+                        b"k".to_vec(),
+                        1,
+                        1,
+                        Timestamp::EPOCH,
+                        b"v".to_vec(),
+                    )],
+                )]],
+            )
+        };
+        let mut source = BranchLocalState::new(
+            BranchId::from_bytes([6; BranchId::BYTE_LEN]),
+            BranchRuntimeConfig::new(3, 2, 8).expect("a depth limit of 2"),
+        )
+        .expect("branch state");
+        let fork_version = CommitVersion::new(9);
+        assert_eq!(
+            source.layer_to_materialize_for_fork(fork_version),
+            Ok(None),
+            "an empty chain"
+        );
+        source.inherited_layers = vec![layer(7, 8), layer(8, 7)];
+        assert_eq!(
+            source.layer_to_materialize_for_fork(fork_version),
+            Ok(None),
+            "a chain at the limit fits"
+        );
+        source.inherited_layers = vec![layer(7, 8), layer(8, 7), layer(9, 6)];
+        assert_eq!(
+            source.layer_to_materialize_for_fork(fork_version),
+            Ok(Some(2)),
+            "past the limit: the deepest"
+        );
+        source.inherited_layers = vec![layer(7, 8), layer(7, 8)];
+        assert_eq!(
+            source.layer_to_materialize_for_fork(fork_version),
+            Ok(Some(1)),
+            "against the shape rules: the deepest"
+        );
+        // A `Materialized` layer is not in the chain: the deepest one that is.
+        let materialized = layer(9, 6)
+            .with_status(InheritedLayerStatus::Materialized)
+            .expect("a materialized layer");
+        source.inherited_layers = vec![layer(7, 8), layer(8, 7), layer(5, 5), materialized];
+        assert_eq!(
+            source.layer_to_materialize_for_fork(fork_version),
+            Ok(Some(2)),
+            "the deepest layer the chain holds"
+        );
+    }
+
     /// #3913: a chain attaches to a fork child only within the depth limit
-    /// and the shape rules; a fork whose chain does not is eager. A source may
+    /// and the shape rules; a product fork whose chain does not materializes
+    /// its source first (#3917). A source may
     /// repeat at different fork versions, never at one.
     #[test]
     fn a_fork_chain_attaches_only_within_the_depth_limit_and_the_shape_rules() {

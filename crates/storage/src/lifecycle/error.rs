@@ -21,6 +21,10 @@ pub(crate) const BRANCH_PUBLISH_IN_FLIGHT: &str =
 /// object the operation's flush would adopt.
 pub(crate) const BRANCH_SWEEP_DELETING_OUTPUT: &str =
     "a table-object sweep is deleting this branch's flush output";
+/// [`LifecycleError::BranchBusyOffLock`]: a background materialization of one
+/// of the branch's inherited layers is building off the runtime lock.
+pub(crate) const BRANCH_MATERIALIZATION_BUILDING: &str =
+    "a background materialization of this branch is building";
 
 #[non_exhaustive]
 #[derive(Clone, Debug)]

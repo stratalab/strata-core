@@ -150,6 +150,13 @@ A fork is eager when its chain cannot be used:
 - the chain breaks the shape rules (COW-009). This check is defensive: no known
   sequence of forks, deletes and materializations builds such a chain.
 
+Since #3917 a product fork never takes the last two: it materializes its
+source's deepest inherited layer until the chain fits (COW-009). Since #3475
+the source is flushed first, so the second does not arise either. Only a
+source holding a volatile copy still makes a fork eager. That is defensive: a
+volatile copy lived only in the session whose eager fork made it, so no #3917
+session holds one. #3918 removes the copy.
+
 Until #3913 a fork of a fork was eager too; it now references its source's
 chain (COW-009). Before #3795, an eager child's copy was a table that was not
 in the WAL, not in the durable catalog, and not in any manifest (today, only the
@@ -223,8 +230,9 @@ comes back with a durable design that every recovery path respects (R4).
   inherited-layer limits. B was later adopted on top of A, for a fork of a fork
   whose chain fits the depth limit and names only durable tables (#3915,
   #3913). Since #3475 a fork flushes its source first and references its
-  tables, so only a fork past the depth limit, or of a chain that breaks a
-  shape rule or names a volatile table, still copies.
+  tables, and since #3917 a fork past the depth limit or of a chain that
+  breaks a shape rule materializes its source until the chain fits, so only a
+  fork of a chain that names a volatile table still copies.
 - C: keep re-derivation and patch each gap: re-inherit the floor at recovery,
   and make the source's clear and prune respect eager dependents. The second
   part couples a source's retention to its children's fork points.

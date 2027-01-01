@@ -586,30 +586,46 @@ table it names is cataloged; the fork attaches the chain that check built. A sou
 unsealed rows at or below the fork version also needs the builder to write their table, or the
 fork is eager.
 
-A product fork first flushes its source (#3475): `flush_fork_source`
-(`lifecycle/durable/fork.rs`) seals every frozen table and the active one and publishes the
-source's manifest, and the cache runtime flushes the same way. The source then holds no
-unsealed rows, so the chain names only sealed, cataloged tables and the builder has nothing
-to write; a fork copies only past the depth limit, when the chain breaks a shape rule, or
-when it names a table that is not durably cataloged. The flush claims the source's publish
-slot and holds it until the fork returns. A background flush of the source building off the
-lock, a background publish holding its slot, or a sweep deleting the flush's output refuses
-the fork with `BranchBusyOffLock`, which the storage API waits out for up to five seconds
-(`retry_while_branch_busy_off_lock`); a flush or publish that fails otherwise, a rotation the
-storage budget refuses included, fails the fork before the catalog names a child. A source
-holding a table the catalog does not record (a volatile eager copy, #3795) is not flushed: no
-manifest of its branch can publish until a reopen rebuilds the copy, and a chain naming that
-table is not durable, so the fork copies and references none of the source's tables
-(`test_a_fork_of_a_volatile_copy_with_rows_of_its_own_copies_it`, lifecycle/tests/durable.rs).
+A product fork first prepares its source (#3475, #3917): `prepare_fork_source`
+(`lifecycle/durable/fork.rs`) seals every frozen table and the active one, then, while the
+source's chain does not fit a child (past the depth limit or against a shape rule,
+`layer_to_materialize_for_fork`), materializes the source's deepest inherited layer in the
+foreground, and publishes the source's manifest; the cache runtime flushes and materializes
+the same way, without the busy refusal below. The source then holds no unsealed rows and a chain that fits, so the chain
+names only sealed, cataloged tables and the builder has nothing to write; a product fork
+copies only when the chain names a table that is not durably cataloged. The flush claims the
+source's publish slot and holds it until the fork returns. A background flush or
+materialization of the source building off the lock, a background publish holding its slot,
+or a sweep deleting the flush's or the materialization's output refuses the fork with
+`BranchBusyOffLock`, which the storage API waits out for up to five seconds
+(`retry_while_branch_busy_off_lock`); a flush, materialization or publish that fails
+otherwise, one the storage budget refuses included, fails the fork before the catalog names a
+child. Each materialization must leave the source fewer inherited layers, or the fork fails
+rather than loop (`require_fork_source_layer_materialized`; the chain itself may stay as
+long for one step, when the materialized rows become the source's first tables at or below the
+fork version). A materialization whose manifest publish failed (`CompletedManifestDebt`) has
+the fork publish the source's manifest again at once, before its catalog, and fail if that
+fails too: the catalog cannot see the debt of one that wrote no table. Each records the
+replaced layer's tables as reclaim debt and queues the table-object mark, as a `Materialize`
+task does. A queued `Materialize` whose layer a fork materialized is canceled when it starts
+(`materialization_bound_layer_is_gone` in `materialization_task_is_stale`). The fork's
+outputs are named apart from a task's (`fork-materialization-…`); an install that finds its
+layer gone recognizes another's replacement by its materialization source, not its name. A
+source holding a table the catalog does not record (a volatile eager copy, #3795) is neither
+flushed nor materialized: no manifest of its branch can publish until a reopen rebuilds the
+copy, and a chain naming that table is not durable, so the fork copies and references none of
+the source's tables. This is defensive: only an eager fork made a volatile copy, and it lived
+only in the session that made it (a rebuild appends to the memtable), so no #3917 session holds
+one. #3918 removes the copy.
 
 Chains stay lazy. Maintenance never materializes a child's inherited layers on its own: no
 pressure, score or resubmit queues a materialization, and only an explicit `Materialize` task
-runs one. What bounds read amplification is the depth limit, `DEFAULT_MAX_INHERITED_LAYERS`
+runs one. A fork materializes its source's deepest layers, in the foreground and without a
+task, only while the source's chain does not fit a child (#3917). What bounds read amplification is the depth limit, `DEFAULT_MAX_INHERITED_LAYERS`
 (15; the retired pressure blocked writes from 16 layers on): attach
 (`validate_inherited_attach`) and manifest recovery (`validate_against_config`) refuse a longer
-chain. A fork whose chain would exceed it is eager on the product path
-(`fork_at_retained_version_with_unsealed_builder`); the lifecycle `fork_current`, which only
-tests reach, refuses it instead. The limit can only go up: a database holding a chain longer
+chain. A product fork whose chain would exceed it materializes its source first (above);
+the lifecycle `fork_current`, which only tests reach, refuses it instead. The limit can only go up: a database holding a chain longer
 than the limit fails its open, since recovery's refusal propagates. Lazy chains cost space:
 every ancestor's shared tables stay pinned, and the shared-table gate keeps refusing their
 prune until a materialization runs (#3492).
@@ -623,8 +639,17 @@ source guard `automatic_maintenance_never_enqueues_a_materialization`
 (`tests/lifecycle_source_guard.rs`) enforces that no lifecycle source enqueues one. Tests:
 `a_fork_chain_refuses_an_unavailable_layer_and_skips_a_materialized_one` and
 `a_fork_chain_attaches_only_within_the_depth_limit_and_the_shape_rules` (`branch/state/fork.rs`),
-`test_a_rebuilt_fork_child_takes_its_sources_floor` (a fork past the depth limit,
-`api/tests/maintenance.rs`),
+`a_fork_materializes_its_sources_deepest_layer_only_while_the_chain_does_not_fit`
+(`branch/state/fork.rs`), `test_a_fork_past_the_depth_limit_materializes_its_sources_deepest_layer`
+and its cache twin, `test_a_fork_past_the_depth_limit_over_the_artifact_budget_fails_cleanly`
+and `test_a_fork_past_the_depth_limit_waits_out_its_sources_materialization`
+(`api/tests/maintenance.rs`), `test_a_fork_pays_its_sources_materialization_manifest_debt_before_its_catalog`
+and `test_a_fork_requires_its_sources_materialization_to_retire_a_layer`
+(`lifecycle/tests/fork_flush.rs`), with `test_a_fork_refuses_while_its_sources_materialization_builds_off_the_lock`,
+`test_a_queued_materialization_of_a_layer_a_fork_materialized_is_canceled` and
+`test_a_fork_that_materializes_its_source_queues_the_reclaim` there,
+`an_active_materialization_of_the_branch_holds_its_forks_materialization` and
+`materialization_bound_layer_is_gone_truth_table` (`lifecycle/tests/maintenance.rs`),
 `no_chain_a_fork_allows_reports_materialization_pressure`,
 `a_fork_past_the_depth_limit_does_not_attach`,
 `inherited_layers_stay_lazy_across_maintenance_rounds`
@@ -848,7 +873,7 @@ The floor is durable only inside the manifest's retained-history extension, whic
 only with `CompleteSince` coverage (`build_manifest_with_sequence`,
 `lifecycle/table_manifest.rs`); a child that took the floor alone lost it at the next reopen
 and answered reads of pruned versions (#3794). A copy-on-write child publishes its manifest at
-the fork, where a failed publish fails the fork (#3475), and so does an eagerly copied child (#3795): its copied rows are written as durable
+the fork, where a failed publish fails the fork (#3475), and so does an eagerly copied child (#3795; since #3917 a product fork copies only over a volatile source, which is defensive, and #3918 removes the copy): its copied rows are written as durable
 tables at the fork (`durable_eager_fork_child`), so the manifest can name them and carries the
 floor. An eager fork whose tables could not be written keeps its rows in memory, publishes no
 manifest, and is rebuilt from its source as before; so are children forked before #3795 (#3822).
@@ -920,19 +945,20 @@ which runs that same `resolve_read_bound`, called from `read_rows` in
 `a_fork_child_names_its_first_commit_only_from_a_timeline_that_covers_its_birth`
 (`api/tests/branch.rs`), `test_fork_child_inherited_floor_persists_across_reopen`
 (`api/tests/maintenance.rs`, a real prune, then a current and a historical copy-on-write fork
-and a durable eager fork past the depth limit, after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_with_its_coverage`
+and a fork past the depth limit, whose source materializes first, after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_with_its_coverage`
 (`branch/state/fork.rs`), and `opt_in_retention_prunes_old_versions_end_to_end`
 (`tests/version_retention.rs`, through a real pruning compaction),
 `test_a_pruning_compaction_below_the_live_floor_keeps_the_floor` and its direction control
 `test_a_pruning_compaction_at_or_above_the_live_floor_raises_the_floor`
 (`branch/tests/row_pruning.rs`), and
 `test_a_foreground_prune_below_the_live_floor_keeps_reads_below_it_refused`
-(`api/tests/maintenance.rs`, #3801), and `test_a_rebuilt_fork_child_takes_its_sources_floor`
-(a volatile child forked past the depth limit and its volatile grandchild, through three
-crashes) with its direction controls
+(`api/tests/maintenance.rs`, #3801), and the rebuild's direction controls
 `test_a_durable_fork_child_keeps_versions_its_source_prunes_later` and
-`test_a_durable_fork_child_that_pruned_keeps_its_own_floor` (`api/tests/maintenance.rs`), and
-`rebuilt_child_takes_source_history_truth_table` (`lifecycle/durable/bootstrap.rs`, #3822).
+`test_a_durable_fork_child_that_pruned_keeps_its_own_floor` (`api/tests/maintenance.rs`, a
+layer-less child whose every layer was materialized), and
+`rebuilt_child_takes_source_history_truth_table` (`lifecycle/durable/bootstrap.rs`, #3822; the
+volatile child it takes the floor for is one no #3917 session can make, so only the truth
+table pins that leg).
 
 ### MVCC-010: Paginated reads seek from version-independent key positions and re-seek past tombstones
 
@@ -2369,9 +2395,14 @@ owned table decodes a data block at most once. One probe per row decoded a block
 open for a 90k-row eager child (#3906).
 
 **Audit**: `require_no_recovery_dependent_children` (branch catalog) called from the
-durable delete only; `test_deleting_the_source_of_an_eager_fork_child_refuses`,
-`branch_delete_of_layered_fork_source_stays_allowed`,
-`fork_parent_deletion_cannot_brick_recovery` (api tests) pin all three directions;
+durable delete only; `branch_delete_of_layered_fork_source_stays_allowed`,
+`fork_parent_deletion_cannot_brick_recovery` (api tests) and
+`durable_delete_of_the_source_of_a_fork_past_the_depth_limit_proceeds` (engine tests) pin the
+allowed directions, and `test_deleting_the_source_of_a_fully_materialized_fork_child_refuses`
+(api tests) the refusal, with `dependent_children_map_to_branch_has_children` (engine
+`persistence/adapter.rs`) its engine code. Since #3917 no fork copies, so a layer-less child is
+one whose every layer an explicit `Materialize` retired, or one a database written before
+#3917 holds; #3918 retires the refusal;
 the required child manifest publish (`publish_fork_child_table_manifest`, undone by
 `undo_failed_fork` in `lifecycle/durable/fork.rs`) and `forget_confirmed_manifest` (the
 fork's stale-manifest removal, which runs only once the fork validates in memory) implement
@@ -2392,7 +2423,8 @@ tests `test_a_fork_whose_child_manifest_lands_but_fails_leaves_no_manifest_behin
 the durable fork (`fork_at_retained_version`, `lifecycle/durable/fork.rs`);
 `cow_fork_over_a_volatile_source_keeps_inheritance_across_reopen` and
 `refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest` (api tests)
-pin the two failure legs, the layered-delete test above pins the durable-COW keep
+pin the two failure legs (since #3475 the first test's middle branch is copy-on-write, so it
+no longer reaches the volatile leg, which no #3917 session can; #3918 removes it), the layered-delete test above pins the durable-COW keep
 direction. Rebuild idempotence: the elision loop in `rebuild_fork_snapshot_rows`
 (`lifecycle/durable/bootstrap.rs`) over `contains_internal_keys`
 (`branch/state.rs`), whose owned-table leg is `try_contains_exact_keys`
@@ -2403,16 +2435,15 @@ direction. Rebuild idempotence: the elision loop in `rebuild_fork_snapshot_rows`
 (branch/tests/flush_install.rs) pin the probe truth tables,
 `test_batched_exact_lookup_agrees_with_point_lookup_and_reads_each_block_once`
 (table/tests/reader.rs) pins the reader leg, eager and lazy, against the eager reader's
-`try_get_exact`, and the lazy reader's one read per block, and `test_reopening_an_eager_fork_child_does_not_decode_a_block_per_row`
-(api/tests/branch.rs, `perf-trace`) pins the cost at the call site. Origin: #2820; durability gate: #2855 (DST seeds 183,
+`try_get_exact`, and the lazy reader's one read per block, and
+`test_reopening_a_layer_less_fork_child_does_not_decode_a_block_per_row` (api/tests/branch.rs,
+`perf-trace`, a child whose every layer was materialized) pins the cost at the call site. Origin: #2820; durability gate: #2855 (DST seeds 183,
 134); rebuild idempotence: #2859 family A (DST seed 794 canonical, 29 deep-shape
 seeds incl. 116/22). The pruning rule (#3822): verify both pruning gate sites call
 `fork_children_copies_are_durable`, that it checks every fork child of the source, not only
 layer-less ones, and that its durability test is the confirmed frontier (`is_durable_base`),
 not catalog membership (`object_for_identity`), which a flush records before its manifest
-lands. `test_a_source_does_not_prune_rows_a_volatile_fork_copy_needs` (api/tests/branch.rs)
-pins it end to end through a crash, with a durable eager child and a flushed copy as the
-controls; `test_background_prune_defers_when_a_volatile_fork_copy_appears_mid_window` and
+lands. `test_background_prune_defers_when_a_volatile_fork_copy_appears_mid_window` and
 `test_a_source_prunes_only_once_its_fork_copy_manifest_lands` (lifecycle/tests/durable.rs)
 pin the publish re-check and the confirmed-frontier test;
 `a_fork_child_copy_is_volatile_until_every_table_holding_it_is_durable`
@@ -2763,11 +2794,14 @@ that lock and keeps them until it folds back, so a name that is not staged canno
 staged, or deleted, before the child holds it. That rests on one ordering: the fold-back
 releases the stage's names in the same lock hold as `forget_swept_table_objects`, so no
 fork can pass the check between them. The refusal is a transient state rather than the
-deferred race, because a fork is a foreground call, and it leaves nothing on disk. The
-fork's source flush refuses with `BranchBusyOffLock`, which the storage API waits out
-(#3475); the hybrid fork refuses with `BranchNotWritable`, and the caller's retry after the
-fold-back publishes fresh bytes. An eager fork keeps its rows in memory instead, as it does
-for any chunk it cannot write (#3795).
+deferred race, because a fork is a foreground call. The fork's source flush and source
+materialization refuse with `BranchBusyOffLock`, which the storage API waits out (#3475,
+#3917; `fork_source_busy_while_swept`); an earlier step of the same fork (a flush, a layer
+materialized) may already have published, and stays, which no read can tell apart. The hybrid
+fork refuses with `BranchNotWritable`, and leaves nothing on disk; the caller's retry after the
+fold-back publishes fresh bytes. An eager fork keeps its rows in memory instead, as it does for
+any chunk it cannot write (#3795); since #3917 a product fork is eager only over a volatile
+source, which is defensive.
 
 **Audit**: Flush — `adopted_output_swept` (`lifecycle/flush.rs`) guards the reader-open,
 warm, and row-verify arms of both prepare paths, and `publish_or_load_existing` returns
@@ -2812,11 +2846,14 @@ the dedupe direction `durable_compaction_output_identities_are_retry_stable`. Fo
 `require_fork_table_not_swept` (`lifecycle/durable/bootstrap.rs`) runs before every fork
 table build and publish in `build_and_publish_fork_table`, and `verify_output_objects_not_swept`
 before the source flush's install in `flush_fork_source_frozen`
-(`lifecycle/durable/fork.rs`); the fold-back ordering is the
+(`lifecycle/durable/fork.rs`), and the source materialization's install check
+(`verify_rewrite_outputs_not_swept`, `lifecycle/rewrite_publication.rs`) behind
+`materialize_fork_source_to_fit`, both mapped to busy by `fork_source_busy_while_swept`; the
+fold-back ordering is the
 `finish_quarantine_sweep` then `forget_swept_table_objects` pair in
 `api/runtime/maintenance.rs` and `lifecycle/durable/maintenance.rs`. Tests:
 `test_a_retried_fork_waits_out_a_sweep_deleting_its_source_flush_output` and
-`test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`.
+`test_a_fork_whose_source_materialization_races_a_sweep_waits_it_out`.
 
 **The fresh-output pin is an ORDERING (#3720).** Builds reserve an output name before
 publishing its bytes, but off the runtime lock — concurrently with a mark. The pin holds
@@ -3148,7 +3185,7 @@ can land under it, or the persist over it.
   are exempt from the #2830 fence. While the slot is held, the fork refuses as a
   transient state (`BranchNotWritable`).
 - A fork also claims its source's slot before it flushes the source, and holds it until it
-  returns (`flush_fork_source`, #3475), so no background publish of the source lands between
+  returns (`prepare_fork_source`, #3475), so no background publish of the source lands between
   the source's manifest and the child's. A held source slot refuses the fork with
   `BranchBusyOffLock`, which the storage API waits out.
 - A delete holds the slot for its manifest removal (#3834). A source delete no longer
@@ -3160,8 +3197,10 @@ can land under it, or the persist over it.
 - Exceptions:
   - The open's removal of dead manifests (`remove_dead_table_manifests`) is exclusive by
     construction: the open builds a fresh slot set before any worker exists.
-  - The testkit-only rewrite hooks (`compact_branch_tables`, `materialize_inherited_layer`)
-    publish without it.
+  - The testkit-only rewrite hook `compact_branch_tables` publishes without it.
+  - `materialize_inherited_layer` publishes without claiming it: its production caller, the
+    fork's `materialize_fork_source_to_fit` (#3917), already holds the source's slot
+    (`prepare_fork_source`), and its other callers are test hooks.
 
 Audit every `try_acquire_branch_publish_guard` call site
 (`lifecycle/durable/maintenance.rs`, `lifecycle/durable/close.rs`,
@@ -3605,7 +3644,7 @@ each, find one of these:
 Tests: `background_build_sweep_race_defers_instead_of_recording_failure`,
 `adopted_flush_output_vanishing_mid_build_is_a_sweep_race_not_a_failure`,
 `test_a_retried_fork_waits_out_a_sweep_deleting_its_source_flush_output` and
-`test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`. The simulator's
+`test_a_fork_whose_source_materialization_races_a_sweep_waits_it_out`. The simulator's
 held-sweep grammar checks it across trajectories (`held_sweeps_reach_a_fork_into_a_staged_id`).
 
 ### NAME-003: One function creates or adopts a table object name
@@ -3691,9 +3730,11 @@ DUR-019 states the slot rule for the table manifest (#3836) and lists its except
 - **Production, exclusive by construction:** the open's dead-manifest removal runs before any
   of its runtime's workers exists, and neither a clean close nor a drop leaves a worker of an
   earlier runtime running (DUR-022).
-- **Not production:** the testkit-only rewrite hooks (`compact_branch_tables`,
-  `materialize_inherited_layer`). The slot-holding test seam holds the slot; it is DUR-019's
-  exception to the lock-hold rule, not to this one.
+- **Not production:** the testkit-only rewrite hook `compact_branch_tables`. The
+  slot-holding test seam holds the slot; it is DUR-019's exception to the lock-hold rule, not
+  to this one.
+- **Production, under the caller's slot:** `materialize_inherited_layer` claims no slot; its
+  production caller, the fork (#3917), holds the source's for the whole fork.
 
 The close drain's flush was the last production exception, exclusive only while the close's
 30 s slot wait lasted. It now claims the slot (#3848), and the close joins its workers first,

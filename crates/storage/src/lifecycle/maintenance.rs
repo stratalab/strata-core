@@ -1887,6 +1887,20 @@ impl LifecycleMaintenanceExecutor {
         })
     }
 
+    /// #3917: whether a materialization of one of `branch_id`'s inherited
+    /// layers is in flight. Seen from under the runtime lock, it is one
+    /// building off the lock, which installs over the layer it read; a fork
+    /// must not materialize that layer itself in the meantime.
+    pub(crate) fn has_active_materialization_for_branch(&self, branch_id: BranchId) -> bool {
+        self.active.iter().any(|task| {
+            task.kind() == MaintenanceTaskKind::Materialization
+                && matches!(
+                    task.scope(),
+                    MaintenanceTaskScope::InheritedLayer { branch_id: scoped, .. } if scoped == branch_id
+                )
+        })
+    }
+
     /// Whether a candidate Rewrite task would contend with any in-flight rewrite (same branch,
     /// equal or adjacent level). Dispatch uses this to hand concurrent workers non-conflicting
     /// levels; it is a waste-avoidance filter, not a correctness guard (publish-time candidate
@@ -2162,8 +2176,27 @@ pub(crate) fn materialization_binding_is_stale(
     deleted || matches!((bound, current), (Some(bound), Some(current)) if bound != current)
 }
 
+/// #3917: whether the layer a materialization was bound to (`bound`) is gone
+/// from `layers`. Within a session only a materialization's install removes a
+/// layer, so a bound layer that is in none of them was materialized: since
+/// #3917 a fork materializes its source's deepest layers, under any queued
+/// task. An unbound task is not judged, and the layer is looked up by what it
+/// is, not by index: removing a shallower layer shifts the deeper ones.
+pub(crate) fn materialization_bound_layer_is_gone(
+    bound: Option<BranchMaterializationHandle>,
+    layers: &[crate::branch::read::BranchInheritedLayer],
+) -> bool {
+    bound.is_some_and(|handle| {
+        !layers.iter().any(|layer| {
+            layer.source_branch_id() == handle.source_branch_id()
+                && layer.fork_version() == handle.fork_version()
+        })
+    })
+}
+
 /// #3934: [`materialization_binding_is_stale`] for a queued `task`, judged
-/// against the branch catalog now.
+/// against the branch catalog now; #3917: or the layer it was bound to is
+/// gone ([`materialization_bound_layer_is_gone`]).
 pub(crate) fn materialization_task_is_stale(
     branch_catalog: &super::LifecycleBranchCatalog,
     task: MaintenanceTask,
@@ -2179,7 +2212,12 @@ pub(crate) fn materialization_task_is_stale(
         current.map(super::LifecycleBranchDescriptor::generation),
         current
             .is_some_and(|descriptor| descriptor.status() == super::LifecycleBranchStatus::Deleted),
-    )
+    ) || branch_catalog.branch_state(branch_id).is_ok_and(|branch| {
+        materialization_bound_layer_is_gone(
+            task.materialization_handle(),
+            branch.inherited_layers(),
+        )
+    })
 }
 
 /// #3934: stamp a materialization request with its branch's generation now.
@@ -2210,7 +2248,10 @@ pub(crate) fn stale_materialization_canceled_outcome() -> MaintenanceOutcome {
         MaintenanceTaskKind::Materialization,
         MaintenanceOutcomeStatus::Canceled,
     )
-    .with_reason("materialization target branch was deleted or recreated after enqueue")
+    .with_reason(
+        "materialization target layer is gone: its branch was deleted or recreated, or the \
+         layer was materialized, after enqueue",
+    )
 }
 
 /// Default Rewrite-lane concurrency for the durable runtime — matches the default background

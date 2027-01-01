@@ -127,10 +127,11 @@ pub(crate) use compaction::{
     bind_materialization_task_for_enqueue, collect_storage_pressure,
     collect_storage_pressure_with_budget, compact_cache_branch,
     compact_cache_branch_to_fixed_point, compact_durable_branch,
-    compaction_request_from_maintenance_task, materialization_request_from_maintenance_task,
-    materialize_cache_branch, LifecycleCompactionDrainOutcome, LifecycleCompactionDrainRequest,
-    LifecycleCompactionOutcome, LifecycleCompactionRequest, LifecycleCompactionStatus,
-    LifecycleMaterializationOutcome, LifecycleMaterializationRequest,
+    compaction_request_from_maintenance_task, fork_source_materialization_request,
+    materialization_request_from_maintenance_task, materialize_cache_branch,
+    require_fork_source_layer_materialized, LifecycleCompactionDrainOutcome,
+    LifecycleCompactionDrainRequest, LifecycleCompactionOutcome, LifecycleCompactionRequest,
+    LifecycleCompactionStatus, LifecycleMaterializationOutcome, LifecycleMaterializationRequest,
     LifecycleMaterializationStatus, LifecycleStoragePressure, LifecycleStoragePressureReason,
     LifecycleStoragePressureSeverity, LifecycleTableRewriteDurability,
     LEVEL_ZERO_BLOCKING_COMPACTION_THRESHOLD,
@@ -169,8 +170,8 @@ pub(crate) use durable::{SweepStageInputs, SweepStaged};
     reason = "lifecycle scaffold exports define the local surface for later slices"
 )]
 pub(crate) use error::{
-    LifecycleError, LifecycleLowerLayer, BRANCH_FLUSH_BUILDING, BRANCH_PUBLISH_IN_FLIGHT,
-    BRANCH_SWEEP_DELETING_OUTPUT,
+    LifecycleError, LifecycleLowerLayer, BRANCH_FLUSH_BUILDING, BRANCH_MATERIALIZATION_BUILDING,
+    BRANCH_PUBLISH_IN_FLIGHT, BRANCH_SWEEP_DELETING_OUTPUT,
 };
 #[allow(
     unused_imports,

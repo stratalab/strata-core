@@ -1531,8 +1531,8 @@ struct LifecycleTableRefDedupKey {
 /// #2527/#2855/#3913: the source's fork chain at `fork_version`
 /// ([`BranchLocalState::fork_chain_at`]) when it qualifies for the
 /// copy-on-write fork, `None` when it does not. It qualifies when it holds at
-/// least one table, fits a child (the depth limit and chain-shape rules; one
-/// that does not is copied until materialization makes it fit, #3917), and
+/// least one table, fits a child (the depth limit and chain-shape rules; a
+/// product fork materializes its source until it does, #3917), and
 /// every table in it is durably cataloged. The durability premise is #2855's: a
 /// COW layer over a VOLATILE table (an eager fork child's materialized table;
 /// before #3903, a checkpoint-recovered base) guarantees the child's fork-time

@@ -6,8 +6,8 @@ const DEFAULT_MAX_LEVEL_COUNT: usize = 8;
 // #3913: how deep a fork's chain of inherited layers may grow. A read walks
 // every layer, so this bounds read amplification. Storage pressure never
 // materializes a child's layers (chains stay lazy), so no per-child copy keeps
-// a chain short. A fork whose chain would exceed the limit copies instead;
-// #3917 replaces that copy with materializing the source.
+// a chain short. A fork whose chain would exceed the limit materializes its
+// source's deepest layers first (#3917).
 const DEFAULT_MAX_INHERITED_LAYERS: usize = 15;
 const DEFAULT_MAX_FROZEN_TABLES: usize = 32;
 const DEFAULT_ACTIVE_ROTATION_BYTES: usize = 64 * 1024 * 1024;

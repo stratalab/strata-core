@@ -1918,6 +1918,53 @@ pub(crate) fn materialization_request_from_maintenance_task(
     }
 }
 
+/// #3917: the request a fork issues to materialize `layer_index` of its
+/// source `branch`, bound to the layer it names now. Its outputs are named
+/// apart from a `Materialize` task's for the same layer, so neither's crashed
+/// attempt leaves an orphan under a name the other derives. An install that
+/// finds its layer gone recognizes the other's replacement tables by their
+/// materialization source, not by name.
+pub(crate) fn fork_source_materialization_request(
+    branch: &BranchLocalState,
+    layer_index: usize,
+) -> Result<LifecycleMaterializationRequest, LifecycleError> {
+    let layer = branch.inherited_layers().get(layer_index).ok_or(
+        LifecycleError::MaintenanceTaskFailed {
+            reason: "a fork's source materialization names no layer",
+        },
+    )?;
+    let handle = BranchMaterializationHandle::new(
+        branch.branch_id(),
+        layer.source_branch_id(),
+        layer.fork_version(),
+        layer_index,
+    );
+    let prefix = format!(
+        "fork-materialization-{}-source-{}-fork-{}",
+        branch_component(branch.branch_id()),
+        branch_component(handle.source_branch_id()),
+        handle.fork_version().as_u64()
+    );
+    LifecycleMaterializationRequest::from_handle(handle, prefix)
+}
+
+/// #3917: a fork's source materialization must retire the layer it named:
+/// the source's inherited layers must be fewer after it. One that left them
+/// as many (a no-op over a `Materialized` layer, a layer it found gone) would
+/// have the fork repeat it without end, so the fork fails instead.
+pub(crate) fn require_fork_source_layer_materialized(
+    layers_before: usize,
+    layers_after: usize,
+) -> Result<(), LifecycleError> {
+    if layers_after < layers_before {
+        Ok(())
+    } else {
+        Err(LifecycleError::MaintenanceTaskFailed {
+            reason: "a fork's source materialization left its layer",
+        })
+    }
+}
+
 pub(crate) fn bind_materialization_task_for_enqueue(
     branch: &mut BranchLocalState,
     request: MaintenanceTaskRequest,

@@ -7,13 +7,14 @@ use super::{
         collect_storage_pressure_with_budget, compact_cache_branch_to_fixed_point_with_policy,
         compact_cache_branch_with_budget, compaction_score_key_for_task,
         current_compaction_request_from_maintenance_task_with_budget,
-        defer_compaction_for_resource_policy, install_prepared_cache_compaction,
-        install_prepared_cache_materialization, materialization_request_from_maintenance_task,
-        materialize_cache_branch, prepare_cache_compaction_with_budget,
-        record_lifecycle_compaction_outcome,
+        defer_compaction_for_resource_policy, fork_source_materialization_request,
+        install_prepared_cache_compaction, install_prepared_cache_materialization,
+        materialization_request_from_maintenance_task, materialize_cache_branch,
+        prepare_cache_compaction_with_budget, record_lifecycle_compaction_outcome,
         record_lifecycle_table_rewrite_post_operation_score_with_budget,
-        stale_compaction_maintenance_outcome, table_rewrite_outcome_allows_chain_resubmit,
-        table_rewrite_outcome_was_flush_preempted, table_rewrite_score_key_for_branch_with_budget,
+        require_fork_source_layer_materialized, stale_compaction_maintenance_outcome,
+        table_rewrite_outcome_allows_chain_resubmit, table_rewrite_outcome_was_flush_preempted,
+        table_rewrite_score_key_for_branch_with_budget,
         table_rewrite_score_key_for_task_with_budget,
         table_rewrite_task_request_for_branch_with_budget, CacheMaterializationBegin,
         CacheMaterializationBuild, LifecycleCompactionScoreKey, LifecycleTableRewriteScoreKey,
@@ -869,12 +870,13 @@ impl<S> LifecycleCacheRuntime<S> {
         fork_version: CommitVersion,
         retained_floor: CommitVersion,
         created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<LifecycleBranchForkOutcome> {
+    ) -> Result<LifecycleBranchForkOutcome, LifecycleError> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
         self.branch_catalog
             .require_destination_available(destination, destination_generation)?;
         self.flush_fork_source(source)?;
+        self.materialize_fork_source_to_fit(source, fork_version)?;
         let outcome = self.branch_catalog.fork_at_retained_version(
             source,
             destination,
@@ -930,6 +932,45 @@ impl<S> LifecycleCacheRuntime<S> {
         if self.branch_catalog.branch_state(source)?.active_row_count() > 0 {
             self.rotate_active_for_flush(source)?;
             self.flush_fork_source_frozen(source)?;
+        }
+        Ok(())
+    }
+
+    /// #3917: materialize `source`'s deepest inherited layer, one at a time,
+    /// until its chain at `fork_version` fits a child, as the durable fork
+    /// does: the fork then references the shorter chain instead of copying
+    /// it. Cache mode has no busy refusal: a background materialization of
+    /// the same layer, building off the lock, finds its layer gone at install
+    /// and recognizes these tables by their materialization source, and a
+    /// queued one is canceled at start (`materialization_task_is_stale`).
+    fn materialize_fork_source_to_fit(
+        &mut self,
+        source: BranchId,
+        fork_version: CommitVersion,
+    ) -> Result<(), LifecycleError> {
+        while let Some(layer_index) = self
+            .branch_catalog
+            .branch_state(source)?
+            .layer_to_materialize_for_fork(fork_version)
+            .map_err(branch_error)?
+        {
+            let layers = self
+                .branch_catalog
+                .branch_state(source)?
+                .inherited_layers()
+                .len();
+            let request = fork_source_materialization_request(
+                self.branch_catalog.branch_state(source)?,
+                layer_index,
+            )?;
+            self.materialize_inherited_layer(&request)?;
+            require_fork_source_layer_materialized(
+                layers,
+                self.branch_catalog
+                    .branch_state(source)?
+                    .inherited_layers()
+                    .len(),
+            )?;
         }
         Ok(())
     }
@@ -1045,14 +1086,10 @@ impl<S> LifecycleCacheRuntime<S> {
         outcome
     }
 
-    #[allow(
-        dead_code,
-        reason = "runtime hook is consumed by concrete maintenance modules"
-    )]
     pub(crate) fn materialize_inherited_layer(
         &mut self,
         request: &LifecycleMaterializationRequest,
-    ) -> LifecycleResult<LifecycleMaterializationOutcome> {
+    ) -> Result<LifecycleMaterializationOutcome, LifecycleError> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let branch_id = request.child_branch_id();
         let generation = self.branch_catalog.lookup(branch_id)?.generation();

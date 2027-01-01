@@ -1849,6 +1849,63 @@ fn rewrite_conflict_is_same_branch_adjacent_level() {
     );
 }
 
+/// #3917: a fork waits out a materialization in flight on one of its
+/// source's layers. A flush of the source, or another branch's
+/// materialization, does not hold it.
+#[test]
+fn an_active_materialization_of_the_branch_holds_its_forks_materialization() {
+    let open = open_state();
+    let branch = branch_id(0x64);
+    let other = branch_id(0x65);
+    for (case, request, holds_branch, holds_other) in [
+        (
+            "a materialization of the branch",
+            MaintenanceTaskRequest::materialization_layer(branch, 3),
+            true,
+            false,
+        ),
+        (
+            "another branch's materialization",
+            MaintenanceTaskRequest::materialization_layer(other, 0),
+            false,
+            true,
+        ),
+        (
+            "a flush of the branch",
+            MaintenanceTaskRequest::flush(branch),
+            false,
+            false,
+        ),
+        (
+            "other work on every branch",
+            MaintenanceTaskRequest::health_collection(),
+            false,
+            false,
+        ),
+    ] {
+        let mut executor = LifecycleMaintenanceExecutor::new(8).expect("executor");
+        executor.enqueue(open, request).expect("enqueue");
+        assert!(
+            !executor.has_active_materialization_for_branch(branch),
+            "{case}: a queued task is not in flight"
+        );
+        executor
+            .start_next_matching(open, |_| true)
+            .expect("start ok")
+            .expect("the task starts");
+        assert_eq!(
+            executor.has_active_materialization_for_branch(branch),
+            holds_branch,
+            "{case}"
+        );
+        assert_eq!(
+            executor.has_active_materialization_for_branch(other),
+            holds_other,
+            "{case}"
+        );
+    }
+}
+
 /// #3475: a fork waits out a flush in flight on its source, one scoped to the
 /// source or to every branch. Other work, on the source or on every branch,
 /// does not hold it, and neither does another branch's flush.
@@ -2079,6 +2136,57 @@ fn materialization_binding_staleness_truth_table() {
             "bound={bound:?} current={current:?} deleted={deleted}"
         );
     }
+}
+
+/// #3917: a task's bound layer is gone when no layer of its branch is the
+/// one it was bound to, by source and fork version: not by index, which an
+/// earlier materialization of a shallower layer shifts. An unbound task is
+/// never judged gone.
+#[test]
+fn materialization_bound_layer_is_gone_truth_table() {
+    use crate::branch::facts::{InheritedLayerDescriptor, InheritedLayerStatus};
+    use crate::branch::read::BranchInheritedLayer;
+    use crate::branch::state::materialization::BranchMaterializationHandle;
+    use crate::lifecycle::maintenance::materialization_bound_layer_is_gone;
+    let child = branch_id(0x70);
+    let layer = |byte: u8, version: u64| {
+        BranchInheritedLayer::new_unchecked_for_test(
+            InheritedLayerDescriptor::new(
+                branch_id(byte),
+                CommitVersion::new(version),
+                InheritedLayerStatus::Active,
+                0,
+            ),
+            Vec::new(),
+        )
+    };
+    let bound = |byte: u8, version: u64, index: usize| {
+        Some(BranchMaterializationHandle::new(
+            child,
+            branch_id(byte),
+            CommitVersion::new(version),
+            index,
+        ))
+    };
+    let layers = [layer(0x71, 5), layer(0x72, 3)];
+    for (case, handle, gone) in [
+        ("bound to a layer at its index", bound(0x72, 3, 1), false),
+        ("bound to a layer a shift moved", bound(0x72, 3, 2), false),
+        ("bound to a layer no longer held", bound(0x73, 2, 2), true),
+        ("same source, another fork version", bound(0x72, 4, 1), true),
+        ("same fork version, another source", bound(0x73, 3, 1), true),
+        ("unbound", None, false),
+    ] {
+        assert_eq!(
+            materialization_bound_layer_is_gone(handle, &layers),
+            gone,
+            "{case}"
+        );
+    }
+    assert!(
+        materialization_bound_layer_is_gone(bound(0x71, 5, 0), &[]),
+        "a branch with no layers left"
+    );
 }
 
 /// #3934: the coalesce key itself. Two requests stamped with one generation

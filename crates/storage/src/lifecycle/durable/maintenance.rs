@@ -751,10 +751,6 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         outcome
     }
 
-    #[allow(
-        dead_code,
-        reason = "durable maintenance dispatch uses this concrete table rewrite hook"
-    )]
     pub(crate) fn materialize_inherited_layer(
         &mut self,
         request: &LifecycleMaterializationRequest,
@@ -4240,6 +4236,13 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
     /// (executor passthrough).
     pub(super) fn has_active_flush_for_branch(&self, branch_id: BranchId) -> bool {
         self.maintenance.has_active_flush_for_branch(branch_id)
+    }
+
+    /// #3917: whether a materialization of `branch_id` is building off the
+    /// runtime lock (executor passthrough).
+    pub(super) fn has_active_materialization_for_branch(&self, branch_id: BranchId) -> bool {
+        self.maintenance
+            .has_active_materialization_for_branch(branch_id)
     }
 
     /// Whether any low-tier maintenance (retention / pruning / quarantine / purge / repair /

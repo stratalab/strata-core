@@ -6,9 +6,12 @@
 //! has no recovery, so it deliberately keeps unrestricted deletes.
 //!
 //! Since #3475 a fork flushes its source and references the source's tables,
-//! so a fork is copied only past the depth limit of inherited layers. A
-//! copy-on-write child does not block the delete: its manifest keeps the
-//! source's tables. The copy, and this refusal with it, goes in #3918.
+//! and since #3917 a fork past the depth limit of inherited layers
+//! materializes its source's deepest layers instead of copying, so no engine
+//! fork makes a layer-less child. The refusal still binds one a database
+//! written before #3917 holds (the storage API's explicit `Materialize` also
+//! makes one; its test lives there). A copy-on-write child does not block the
+//! delete: its manifest keeps the source's tables. #3918 retires the refusal.
 //!
 //! That divergence is a design decision, not a defect. What was a defect is
 //! how the refusal reached the caller: `failed_precondition.engine.persistence`
@@ -24,8 +27,7 @@ use common::{branch, open_cache_database, open_durable_database, space};
 
 /// The storage layer's default depth limit of inherited layers
 /// (`DEFAULT_MAX_INHERITED_LAYERS`, storage `branch/config.rs`). A fork whose
-/// chain would pass it is copied. If the limit grows, the last fork below is
-/// copy-on-write, and the refusal test fails at its `expect_err`.
+/// chain would pass it materializes its source's deepest layer first.
 const DEPTH_LIMIT: usize = 15;
 
 fn put(database: &mut Database, name: &str, value: &[u8]) {
@@ -50,9 +52,9 @@ fn read(database: &mut Database, name: &str) -> Option<Vec<u8>> {
 
 /// Forks a chain `DEPTH_LIMIT` deep from "parent", each link writing a row
 /// (the next fork flushes it into a table of its own, one more layer), then
-/// forks "child" from its tip, past the limit, so "child" is a copy.
-/// Returns the tip: the source the copy depends on.
-fn seed_a_copied_fork_child(database: &mut Database) -> String {
+/// forks "child" from its tip, past the limit. Returns the tip: "child"'s
+/// source.
+fn seed_a_fork_past_the_depth_limit(database: &mut Database) -> String {
     database
         .branches()
         .expect("branch service")
@@ -113,44 +115,36 @@ fn seed_and_fork(database: &mut Database) {
         .expect("historical fork");
 }
 
+/// #3917: a fork past the depth limit is a chain over its materialized
+/// source, not a copy, so it does not block its source's delete: it keeps
+/// reading the rows it forked with, across a reopen too. Before, the delete
+/// refused with `failed_precondition.engine.branch_has_children`.
 #[test]
-fn durable_delete_of_a_fork_source_names_the_children_that_block_it() {
+fn durable_delete_of_the_source_of_a_fork_past_the_depth_limit_proceeds() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let mut durable = open_durable_database(tempdir.path()).expect("durable open");
-    let source = seed_a_copied_fork_child(&mut durable);
+    let source = seed_a_fork_past_the_depth_limit(&mut durable);
     assert_eq!(
         read(&mut durable, "child"),
         Some(source.as_bytes().to_vec())
     );
 
-    let error = durable
+    durable
         .branches()
         .expect("branch service")
         .delete(&branch(&source))
-        .expect_err("the fork source cannot be deleted while its copied child lives");
-    let status = error.status();
-
+        .expect("a fork past the depth limit does not block its source's delete");
     assert_eq!(
-        status.code(),
-        "failed_precondition.engine.branch_has_children"
+        read(&mut durable, "child"),
+        Some(source.as_bytes().to_vec())
     );
-    let fix = status.suggested_fix();
-    assert!(
-        fix.to_lowercase().contains("child"),
-        "the remedy must name the children, not tell the caller to wait: {fix:?}"
-    );
+    durable.close().expect("close");
 
-    // Direction control: once the child is gone, the delete proceeds.
-    durable
-        .branches()
-        .expect("branch service")
-        .delete(&branch("child"))
-        .expect("delete the child");
-    durable
-        .branches()
-        .expect("branch service")
-        .delete(&branch(&source))
-        .expect("the source is deletable once nothing depends on it");
+    let mut reopened = open_durable_database(tempdir.path()).expect("reopen");
+    assert_eq!(
+        read(&mut reopened, "child"),
+        Some(source.as_bytes().to_vec())
+    );
 }
 
 /// Direction control: a copy-on-write child does not block its source's
