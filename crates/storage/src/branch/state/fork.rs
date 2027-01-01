@@ -88,6 +88,11 @@ impl BranchLocalState {
         })
     }
 
+    /// A test convenience over the one fork shape: forks this branch at its
+    /// newest row through [`Self::fork_chain_at`] and
+    /// [`Self::fork_into_empty_child_with_chain`]. Product forks go through
+    /// the lifecycle's `fork_at_retained_version`.
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn fork_into_empty_child(
         &self,
         destination_branch_id: BranchId,

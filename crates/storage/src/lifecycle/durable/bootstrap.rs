@@ -1407,56 +1407,6 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
         )
     }
 
-    pub(crate) fn fork_current(
-        &mut self,
-        source: BranchId,
-        destination: BranchId,
-        destination_generation: CommitBranchGeneration,
-        created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
-        require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
-        let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let _publish_guard = self.claim_fork_destination_publish_slot(destination)?;
-        let outcome = self.branch_catalog.fork_current(
-            source,
-            destination,
-            destination_generation,
-            created_at,
-        )?;
-        self.remove_stale_fork_child_manifest(outcome.descriptor().branch_id())?;
-        self.publish_branch_catalog()?;
-        self.publish_fork_child_table_manifest(&outcome)?;
-        self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
-        Ok(outcome)
-    }
-
-    pub(crate) fn fork_at_retained_timestamp(
-        &mut self,
-        source: BranchId,
-        destination: BranchId,
-        destination_generation: CommitBranchGeneration,
-        timestamp: Timestamp,
-        retained_floor: CommitVersion,
-        created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<crate::lifecycle::LifecycleBranchForkOutcome> {
-        require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
-        let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let _publish_guard = self.claim_fork_destination_publish_slot(destination)?;
-        let outcome = self.branch_catalog.fork_at_retained_timestamp(
-            source,
-            destination,
-            destination_generation,
-            timestamp,
-            retained_floor,
-            created_at,
-        )?;
-        self.remove_stale_fork_child_manifest(outcome.descriptor().branch_id())?;
-        self.publish_branch_catalog()?;
-        self.publish_fork_child_table_manifest(&outcome)?;
-        self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
-        Ok(outcome)
-    }
-
     /// #3795: before the catalog names a fork child, remove any manifest a
     /// deleted predecessor of its branch id left on disk (#2833). Fork children
     /// keep the manifest recovery finds (they are exempt from the #2830 fence),

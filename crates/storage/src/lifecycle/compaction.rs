@@ -293,25 +293,6 @@ struct LifecycleCompactionScore {
     target_bytes: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LifecycleTableRewriteScore {
-    level: u8,
-    score: u64,
-    severity: LifecycleStoragePressureSeverity,
-    reason: LifecycleStoragePressureReason,
-    item_count: usize,
-    byte_count: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct LifecycleTableRewriteScoreKey {
-    severity_rank: u8,
-    score: u64,
-    item_count: usize,
-    byte_count: u64,
-    low_level_tiebreaker: std::cmp::Reverse<u8>,
-}
-
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct LifecycleCompactionScoreKey {
     severity_rank: u8,
@@ -2017,7 +1998,7 @@ pub(crate) fn collect_storage_pressure_with_budget(
         .owned_levels()
         .get(usize::from(BranchLevel::ZERO.raw()))
         .map_or(0, std::vec::Vec::len);
-    let table_rewrite_score = selected_table_rewrite_score(branch, budget);
+    let table_rewrite_score = selected_compaction_score(branch, budget);
     let table_rewrite_bytes = table_rewrite_score.map_or(0, |score| score.byte_count);
     let owned_tables = branch.owned_table_count();
     let inherited_layers = branch.inherited_layer_count();
@@ -2085,7 +2066,7 @@ pub(crate) fn eligible_compaction_task(
     budget: Option<StorageRuntimeBudget>,
     global: StorageBudgetPressureSeverity,
 ) -> Option<MaintenanceTaskRequest> {
-    let score = selected_table_rewrite_score(branch, budget)?;
+    let score = selected_compaction_score(branch, budget)?;
     if score.severity == LifecycleStoragePressureSeverity::Background
         && global.defers_optional_maintenance()
     {
@@ -2130,11 +2111,10 @@ pub(crate) fn eligible_compaction_tasks(
     let branch_id = branch.branch_id();
     let mut requests = Vec::new();
     for score in compaction_scores {
-        let rewrite = LifecycleTableRewriteScore::from(score);
-        if rewrite.severity == LifecycleStoragePressureSeverity::Background && defers {
+        if score.severity == LifecycleStoragePressureSeverity::Background && defers {
             continue;
         }
-        requests.push(rewrite.task_request(branch_id));
+        requests.push(score.task_request(branch_id));
     }
     requests
 }
@@ -2142,7 +2122,7 @@ pub(crate) fn eligible_compaction_tasks(
 fn storage_pressure_decision(
     branch_id: BranchId,
     frozen_tables: usize,
-    table_rewrite_score: Option<LifecycleTableRewriteScore>,
+    table_rewrite_score: Option<LifecycleCompactionScore>,
     pending_maintenance: usize,
     active_byte_pressure: Option<LifecycleStoragePressureSeverity>,
     frozen_byte_pressure: Option<LifecycleStoragePressureSeverity>,
@@ -2222,7 +2202,7 @@ fn storage_pressure_decision(
 
 fn storage_pressure_nonblocking_decision(
     branch_id: BranchId,
-    table_rewrite_score: Option<LifecycleTableRewriteScore>,
+    table_rewrite_score: Option<LifecycleCompactionScore>,
     pending_maintenance: usize,
     active_byte_pressure: Option<LifecycleStoragePressureSeverity>,
 ) -> (
@@ -2411,18 +2391,6 @@ pub(crate) fn compaction_score_key_for_task(
     selected_compaction_score_for_task(branch, &task, None).map(compaction_score_key)
 }
 
-pub(crate) fn table_rewrite_score_key_for_task_with_budget(
-    branch: &BranchLocalState,
-    task: MaintenanceTask,
-    budget: Option<StorageRuntimeBudget>,
-) -> Option<LifecycleTableRewriteScoreKey> {
-    // #3913: only a compaction scores. Storage pressure never asks for a
-    // materialization (inherited chains stay lazy), so a queued one, asked
-    // for explicitly, ranks below every scored compaction.
-    selected_compaction_score_for_task(branch, &task, budget)
-        .map(|score| table_rewrite_score_key(score.into()))
-}
-
 fn selected_compaction_score_for_task(
     branch: &BranchLocalState,
     task: &MaintenanceTask,
@@ -2456,25 +2424,36 @@ fn selected_compaction_score_for_task(
 pub(crate) fn table_rewrite_score_key_for_branch_with_budget(
     branch: &BranchLocalState,
     budget: Option<StorageRuntimeBudget>,
-) -> Option<LifecycleTableRewriteScoreKey> {
-    selected_table_rewrite_score(branch, budget).map(table_rewrite_score_key)
+) -> Option<LifecycleCompactionScoreKey> {
+    selected_compaction_score(branch, budget).map(compaction_score_key)
 }
 
 pub(crate) fn table_rewrite_task_request_for_branch_with_budget(
     branch: &BranchLocalState,
     budget: Option<StorageRuntimeBudget>,
 ) -> Option<MaintenanceTaskRequest> {
-    selected_table_rewrite_score(branch, budget).map(|score| score.task_request(branch.branch_id()))
+    selected_compaction_score(branch, budget).map(|score| score.task_request(branch.branch_id()))
 }
 
+/// Records the pressure a table rewrite left on its branch. Trace bookkeeping
+/// only: without `perf-trace` it does nothing, rather than re-score the branch
+/// after every rewrite for a counter nobody reads.
+#[cfg(not(feature = "perf-trace"))]
+pub(crate) const fn record_lifecycle_table_rewrite_post_operation_score_with_budget(
+    _branch: &BranchLocalState,
+    _budget: Option<StorageRuntimeBudget>,
+) {
+}
+
+#[cfg(feature = "perf-trace")]
 pub(crate) fn record_lifecycle_table_rewrite_post_operation_score_with_budget(
     branch: &BranchLocalState,
     budget: Option<StorageRuntimeBudget>,
 ) {
-    let score = selected_table_rewrite_score(branch, budget);
+    let score = selected_compaction_score(branch, budget);
     let (remaining, pressure_score, item_count, byte_count) = score
         .map_or((false, 0, 0, 0), |score| {
-            (true, score.score, score.item_count, score.byte_count)
+            (true, score.score, score.table_count, score.byte_count)
         });
     crate::observability::perf_trace::record_lifecycle_table_rewrite_post_operation_score(
         remaining,
@@ -2482,13 +2461,6 @@ pub(crate) fn record_lifecycle_table_rewrite_post_operation_score_with_budget(
         item_count,
         byte_count,
     );
-}
-
-fn selected_table_rewrite_score(
-    branch: &BranchLocalState,
-    budget: Option<StorageRuntimeBudget>,
-) -> Option<LifecycleTableRewriteScore> {
-    selected_compaction_score(branch, budget).map(LifecycleTableRewriteScore::from)
 }
 
 fn selected_compaction_score(
@@ -2651,20 +2623,7 @@ fn nonzero_compaction_pressure_for_target(
     Some((severity, count_score.max(byte_score), target_bytes))
 }
 
-impl From<LifecycleCompactionScore> for LifecycleTableRewriteScore {
-    fn from(score: LifecycleCompactionScore) -> Self {
-        Self {
-            level: score.level,
-            score: score.score,
-            severity: score.severity,
-            reason: score.reason,
-            item_count: score.table_count,
-            byte_count: score.byte_count,
-        }
-    }
-}
-
-impl LifecycleTableRewriteScore {
+impl LifecycleCompactionScore {
     fn task_request(self, branch_id: BranchId) -> MaintenanceTaskRequest {
         MaintenanceTaskRequest::compaction(branch_id, self.level)
     }
@@ -2675,16 +2634,6 @@ fn compaction_score_key(score: LifecycleCompactionScore) -> LifecycleCompactionS
         severity_rank: score.severity.rank(),
         score: score.score,
         table_count: score.table_count,
-        byte_count: score.byte_count,
-        low_level_tiebreaker: std::cmp::Reverse(score.level),
-    }
-}
-
-fn table_rewrite_score_key(score: LifecycleTableRewriteScore) -> LifecycleTableRewriteScoreKey {
-    LifecycleTableRewriteScoreKey {
-        severity_rank: score.severity.rank(),
-        score: score.score,
-        item_count: score.item_count,
         byte_count: score.byte_count,
         low_level_tiebreaker: std::cmp::Reverse(score.level),
     }

@@ -113,7 +113,14 @@ fn check_fork(
         )
         .map_err(testkit_error)?;
     catalog
-        .fork_current(parent, child, generation(1)?, None)
+        .fork_at_retained_version(
+            parent,
+            child,
+            generation(1)?,
+            CommitVersion::new(5),
+            CommitVersion::ZERO,
+            None,
+        )
         .map_err(testkit_error)?;
     catalog
         .fork_at_retained_version(

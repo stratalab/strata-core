@@ -30,6 +30,89 @@ mod state;
 mod table_manifest_recovery;
 mod table_object_retention;
 
+/// The head a test fork takes: the source's newest commit, or version zero for
+/// a rowless source (the legitimate empty fork, #2521).
+fn fork_head(source: &crate::branch::state::BranchLocalState) -> CommitVersion {
+    source
+        .facts()
+        .expect("fork source facts")
+        .max_commit_version()
+        .unwrap_or(CommitVersion::ZERO)
+}
+
+/// #3918: tests fork at the source's head through the one fork path,
+/// `fork_at_retained_version`; there is no second fork entry point.
+impl LifecycleBranchCatalog {
+    pub(crate) fn fork_at_head(
+        &mut self,
+        source: strata_core::BranchId,
+        destination: strata_core::BranchId,
+        destination_generation: crate::commit::CommitBranchGeneration,
+        created_at: Option<CommitVersion>,
+    ) -> Result<LifecycleBranchForkOutcome, LifecycleError> {
+        // A missing source forks at zero; the fork itself refuses it.
+        let head = self
+            .branch_state(source)
+            .map_or(CommitVersion::ZERO, fork_head);
+        self.fork_at_retained_version(
+            source,
+            destination,
+            destination_generation,
+            head,
+            CommitVersion::ZERO,
+            created_at,
+        )
+    }
+}
+
+impl<S> LifecycleDurableLocalRuntime<'_, S> {
+    pub(crate) fn fork_at_head(
+        &mut self,
+        source: strata_core::BranchId,
+        destination: strata_core::BranchId,
+        destination_generation: crate::commit::CommitBranchGeneration,
+        created_at: Option<CommitVersion>,
+    ) -> Result<LifecycleBranchForkOutcome, LifecycleError> {
+        // A missing source forks at zero; the fork itself refuses it.
+        let head = self
+            .branch_catalog_mut_for_test()
+            .branch_state(source)
+            .map_or(CommitVersion::ZERO, fork_head);
+        self.fork_at_retained_version(
+            source,
+            destination,
+            destination_generation,
+            head,
+            CommitVersion::ZERO,
+            created_at,
+        )
+    }
+}
+
+impl<S> LifecycleCacheRuntime<S> {
+    pub(crate) fn fork_at_head(
+        &mut self,
+        source: strata_core::BranchId,
+        destination: strata_core::BranchId,
+        destination_generation: crate::commit::CommitBranchGeneration,
+        created_at: Option<CommitVersion>,
+    ) -> Result<LifecycleBranchForkOutcome, LifecycleError> {
+        // A missing source forks at zero; the fork itself refuses it.
+        let head = self
+            .branch_catalog_mut_for_test()
+            .branch_state(source)
+            .map_or(CommitVersion::ZERO, fork_head);
+        self.fork_at_retained_version(
+            source,
+            destination,
+            destination_generation,
+            head,
+            CommitVersion::ZERO,
+            created_at,
+        )
+    }
+}
+
 const FORBIDDEN_DISPLAY_TERMS: [&str; 11] = [
     "Database::open",
     "OpenOptions",

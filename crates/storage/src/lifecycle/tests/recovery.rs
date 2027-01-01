@@ -3892,10 +3892,10 @@ fn recovery_rebuilds_inherited_layers() {
             "parent flush must publish the manifest",
         );
 
-        // Fork child from parent. Parent's active+frozen must both be
-        // empty; the flush above moved the row into owned_levels.
+        // Fork child from parent; the flush above moved the row into
+        // owned_levels.
         let fork_outcome = runtime
-            .fork_current(
+            .fork_at_head(
                 parent,
                 child,
                 CommitBranchGeneration::new(1).expect("generation"),

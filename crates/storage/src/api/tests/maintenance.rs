@@ -1018,8 +1018,7 @@ fn test_fork_child_inherits_retained_history_floor() {
     );
 }
 
-/// #3515: fork-CURRENT (not just fork-at-version) inherits the floor too. The
-/// fix lives in both COW constructors; this covers `fork_into_empty_child`.
+/// #3515: fork-CURRENT (not just fork-at-version) inherits the floor too.
 #[cfg(feature = "localfs")]
 #[test]
 fn test_fork_current_child_inherits_retained_history_floor() {
@@ -1046,7 +1045,7 @@ fn test_fork_current_child_inherits_retained_history_floor() {
         .set_retained_history_floor_for_test(branch(), versions[2])
         .expect("set retained history floor");
 
-    // Fork the source at its current head (fork_into_empty_child).
+    // Fork the source at its current head.
     fork_branch(&mut runtime, branch_with(0xD5));
 
     let error = runtime

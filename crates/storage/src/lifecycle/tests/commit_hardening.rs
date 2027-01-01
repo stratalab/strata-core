@@ -222,7 +222,7 @@ fn wal_growth_policy_enqueues_a_checkpoint_while_a_branch_is_a_fork() {
         )
         .expect("flush initial");
     runtime
-        .fork_current(
+        .fork_at_head(
             initial,
             extra,
             CommitBranchGeneration::new(1).expect("generation"),
@@ -302,7 +302,7 @@ fn checkpoint_completes_while_a_branch_is_a_fork() {
         )
         .expect("flush initial");
     runtime
-        .fork_current(
+        .fork_at_head(
             initial,
             extra,
             CommitBranchGeneration::new(1).expect("generation"),

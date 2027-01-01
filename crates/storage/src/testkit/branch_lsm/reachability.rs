@@ -215,8 +215,15 @@ fn check_fork_reachability_registry_and_release(
     outcome.registry_rebuilds += 1;
 
     let registry_before_failed_fork = registry.clone();
+    let parent_chain = parent_state
+        .fork_chain_at(CommitVersion::new(3))
+        .map_err(|err| TestkitError::new(format!("parent chain failed: {err}")))?;
     if !matches!(
-        parent_state.fork_into_empty_child(parent),
+        parent_state.fork_into_empty_child_with_chain(
+            parent,
+            CommitVersion::new(3),
+            parent_chain
+        ),
         Err(BranchRuntimeError::InvalidInheritedLayer { .. })
     ) {
         return Err(TestkitError::new(

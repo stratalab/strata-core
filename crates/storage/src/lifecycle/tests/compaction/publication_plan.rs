@@ -1951,7 +1951,7 @@ fn queued_durable_compaction_of_lone_cow_layer_publishes_without_resubmitting_ma
         .compact_branch_tables(&compaction_request(parent, "durable-chain-parent"))
         .expect("publish durable parent");
     runtime
-        .fork_current(
+        .fork_at_head(
             parent,
             child,
             CommitBranchGeneration::new(2).expect("child generation"),

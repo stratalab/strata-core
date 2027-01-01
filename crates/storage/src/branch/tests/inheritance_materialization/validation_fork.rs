@@ -569,7 +569,7 @@ fn branch_fork_and_attach_rejections_do_not_mutate_state() {
     let source_before = source_state.clone();
     assert_eq!(
         source_state
-            .fork_into_empty_child(branch)
+            .fork_into_empty_child_with_chain(branch, CommitVersion::new(1), Vec::new())
             .expect_err("self-fork rejected"),
         BranchRuntimeError::InvalidInheritedLayer {
             reason: "fork source and destination branches must differ",
@@ -687,57 +687,20 @@ fn branch_fork_into_empty_child_captures_inherited_layers_without_copying_rows()
     );
 }
 
+/// A fork below every row its source holds is an empty child the lifecycle
+/// builds itself (#2521); the branch-level chain fork refuses an empty chain.
 #[test]
-fn branch_fork_rejects_unflushed_active_and_frozen_source_rows() {
-    let source = branch_id(79);
-    let child = branch_id(80);
-    let mut source_state = BranchLocalState::empty(source);
-    source_state
-        .append_committed_row(storage_row_with(
-            source,
-            b"active-only".to_vec(),
-            8,
-            80,
-            Timestamp::EPOCH,
-            b"must-flush".to_vec(),
-        ))
-        .expect("source active append");
-    let before_active_rejection = source_state.clone();
-    assert_eq!(
-        source_state
-            .fork_into_empty_child(child)
-            .expect_err("active rows block fork capture"),
-        BranchRuntimeError::InvalidInheritedLayer {
-            reason: "fork source must flush active and frozen rows before inheritance capture",
-        },
-    );
-    assert_eq!(source_state, before_active_rejection);
-
-    source_state.rotate_active();
-    let before_frozen_rejection = source_state.clone();
-    assert_eq!(
-        source_state
-            .fork_into_empty_child(child)
-            .expect_err("frozen rows block fork capture"),
-        BranchRuntimeError::InvalidInheritedLayer {
-            reason: "fork source must flush active and frozen rows before inheritance capture",
-        },
-    );
-    assert_eq!(source_state, before_frozen_rejection);
-}
-
-#[test]
-fn branch_fork_rejects_empty_source_without_ambiguous_zero_version() {
+fn branch_fork_with_an_empty_chain_rejects() {
     let source = branch_id(81);
     let child = branch_id(82);
     let source_state = BranchLocalState::empty(source);
     let error = source_state
-        .fork_into_empty_child(child)
-        .expect_err("empty source fork rejected");
+        .fork_into_empty_child_with_chain(child, CommitVersion::new(1), Vec::new())
+        .expect_err("empty chain fork rejected");
     assert_eq!(
         error,
         BranchRuntimeError::InvalidInheritedLayer {
-            reason: "fork source must contain at least one retained row",
+            reason: "fork source must contain at least one retained row at or before the fork version",
         }
     );
 }

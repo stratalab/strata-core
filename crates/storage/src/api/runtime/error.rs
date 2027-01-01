@@ -424,9 +424,6 @@ pub(super) fn map_lifecycle_error(error: LifecycleError) -> StorageApiError {
         LifecycleError::BranchHistoryUnavailable { branch_id, reason } => {
             StorageApiError::RetainedHistoryUnavailable { branch_id, reason }
         }
-        LifecycleError::InsufficientTimestampHistory { branch_id, reason } => {
-            StorageApiError::TimestampHistoryUnavailable { branch_id, reason }
-        }
         LifecycleError::SourceHasUnflushedRows { .. } => StorageApiError::InvalidRuntimeState {
             reason: "source branch has unflushed rows",
         },

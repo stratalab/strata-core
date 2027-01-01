@@ -79,10 +79,6 @@ pub(crate) enum LifecycleError {
         branch_id: BranchId,
         reason: &'static str,
     },
-    InsufficientTimestampHistory {
-        branch_id: BranchId,
-        reason: &'static str,
-    },
     #[allow(
         dead_code,
         reason = "emission site is the release-plan buffer; declared on the public surface"
@@ -468,9 +464,6 @@ impl LifecycleError {
                 "resource_exhausted.lifecycle.branch_generation"
             }
             Self::BranchHistoryUnavailable { .. } => "failed_precondition.lifecycle.branch_history",
-            Self::InsufficientTimestampHistory { .. } => {
-                "failed_precondition.lifecycle.timestamp_history"
-            }
             Self::PinnedViewReleaseBlocked { .. } => {
                 "failed_precondition.lifecycle.pinned_view_release"
             }
@@ -813,16 +806,6 @@ impl PartialEq for LifecycleError {
                 },
             )
             | (
-                Self::InsufficientTimestampHistory {
-                    branch_id: left_branch,
-                    reason: left_reason,
-                },
-                Self::InsufficientTimestampHistory {
-                    branch_id: right_branch,
-                    reason: right_reason,
-                },
-            )
-            | (
                 Self::PinnedViewReleaseBlocked {
                     branch_id: left_branch,
                     reason: left_reason,
@@ -1047,12 +1030,6 @@ impl fmt::Display for LifecycleError {
                 write!(
                     formatter,
                     "branch retained history unavailable for {branch_id}: {reason}"
-                )
-            }
-            Self::InsufficientTimestampHistory { branch_id, reason } => {
-                write!(
-                    formatter,
-                    "branch timestamp history insufficient for {branch_id}: {reason}"
                 )
             }
             Self::PinnedViewReleaseBlocked { branch_id, reason } => {
@@ -1507,7 +1484,7 @@ mod tests {
     fn every_lifecycle_code_is_pinned_and_unique() {
         let branch = BranchId::from_bytes([0x1c; BranchId::BYTE_LEN]);
         let _ = &BackendCapability::ListPrefix; // ensure the import is load-bearing
-        let named: [(LifecycleError, &str); 48] = [
+        let named: [(LifecycleError, &str); 47] = [
             (
                 LifecycleError::InvalidConfig {
                     field: "f",
@@ -1559,13 +1536,6 @@ mod tests {
                     reason: "r",
                 },
                 "failed_precondition.lifecycle.branch_history",
-            ),
-            (
-                LifecycleError::InsufficientTimestampHistory {
-                    branch_id: branch,
-                    reason: "r",
-                },
-                "failed_precondition.lifecycle.timestamp_history",
             ),
             (
                 LifecycleError::PinnedViewReleaseBlocked {

@@ -424,46 +424,6 @@ fn cache_runtime_create_branch_appears_in_list_branches() {
 }
 
 #[test]
-fn cache_runtime_fork_current_with_unflushed_source_rejects() {
-    // The runtime's fork_current delegates to the catalog. Verify that a
-    // commit to the source (which lands in the active table) causes the
-    // runtime fork to surface the typed `SourceHasUnflushedRows` error,
-    // proving the delegation path is wired and the typed error surfaces.
-    let source = branch_id(132);
-    let child = branch_id(133);
-    let (_backend, mut runtime) = open_cache_runtime(source);
-
-    let key = physical_key(source, b"runtime-fork");
-    runtime
-        .execute_cache_commit(
-            CommitBatch::mutating(
-                source,
-                vec![CommitMutation::put(
-                    key,
-                    b"seed".to_vec(),
-                    CommitExpiry::None,
-                    CommitRetentionHint::Append,
-                )],
-                CommitValidationFacts::empty(),
-                CommitBatchOptions::new(
-                    CommitDurabilityMode::Cache,
-                    crate::commit::CommitConflictValidationMode::Skip,
-                    crate::commit::CommitDuplicateKeyPolicy::Reject,
-                    crate::commit::CommitTimestampPolicy::Explicit(Timestamp::from_micros(2_000)),
-                    CommitOrigin::StorageRuntime,
-                ),
-            ),
-            CommitBranchGenerationGuard::exact(generation(1)),
-        )
-        .expect("commit");
-
-    assert!(matches!(
-        runtime.fork_current(source, child, generation(1), None),
-        Err(LifecycleError::SourceHasUnflushedRows { .. })
-    ));
-}
-
-#[test]
 fn cache_runtime_create_branch_after_close_rejects() {
     let initial = branch_id(134);
     let new = branch_id(135);
@@ -510,29 +470,6 @@ fn durable_runtime_create_branch_appears_in_list_branches() {
         .collect::<Vec<_>>();
     assert!(listed.contains(&initial));
     assert!(listed.contains(&new));
-}
-
-#[test]
-fn durable_runtime_fork_at_retained_timestamp_resolves_via_coverage() {
-    let source = branch_id(140);
-    let child = branch_id(141);
-    let backend: &'static CheckpointTestBackend =
-        crate::testkit::leak_static(CheckpointTestBackend::new());
-    let mut runtime = open_durable_runtime(source, backend);
-    // The seeded source has BranchTimestampCoverage::Unknown by default;
-    // a timestamp fork must reject with the typed error.
-    let result = runtime.fork_at_retained_timestamp(
-        source,
-        child,
-        generation(1),
-        Timestamp::from_micros(500),
-        CommitVersion::new(1),
-        None,
-    );
-    assert!(matches!(
-        result,
-        Err(LifecycleError::InsufficientTimestampHistory { .. })
-    ));
 }
 
 #[test]

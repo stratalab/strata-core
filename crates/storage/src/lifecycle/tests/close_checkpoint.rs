@@ -190,7 +190,7 @@ fn close_checkpoint_covers_a_fresh_fork() {
         )
         .expect("flush initial");
     runtime
-        .fork_current(
+        .fork_at_head(
             initial,
             fork,
             CommitBranchGeneration::new(1).expect("generation"),
@@ -900,7 +900,7 @@ fn close_defers_an_in_flight_materialization_instead_of_running_it_inline() {
         )
         .expect("flush initial");
     runtime
-        .fork_current(
+        .fork_at_head(
             initial,
             fork,
             CommitBranchGeneration::new(1).expect("generation"),

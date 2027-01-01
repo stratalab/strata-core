@@ -3876,40 +3876,21 @@ impl<'a> StorageRuntime<'a> {
             .retained_history_floor())
     }
 
+    /// Forks `destination` from the default branch at its head, through the
+    /// product fork (`BranchAction::ForkCurrent`).
     #[cfg(test)]
     pub(crate) fn fork_default_branch_for_test(
         &mut self,
         destination: BranchId,
     ) -> StorageApiResult<()> {
-        let destination_generation =
-            crate::commit::CommitBranchGeneration::new(DEFAULT_BRANCH_GENERATION)
-                .map_err(commit_error)?;
-        let created_at = current_visible(self);
-        match &mut self.inner {
-            StorageRuntimeInner::Cache(slot) => slot
-                .lock()
-                .fork_current(
-                    DEFAULT_BRANCH_ID,
-                    destination,
-                    destination_generation,
-                    created_at,
-                )
-                .map(|_| ())
-                .map_err(map_lifecycle_error),
-            StorageRuntimeInner::DurableOwned(slot) => slot
-                .lock()
-                .fork_current(
-                    DEFAULT_BRANCH_ID,
-                    destination,
-                    destination_generation,
-                    created_at,
-                )
-                .map(|_| ())
-                .map_err(map_lifecycle_error),
-            StorageRuntimeInner::Closed => Err(StorageApiError::InvalidRuntimeState {
-                reason: "fork requires an open runtime",
-            }),
-        }
+        self.branch(&BranchRequest::new(
+            destination,
+            BranchAction::ForkCurrent {
+                source: DEFAULT_BRANCH_ID,
+            },
+            Some(BranchGeneration::new(DEFAULT_BRANCH_GENERATION)),
+        ))
+        .map(|_| ())
     }
 
     #[cfg(test)]

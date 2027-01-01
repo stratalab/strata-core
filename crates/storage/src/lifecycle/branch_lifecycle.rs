@@ -6,14 +6,14 @@ use crate::branch::facts::{
     BranchReachabilityAggregate, BranchReachabilitySnapshot, BranchReleasePlan, BranchTableRef,
     BranchTableReferenceKind,
 };
-use crate::branch::read::{BranchReadView, BranchTimestampCoverage};
+use crate::branch::read::BranchReadView;
 use crate::branch::state::BranchLocalState;
 use crate::commit::{
     CommitBranchDescriptor, CommitBranchGeneration, CommitBranchGenerationGuard,
     CommitBranchRegistry, CommitBranchState, CommitRuntimeError,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use strata_core::{BranchId, CommitVersion, Timestamp};
+use strata_core::{BranchId, CommitVersion};
 
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -752,52 +752,11 @@ impl LifecycleBranchCatalog {
         })
     }
 
-    pub(crate) fn fork_current(
-        &mut self,
-        source_branch_id: BranchId,
-        destination_branch_id: BranchId,
-        destination_generation: CommitBranchGeneration,
-        created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<LifecycleBranchForkOutcome> {
-        self.require_destination_available(destination_branch_id, destination_generation)?;
-        let source = self.branch_state(source_branch_id)?.clone();
-        if source.active_row_count() > 0 || source.frozen_table_count() > 0 {
-            return Err(LifecycleError::SourceHasUnflushedRows {
-                branch_id: source_branch_id,
-            });
-        }
-        let (child, fork_outcome) = source
-            .fork_into_empty_child(destination_branch_id)
-            .map_err(branch_error)?;
-        Self::seed_child_timeline_from_parent(&source, &child, fork_outcome.fork_version());
-        let parent = LifecycleBranchParent::new(source_branch_id, fork_outcome.fork_version());
-        // #2826: `created_at` is the globally visible version when the fork
-        // happened (the fork POINT lives in `parent.fork_version`). Recovery
-        // fences dead-generation WAL records on it, so it must upper-bound
-        // every version a deleted predecessor of this branch id could have
-        // committed.
-        let descriptor = LifecycleBranchDescriptor::active(
-            destination_branch_id,
-            destination_generation,
-            created_at,
-        )
-        .with_parent(parent);
-        self.install_new_branch_state(descriptor, child)?;
-        Ok(LifecycleBranchForkOutcome {
-            descriptor,
-            source_branch_id,
-            fork_version: fork_outcome.fork_version(),
-            inherited_layer_count: fork_outcome.inherited_layer_count(),
-            inherited_table_count: fork_outcome.inherited_table_count(),
-        })
-    }
-
     /// W3.1c: the child's retained timeline = the parent's history at the
     /// fork point (its own commits observe from here on). The parent's index
     /// is the era-independent source — post-elision there are no timeline
-    /// rows to copy. EVERY fork path must seed: `fork_current` skipped this
-    /// and a fork-at-head child failed closed on any pre-fork as-of read
-    /// (#2522).
+    /// rows to copy. The fork must seed: a fork-at-head path once skipped
+    /// this and its child failed closed on any pre-fork as-of read (#2522).
     ///
     /// An incomplete parent (mid-WAL-replay forks — replay re-executes the
     /// fork before the parent's index is re-completed) leaves the child
@@ -945,51 +904,6 @@ impl LifecycleBranchCatalog {
             inherited_layer_count,
             inherited_table_count,
         })
-    }
-
-    pub(crate) fn fork_at_retained_timestamp(
-        &mut self,
-        source_branch_id: BranchId,
-        destination_branch_id: BranchId,
-        destination_generation: CommitBranchGeneration,
-        timestamp: Timestamp,
-        retained_floor: CommitVersion,
-        created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<LifecycleBranchForkOutcome> {
-        self.require_destination_available(destination_branch_id, destination_generation)?;
-        let source = self.branch_state(source_branch_id)?;
-        match source.timestamp_coverage() {
-            BranchTimestampCoverage::Complete => {}
-            BranchTimestampCoverage::CompleteSince { earliest_timestamp } => {
-                if timestamp < earliest_timestamp {
-                    return Err(LifecycleError::InsufficientTimestampHistory {
-                        branch_id: source_branch_id,
-                        reason: "requested timestamp is below retained timestamp coverage",
-                    });
-                }
-            }
-            BranchTimestampCoverage::Unknown => {
-                return Err(LifecycleError::InsufficientTimestampHistory {
-                    branch_id: source_branch_id,
-                    reason: "branch has no retained timestamp coverage",
-                });
-            }
-        }
-        let resolved = source
-            .resolve_timestamp_to_commit_version(timestamp)
-            .map_err(branch_error)?
-            .ok_or(LifecycleError::InsufficientTimestampHistory {
-                branch_id: source_branch_id,
-                reason: "branch has no rows at or before requested timestamp",
-            })?;
-        self.fork_at_retained_version(
-            source_branch_id,
-            destination_branch_id,
-            destination_generation,
-            resolved,
-            retained_floor,
-            created_at,
-        )
     }
 
     pub(crate) fn registry(&self) -> &CommitBranchRegistry {

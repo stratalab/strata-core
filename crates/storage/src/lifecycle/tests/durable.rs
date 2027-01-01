@@ -2867,33 +2867,6 @@ fn durable_delete_branch_requires_quiesce_and_rejects_when_branch_guard_active()
 }
 
 #[test]
-fn durable_fork_current_requires_quiesce_and_rejects_when_branch_guard_active() {
-    let backend: &'static DurableTestBackend =
-        crate::testkit::leak_static(DurableTestBackend::new());
-    let branch = branch_id(0x52);
-    let other = branch_id(0x53);
-    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
-    let pre_branches = runtime.list_branches(false).len();
-
-    let guard = runtime
-        .guard_set()
-        .try_acquire_branch_guard(branch)
-        .expect("active commit guard");
-
-    let error = runtime
-        .fork_current(
-            branch,
-            other,
-            CommitBranchGeneration::new(1).expect("generation"),
-            None,
-        )
-        .expect_err("fork_current must reject while branch guard is active");
-    assert_quiesce_unavailable(&error);
-    assert_eq!(runtime.list_branches(false).len(), pre_branches);
-    drop(guard);
-}
-
-#[test]
 fn durable_fork_at_retained_version_requires_quiesce_and_rejects_when_branch_guard_active() {
     let backend: &'static DurableTestBackend =
         crate::testkit::leak_static(DurableTestBackend::new());
@@ -2923,41 +2896,6 @@ fn durable_fork_at_retained_version_requires_quiesce_and_rejects_when_branch_gua
             None,
         )
         .expect_err("fork_at_retained_version must reject while branch guard is active");
-    assert_quiesce_unavailable(&error);
-    assert_eq!(runtime.list_branches(false).len(), pre_branches);
-    drop(guard);
-}
-
-#[test]
-fn durable_fork_at_retained_timestamp_requires_quiesce_and_rejects_when_branch_guard_active() {
-    let backend: &'static DurableTestBackend =
-        crate::testkit::leak_static(DurableTestBackend::new());
-    let branch = branch_id(0x56);
-    let other = branch_id(0x57);
-    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, branch, backend);
-    runtime
-        .execute_durable_commit(
-            durable_put_batch(branch, b"fork-source-ts", b"value"),
-            generation_guard(),
-        )
-        .expect("seed commit so fork target timestamp is retained");
-    let pre_branches = runtime.list_branches(false).len();
-
-    let guard = runtime
-        .guard_set()
-        .try_acquire_branch_guard(branch)
-        .expect("active commit guard");
-
-    let error = runtime
-        .fork_at_retained_timestamp(
-            branch,
-            other,
-            CommitBranchGeneration::new(1).expect("generation"),
-            Timestamp::from_micros(1_000_000),
-            CommitVersion::ZERO,
-            None,
-        )
-        .expect_err("fork_at_retained_timestamp must reject while branch guard is active");
     assert_quiesce_unavailable(&error);
     assert_eq!(runtime.list_branches(false).len(), pre_branches);
     drop(guard);
@@ -4931,7 +4869,7 @@ fn test_background_prune_defers_when_fork_shares_tables_mid_window() {
 
     // MID-WINDOW: a COW fork appears, sharing this branch's (sealed) input tables.
     runtime
-        .fork_current(
+        .fork_at_head(
             branch,
             branch_id(0xc7),
             CommitBranchGeneration::new(1).expect("generation"),
@@ -6775,7 +6713,7 @@ fn queue_a_durable_fork_materialization(
         .expect("flush the parent")
         .completed());
     runtime
-        .fork_current(
+        .fork_at_head(
             parent,
             child,
             CommitBranchGeneration::new(1).expect("generation"),

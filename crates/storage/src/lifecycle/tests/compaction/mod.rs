@@ -2100,6 +2100,32 @@ fn optional_compaction_is_deferred_under_memory_pressure_even_when_frozen() {
         StorageBudgetPressureSeverity::DeferOptionalMaintenance,
     )
     .is_none());
+
+    // The per-level form (post-commit scheduling) defers it the same way.
+    let surfaced = crate::lifecycle::compaction::eligible_compaction_tasks(
+        &state,
+        None,
+        StorageBudgetPressureSeverity::Normal,
+    );
+    assert_eq!(
+        surfaced
+            .iter()
+            .map(|request| (request.kind(), request.scope()))
+            .collect::<Vec<_>>(),
+        vec![(
+            MaintenanceTaskKind::Compaction,
+            MaintenanceTaskScope::TableLevel {
+                branch_id: branch,
+                level: 0
+            }
+        )]
+    );
+    assert!(crate::lifecycle::compaction::eligible_compaction_tasks(
+        &state,
+        None,
+        StorageBudgetPressureSeverity::DeferOptionalMaintenance,
+    )
+    .is_empty());
 }
 
 #[test]
