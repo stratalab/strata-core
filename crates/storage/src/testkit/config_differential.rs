@@ -431,8 +431,12 @@ fn assert_final_default_matches_model(
 /// The pressure-equivalence cell: one low-memory durable configuration under
 /// a stream long enough to hit typed storage pressure, proving the
 /// drain-and-retry path preserves logical content exactly (retries must be
-/// invisible to readers). Returns the retry count for non-vacuity.
-pub fn run_low_memory_pressure_equivalence(root: &Path, seed: u64) -> Result<usize, TestkitError> {
+/// invisible to readers). Returns the run's counters; its retry count is the
+/// non-vacuity.
+pub fn run_low_memory_pressure_equivalence(
+    root: &Path,
+    seed: u64,
+) -> Result<ConfigDifferentialOutcome, TestkitError> {
     let mut outcome = ConfigDifferentialOutcome::default();
     let case = StorageConfigCase {
         mode: ConfigMode::DurableStandard,
@@ -448,7 +452,7 @@ pub fn run_low_memory_pressure_equivalence(root: &Path, seed: u64) -> Result<usi
     };
     let (checkpoints, model) = run_workload_under_config(root, case, seed, shape, &mut outcome)?;
     assert_final_default_matches_model("pressure-equivalence", &checkpoints, &model)?;
-    Ok(outcome.pressure_retries)
+    Ok(outcome)
 }
 
 fn first_divergence(reference: &BranchSnapshot, candidate: &BranchSnapshot) -> Option<Vec<u8>> {
@@ -548,10 +552,10 @@ mod tests {
         // Non-vacuity for the budget axis: a long stream against the
         // low-memory profile must hit typed pressure, and the retried
         // stream's final content must still match the model exactly.
-        let retries =
+        let outcome =
             run_low_memory_pressure_equivalence(dir.path(), 3).expect("pressure equivalence");
         assert!(
-            retries > 0,
+            outcome.pressure_retries() > 0,
             "the low-memory stream never hit storage pressure; grow the stream or shrink the budget"
         );
     }

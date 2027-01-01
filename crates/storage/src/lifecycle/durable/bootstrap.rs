@@ -4136,11 +4136,12 @@ fn reattach_fork_children(
     let mut pending = Vec::new();
     for descriptor in branch_catalog.list_branches(false) {
         let child = descriptor.branch_id();
-        if descriptor.parent().is_none()
-            || present_manifests.contains(&child)
-            || orphaned.contains(&child)
-            || !branch_catalog.branch_state(child)?.is_empty()
-        {
+        if !awaits_reattach(
+            descriptor.parent().is_some(),
+            present_manifests.contains(&child),
+            orphaned.contains(&child),
+            branch_catalog.branch_state(child)?.is_empty(),
+        ) {
             continue;
         }
         pending.push(descriptor);
@@ -4167,6 +4168,25 @@ fn reattach_fork_children(
         pending = waiting;
     }
     Ok(reattached)
+}
+
+/// The first three conditions of [`reattach_fork_children`]: a fork child
+/// that holds nothing after replay, whose manifest did not recover, and that
+/// no checkpoint recorded as holding a durable base. A child whose manifest
+/// recovered keeps what it recovered, even when it holds nothing: its fork
+/// found no table to reference, and a source re-created under its name since
+/// would lend it tables it never forked (#3818).
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "four independent recovery facts; a struct would obscure the truth table"
+)]
+const fn awaits_reattach(
+    forked: bool,
+    manifest_recovered: bool,
+    orphaned: bool,
+    holds_nothing: bool,
+) -> bool {
+    forked && !manifest_recovered && !orphaned && holds_nothing
 }
 
 /// One child of [`reattach_fork_children`]: whether it was reattached.
@@ -4839,6 +4859,32 @@ mod rebuilt_child_history_tests {
         assert!(!rebuilt_child_takes_source_history(low, low));
         assert!(!rebuilt_child_takes_source_history(high, low));
         assert!(!rebuilt_child_takes_source_history(low, None));
+    }
+}
+
+#[cfg(test)]
+mod awaits_reattach_tests {
+    use super::awaits_reattach;
+
+    // #3475: the open reattaches only a fork child that holds nothing, whose
+    // manifest did not recover and that is not an orphaned delta.
+    #[test]
+    fn awaits_reattach_truth_table() {
+        for forked in [false, true] {
+            for manifest_recovered in [false, true] {
+                for orphaned in [false, true] {
+                    for holds_nothing in [false, true] {
+                        assert_eq!(
+                            awaits_reattach(forked, manifest_recovered, orphaned, holds_nothing),
+                            (forked, manifest_recovered, orphaned, holds_nothing)
+                                == (true, false, false, true),
+                            "forked={forked} manifest_recovered={manifest_recovered} \
+                             orphaned={orphaned} holds_nothing={holds_nothing}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

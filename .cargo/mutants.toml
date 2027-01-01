@@ -363,4 +363,16 @@ exclude_re = [
     # them is unobservable. `now()` stays mutated, and
     # `test_a_cancelled_drain_round_starts_no_task` kills it.
     "replace <impl MaintenanceClock for CancellingClock>::(sleep|advance|schedule) with \\(\\)",
+    # #3475 fork-source flush: the fork seals its source's active table only
+    # when it holds a row. `>= 0` also "seals" an empty one, which is a no-op
+    # by construction: `require_rotate_budget` admits an empty active table
+    # and `rotate_active` skips it (`EmptyActive`), so nothing is frozen and
+    # the flush after it finds nothing to write. The non-empty side is killed
+    # by the fork-flush tests (`>` to `==` and `<`).
+    "replace > with >= in LifecycleDurableLocalRuntime<'_, S>::flush_fork_source$",
+    # #3475 busy wait: `now() < deadline` against `now() <= deadline` differ
+    # only at the one nanosecond the monotonic clock equals the deadline, which
+    # no test can land on. The guard itself is killed both ways (`true`: the
+    # wait never ends; `false`: a busy source refuses at once).
+    "replace < with <= in retry_while_branch_busy_off_lock",
 ]

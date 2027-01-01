@@ -1849,6 +1849,73 @@ fn rewrite_conflict_is_same_branch_adjacent_level() {
     );
 }
 
+/// #3475: a fork waits out a flush in flight on its source, one scoped to the
+/// source or to every branch. Other work, on the source or on every branch,
+/// does not hold it, and neither does another branch's flush.
+#[test]
+fn an_active_flush_of_the_branch_or_of_every_branch_holds_its_fork() {
+    let open = open_state();
+    let branch = branch_id(0x62);
+    let other = branch_id(0x63);
+    let flush_every_branch = || {
+        MaintenanceTaskRequest::new(
+            MaintenanceTaskKind::Flush,
+            MaintenanceTaskPriority::Normal,
+            MaintenanceTaskScope::Global,
+            MaintenanceTaskPolicy::coalescing_for_kind(MaintenanceTaskKind::Flush),
+        )
+        .expect("a flush of every branch")
+    };
+    for (case, request, holds_branch, holds_other) in [
+        (
+            "a flush of the branch",
+            MaintenanceTaskRequest::flush(branch),
+            true,
+            false,
+        ),
+        ("a flush of every branch", flush_every_branch(), true, true),
+        (
+            "another branch's flush",
+            MaintenanceTaskRequest::flush(other),
+            false,
+            true,
+        ),
+        (
+            "other work on the branch",
+            MaintenanceTaskRequest::purge_quarantine(branch),
+            false,
+            false,
+        ),
+        (
+            "other work on every branch",
+            MaintenanceTaskRequest::health_collection(),
+            false,
+            false,
+        ),
+    ] {
+        let mut executor = LifecycleMaintenanceExecutor::new(8).expect("executor");
+        executor.enqueue(open, request).expect("enqueue");
+        assert!(
+            !executor.has_active_flush_for_branch(branch),
+            "{case}: a queued task is not in flight"
+        );
+        executor
+            .start_next_matching(open, |_| true)
+            .expect("start ok")
+            .expect("the task starts");
+        assert_eq!(
+            executor.has_active_flush_for_branch(branch),
+            holds_branch,
+            "{case}"
+        );
+        assert_eq!(
+            executor.has_active_flush_for_branch(other),
+            holds_other,
+            "{case}"
+        );
+    }
+}
+
 /// Space-reclamation contract §3.1 (slice 3): the reclaim set drains before
 /// close; everything else is canceled at close.
 #[test]
