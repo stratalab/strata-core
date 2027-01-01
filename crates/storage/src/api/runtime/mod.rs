@@ -4159,6 +4159,12 @@ fn durable_commit_throttle_delay_millis<S>(
 /// consumed by the group execution, so the leader captures each member's byte estimate before
 /// executing and each member's admission snapshot as it completes, then computes the delay
 /// from the post-group runtime state — the same inputs a solo commit reads under the lock.
+#[allow(
+    clippy::large_types_passed_by_value,
+    reason = "the admission outcome is Copy and, on 64-bit targets, sits just over the \
+              limit since a suggested materialization carries its branch generation \
+              (#3934); the commit path keeps passing it by value"
+)]
 fn durable_commit_throttle_delay_millis_from_bytes<S>(
     runtime: &LifecycleDurableLocalRuntime<'_, S>,
     batch_bytes: u64,

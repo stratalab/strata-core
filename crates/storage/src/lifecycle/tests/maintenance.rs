@@ -1985,3 +1985,57 @@ fn close_time_enqueue_admits_only_drain_before_close_tasks_in_closing_state() {
     );
     assert_eq!(executor.status().pending_tasks(), 1);
 }
+
+/// #3934: the stale-materialization decision, as a truth table. A deleted
+/// branch is always stale; otherwise only a bound generation the branch no
+/// longer holds is. No bound generation, or no descriptor now, is not judged.
+#[test]
+fn materialization_binding_staleness_truth_table() {
+    use crate::lifecycle::maintenance::materialization_binding_is_stale;
+    let one = crate::commit::CommitBranchGeneration::new(1).expect("generation");
+    let two = crate::commit::CommitBranchGeneration::new(2).expect("generation");
+    for (bound, current, deleted, stale) in [
+        (Some(one), Some(one), false, false),
+        (Some(one), Some(two), false, true),
+        (Some(two), Some(one), false, true),
+        (Some(one), Some(one), true, true),
+        (Some(one), Some(two), true, true),
+        (None, Some(one), false, false),
+        (None, Some(one), true, true),
+        (Some(one), None, false, false),
+        (None, None, false, false),
+        (None, None, true, true),
+    ] {
+        assert_eq!(
+            materialization_binding_is_stale(bound, current, deleted),
+            stale,
+            "bound={bound:?} current={current:?} deleted={deleted}"
+        );
+    }
+}
+
+/// #3934: the coalesce key itself. Two requests stamped with one generation
+/// share a key, two of different generations do not, and only a
+/// materialization carries a generation. The runtimes stamp the generation
+/// before the queue's coalesce lookup (`with_current_materialization_generation`);
+/// `test_a_live_forks_materialization_requests_coalesce` and its cache twin
+/// pin that end to end.
+#[test]
+fn materialization_generation_keys_coalescing() {
+    let one = crate::commit::CommitBranchGeneration::new(1).expect("generation");
+    let two = crate::commit::CommitBranchGeneration::new(2).expect("generation");
+    let request = |generation| {
+        MaintenanceTaskRequest::materialization(branch_id(0x44))
+            .with_materialization_generation(generation)
+            .expect("a materialization takes a generation")
+    };
+    assert_eq!(request(one).coalesce_key(), request(one).coalesce_key());
+    assert_ne!(request(one).coalesce_key(), request(two).coalesce_key());
+    assert_eq!(request(two).materialization_generation(), Some(two));
+    assert_eq!(
+        MaintenanceTaskRequest::flush(branch_id(0x44)).with_materialization_generation(one),
+        Err(LifecycleError::MaintenanceTaskFailed {
+            reason: "a materialization generation requires a materialization task",
+        })
+    );
+}

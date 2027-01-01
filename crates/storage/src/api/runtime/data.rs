@@ -21,6 +21,12 @@ use crate::timeline_index::WallClockResolution;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+#[allow(
+    clippy::large_types_passed_by_value,
+    reason = "the admission outcome is Copy and, on 64-bit targets, sits just over the \
+              limit since a suggested materialization carries its branch generation \
+              (#3934); the commit path keeps passing it by value"
+)]
 pub(super) fn map_commit_summary(
     outcome: &crate::commit::CommitOutcome,
     admission: Option<LifecycleWriteAdmissionOutcome>,
@@ -51,6 +57,12 @@ pub(super) fn map_commit_summary(
     .with_admission_summary(map_commit_admission_summary(admission)))
 }
 
+#[allow(
+    clippy::large_types_passed_by_value,
+    reason = "the admission outcome is Copy and, on 64-bit targets, sits just over the \
+              limit since a suggested materialization carries its branch generation \
+              (#3934); the commit path keeps passing it by value"
+)]
 pub(super) const fn map_commit_admission_summary(
     admission: Option<LifecycleWriteAdmissionOutcome>,
 ) -> CommitAdmissionSummary {

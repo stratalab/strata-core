@@ -8301,6 +8301,250 @@ fn deterministic_durable_options() -> StorageOpenOptions {
         .with_maintenance_scheduling_policy(StorageMaintenanceSchedulingPolicy::DeterministicInline)
 }
 
+/// #3934 scaffolding: fork `child` off the flushed default branch, queue its
+/// materialization (bound to its one inherited layer), then delete it, and
+/// with `recreate` create the id again as an empty branch holding one row.
+fn queue_a_fork_materialization_then_delete(
+    runtime: &mut StorageRuntime<'_>,
+    child: BranchId,
+    recreate: bool,
+) {
+    runtime
+        .commit(&put_batch(b"parent-row", b"parent"))
+        .expect("seed the parent");
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        ))
+        .expect("flush the parent");
+    fork_branch(runtime, child);
+    assert_eq!(
+        runtime
+            .branch_source_layout_for_test(child)
+            .expect("child layout")
+            .inherited_layers(),
+        1,
+        "the child references its parent's tables"
+    );
+    runtime
+        .enqueue_maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Materialize,
+            MaintenanceScope::Branch(child),
+        ))
+        .expect("enqueue the child's materialization");
+    runtime
+        .branch(&BranchRequest::new(
+            child,
+            BranchAction::Delete,
+            Some(BranchGeneration::new(1)),
+        ))
+        .expect("delete the child");
+    if recreate {
+        runtime
+            .branch(&BranchRequest::new(
+                child,
+                BranchAction::Create,
+                Some(BranchGeneration::new(2)),
+            ))
+            .expect("recreate the id as an empty branch");
+        runtime
+            .commit(&put_batch_for(child, b"own-row", b"own"))
+            .expect("commit to the recreated branch");
+    }
+}
+
+/// #3934: a delete leaves the branch's queued maintenance in the queue. The
+/// drain that meets it completes: the task is cancelled, as a flush or a
+/// compaction of a deleted branch is. With the id recreated, the task, bound to
+/// a layer of the dead generation, is cancelled too; it never reaches the new
+/// generation, which keeps serving its own rows.
+fn assert_a_dead_generations_materialization_is_cancelled(
+    runtime: &mut StorageRuntime<'_>,
+    child: BranchId,
+    recreate: bool,
+) {
+    queue_a_fork_materialization_then_delete(runtime, child, recreate);
+
+    let drain = runtime
+        .drain_maintenance()
+        .expect("the drain completes past the dead generation's task");
+    let materializations: Vec<_> = drain
+        .outcomes()
+        .iter()
+        .filter(|outcome| outcome.task() == MaintenanceTask::Materialize)
+        .map(super::super::maintenance::MaintenanceSummary::status)
+        .collect();
+    assert_eq!(
+        materializations,
+        vec![MaintenanceSummaryStatus::Canceled],
+        "the dead generation's materialization is cancelled: {drain:?}"
+    );
+    if recreate {
+        let row = runtime
+            .read_point(&PointReadRequest::new(
+                child,
+                engine_space(),
+                api_key(b"own-row"),
+                ReadBound::Latest,
+            ))
+            .expect("read the recreated branch");
+        assert_eq!(
+            row.row()
+                .and_then(|row| row.value().map(|value| value.as_bytes().to_vec())),
+            Some(b"own".to_vec())
+        );
+    }
+}
+
+/// #3934, direction control: an id recreated by a fork holds a layer of its
+/// own at the index its dead generation's queued task names. Its own
+/// materialization neither folds into that task nor is cancelled with it:
+/// the drain cancels the dead generation's task and completes the new one,
+/// which leaves the child owning its rows.
+#[test]
+#[cfg(feature = "localfs")]
+fn test_a_recreated_forks_own_materialization_runs_beside_its_dead_generations() {
+    let (_backend, mut runtime) = open_durable_runtime_with_backend(
+        "maintenance-recreated-fork-own-materialization",
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            ),
+    );
+    let child = branch_with(0x7e);
+    queue_a_fork_materialization_then_delete(&mut runtime, child, false);
+    runtime
+        .branch(&BranchRequest::new(
+            child,
+            BranchAction::ForkCurrent { source: branch() },
+            Some(BranchGeneration::new(2)),
+        ))
+        .expect("fork into the dead id");
+    runtime
+        .enqueue_maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Materialize,
+            MaintenanceScope::Branch(child),
+        ))
+        .expect("enqueue the new generation's materialization");
+
+    let drain = runtime.drain_maintenance().expect("drain");
+    let mut materializations: Vec<_> = drain
+        .outcomes()
+        .iter()
+        .filter(|outcome| outcome.task() == MaintenanceTask::Materialize)
+        .map(super::super::maintenance::MaintenanceSummary::status)
+        .collect();
+    materializations.sort_by_key(|status| format!("{status:?}"));
+    assert_eq!(
+        materializations,
+        vec![
+            MaintenanceSummaryStatus::Canceled,
+            MaintenanceSummaryStatus::Completed
+        ],
+        "{drain:?}"
+    );
+    assert_eq!(
+        runtime
+            .branch_source_layout_for_test(child)
+            .expect("child layout")
+            .inherited_layers(),
+        0,
+        "the new generation materialized its own layer"
+    );
+}
+
+/// #3934, direction control: binding a materialization to its branch's
+/// generation must not stop a live branch's repeated requests from coalescing.
+/// Post-commit coverage re-enqueues a fork's materialization on every commit;
+/// each must fold into the one queued task.
+fn assert_a_live_forks_materialization_requests_coalesce(runtime: &mut StorageRuntime<'_>) {
+    let child = branch_with(0x7f);
+    runtime
+        .commit(&put_batch(b"parent-row", b"parent"))
+        .expect("seed the parent");
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch()),
+        ))
+        .expect("flush the parent");
+    fork_branch(runtime, child);
+    let request = MaintenanceRequest::new(
+        MaintenanceTask::Materialize,
+        MaintenanceScope::Branch(child),
+    );
+    let first = runtime
+        .enqueue_maintenance(&request)
+        .expect("first enqueue");
+    let second = runtime
+        .enqueue_maintenance(&request)
+        .expect("second enqueue");
+    assert_eq!(
+        second.pending_tasks(),
+        first.pending_tasks(),
+        "the second request adds no task: {second:?}"
+    );
+    assert_eq!(second.coalesced(), first.coalesced() + 1, "{second:?}");
+}
+
+#[test]
+#[cfg(feature = "localfs")]
+fn test_a_live_forks_materialization_requests_coalesce() {
+    let (_backend, mut runtime) = open_durable_runtime_with_backend(
+        "maintenance-live-fork-materialization-coalesces",
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            ),
+    );
+    assert_a_live_forks_materialization_requests_coalesce(&mut runtime);
+}
+
+#[test]
+fn test_a_live_cache_forks_materialization_requests_coalesce() {
+    let mut runtime = open_manual_runtime();
+    assert_a_live_forks_materialization_requests_coalesce(&mut runtime);
+}
+
+#[test]
+#[cfg(feature = "localfs")]
+fn test_a_deleted_branchs_queued_materialization_is_cancelled() {
+    let (_backend, mut runtime) = open_durable_runtime_with_backend(
+        "maintenance-deleted-branch-stale-materialization",
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            ),
+    );
+    assert_a_dead_generations_materialization_is_cancelled(&mut runtime, branch_with(0x7a), false);
+}
+
+#[test]
+#[cfg(feature = "localfs")]
+fn test_a_recreated_branch_cancels_its_dead_generations_materialization() {
+    let (_backend, mut runtime) = open_durable_runtime_with_backend(
+        "maintenance-recreated-branch-stale-materialization",
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(
+                StorageMaintenanceSchedulingPolicy::EvaluateAndEnqueue,
+            ),
+    );
+    assert_a_dead_generations_materialization_is_cancelled(&mut runtime, branch_with(0x7b), true);
+}
+
+#[test]
+fn test_a_cache_branchs_queued_materialization_is_cancelled_by_its_delete() {
+    let mut runtime = open_manual_runtime();
+    assert_a_dead_generations_materialization_is_cancelled(&mut runtime, branch_with(0x7c), false);
+}
+
+#[test]
+fn test_a_recreated_cache_branch_cancels_its_dead_generations_materialization() {
+    let mut runtime = open_manual_runtime();
+    assert_a_dead_generations_materialization_is_cancelled(&mut runtime, branch_with(0x7d), true);
+}
+
 #[cfg(feature = "localfs")]
 fn branch_request(branch_id: BranchId, action: BranchAction) -> BranchRequest {
     BranchRequest::new(branch_id, action, Some(BranchGeneration::new(1)))

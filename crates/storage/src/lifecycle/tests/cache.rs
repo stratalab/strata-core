@@ -832,7 +832,7 @@ fn cache_background_compaction_deleted_branch_finishes_stale_and_clears_active_t
 
 #[cfg(feature = "perf-trace")]
 #[test]
-fn cache_background_materialization_deleted_branch_finishes_stale_and_clears_active_task() {
+fn cache_background_materialization_deleted_branch_is_cancelled_and_clears_active_task() {
     let _capture = crate::observability::perf_trace::begin_test_capture();
     let parent = branch_id(0x9c);
     let child = branch_id(0x9d);
@@ -890,17 +890,15 @@ fn cache_background_materialization_deleted_branch_finishes_stale_and_clears_act
         .finish_background_maintenance(prepared)
         .expect("finish stale background materialization");
 
-    assert_eq!(outcome.status(), MaintenanceOutcomeStatus::Deferred);
-    assert_eq!(
-        outcome.reason(),
-        Some("background maintenance candidate became stale before publish")
-    );
-    assert!(outcome.retryable());
+    // #3934: cancelled, not deferred: a deferred retry would run against a
+    // recreated id's new generation, whose layers are not the ones built.
+    assert_eq!(outcome.status(), MaintenanceOutcomeStatus::Canceled);
+    assert!(!outcome.retryable());
     let status = runtime.maintenance_status();
     assert_eq!(status.active_task(), None);
     assert_eq!(status.pending_tasks(), 0);
     let perf = crate::observability::perf_trace::snapshot();
-    assert_eq!(perf.lifecycle_background_candidate_stale_deferred(), 1);
+    assert_eq!(perf.lifecycle_background_candidate_stale_deferred(), 0);
 }
 
 #[cfg(feature = "perf-trace")]
@@ -3717,5 +3715,62 @@ impl Backend for CountingBackend {
         _mode: PublishMode,
     ) -> PublishResult<PublishOutcome> {
         Err(PublishError::unsupported(name, self.unsupported()))
+    }
+}
+
+/// #3934: a cache background worker that starts a materialization whose
+/// branch was deleted, or whose id was recreated, after the enqueue cancels
+/// it at the start instead of running it against the new generation.
+#[test]
+fn cache_background_materialization_of_a_dead_generation_is_cancelled_at_start() {
+    for recreate in [false, true] {
+        let parent = branch_id(0xa1);
+        let child = branch_id(0xa2);
+        let backend = MemoryBackend::new();
+        let mut runtime = open_runtime(parent, &backend);
+        commit_cache_put(&mut runtime, parent, b"stale-materialize-parent", 1_000);
+        runtime
+            .rotate_active_for_branch_for_maintenance(parent)
+            .expect("rotate parent active table");
+        runtime
+            .enqueue_maintenance(MaintenanceTaskRequest::flush(parent))
+            .expect("enqueue parent flush");
+        run_queued_flush(&mut runtime);
+        let one = CommitBranchGeneration::new(1).expect("generation");
+        runtime
+            .fork_current(parent, child, one, None)
+            .expect("fork child from flushed parent");
+        runtime
+            .enqueue_maintenance(MaintenanceTaskRequest::materialization(child))
+            .expect("enqueue materialization");
+        let deleted_at = Some(runtime.visible_version());
+        runtime
+            .delete_branch(child, CommitBranchGenerationGuard::exact(one), deleted_at)
+            .expect("delete the child");
+        if recreate {
+            let created_at = Some(runtime.visible_version());
+            runtime
+                .create_branch(
+                    child,
+                    CommitBranchGeneration::new(2).expect("generation"),
+                    created_at,
+                )
+                .expect("recreate the child's id");
+        }
+
+        let step = runtime
+            .start_next_background_table_rewrite_maintenance()
+            .expect("start the background rewrite")
+            .expect("the queued materialization starts");
+        let CacheBackgroundMaintenanceStep::Completed(outcome) = step else {
+            panic!("recreate={recreate}: the stale task must finish at its start");
+        };
+        assert_eq!(
+            outcome.status(),
+            MaintenanceOutcomeStatus::Canceled,
+            "recreate={recreate}: {outcome:?}"
+        );
+        assert_eq!(runtime.maintenance_status().active_task(), None);
+        assert_eq!(runtime.maintenance_status().pending_tasks(), 0);
     }
 }

@@ -2313,6 +2313,19 @@ the foreground runner (started after delete), the background starter (started af
 delete), and the background publish phase (deleted between the off-lock build and the
 install — the built objects are unreferenced and the sweep reclaims them).
 
+A materialization names more than its branch: one inherited layer of the generation it
+was enqueued for, and once the id is recreated the branch's descriptor is no longer
+Deleted, so the deleted-scope check alone cannot see that the layer died with the old
+generation. A materialization therefore carries the generation of its branch
+(`materialization_generation`). The runtime stamps it in `enqueue_maintenance`, before
+the queue's coalesce lookup, and it is part of the coalesce key: a live branch's
+repeated requests fold into its one queued task, and a recreated branch's own request
+never folds into the dead generation's. Its consumption points cancel it when the
+branch is Deleted *or* holds another generation (#3934: before, the foreground drain
+failed with `InvalidRuntimeState { reason: "deleted" }` on a deleted branch and with
+`failed_precondition.lifecycle.branch_runtime` on a recreated one). Cache mode cancels a
+stale materialization at the same three points.
+
 **Audit**: a new structural deferral is one function consulted by the enqueue, pacing
 and execution sites alike (raw predicates private, so a divergent consumer is
 uncompilable), with a guard test pinning that shape and an anti-churn test; never
@@ -2329,7 +2342,19 @@ the end-to-end repro, and `test_a_fork_recovers_from_a_checkpoint_and_its_wal_ta
 starter, `begin_flush_publish`, and `begin_compaction_publish`
 (`lifecycle/durable/maintenance.rs`);
 `drain_cancels_branch_scoped_compaction_enqueued_before_the_branch_was_deleted`
-(api/tests/branch.rs) pins the drain surface across the race,
+(api/tests/branch.rs) pins the drain surface across the race. Stale-materialization
+cancel: `with_current_materialization_generation` stamps the generation and
+`materialization_task_is_stale` over
+`materialization_binding_is_stale` (`lifecycle/maintenance.rs`, truth-tabled by
+`materialization_binding_staleness_truth_table`), consulted by
+`run_materialization_maintenance_task`, `start_background_materialization_task` and
+`begin_materialization_publish` (durable) and by the cache runner, starter and
+`finish_background_materialization_task`; the four
+`test_a_*_materialization_is_cancelled*` / `*_cancels_its_dead_generations_materialization`
+tests (api/tests/maintenance.rs) pin the drain in both modes;
+`test_a_recreated_forks_own_materialization_runs_beside_its_dead_generations` and
+`test_a_live_forks_materialization_requests_coalesce` (with its cache twin) are the
+direction controls. Finally,
 `branch_is_deleted_answers_only_for_surviving_deleted_descriptors`
 (lifecycle/tests/branch_lifecycle/delete.rs) pins the predicate truth table. The
 whole-DB DST deep seeds 24 30 38 88 122 220 237 332 364 are the volume lane.

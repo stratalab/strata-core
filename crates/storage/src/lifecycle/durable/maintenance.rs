@@ -40,7 +40,9 @@ use crate::lifecycle::flush::{
     prepare_durable_flush_drain_with_budget, PreparedDurableFlushDrain,
 };
 use crate::lifecycle::maintenance::{
+    materialization_task_is_stale,
     schedule_post_commit_maintenance as schedule_suggested_post_commit_maintenance,
+    stale_materialization_canceled_outcome, with_current_materialization_generation,
     MAINTENANCE_COVERAGE_IDLE_ROUND_LIMIT,
 };
 use crate::lifecycle::retention::{
@@ -1677,6 +1679,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         let budget = self.budget.clone();
         let maintenance_status = self.maintenance.status();
         let state = self.state;
+        let request = with_current_materialization_generation(&self.branch_catalog, request)?;
         {
             let maintenance = &mut self.maintenance;
             let branch_catalog = &mut self.branch_catalog;
@@ -2652,6 +2655,12 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         branch_id: BranchId,
         prepared: PreparedDurableMaterialization,
     ) -> PreparedPublishStep<'a> {
+        // #3934: the branch was deleted, or its id recreated, while the build
+        // ran off the lock. Cancel; the built objects are unreferenced and the
+        // sweep reclaims them.
+        if materialization_task_is_stale(&self.branch_catalog, task) {
+            return self.finish_locked_publish(task, stale_materialization_canceled_outcome());
+        }
         let install: LifecycleResult<LifecycleMaterializationOutcome> = (|| {
             let generation = self
                 .branch_catalog
@@ -4060,6 +4069,24 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             return Ok(None);
         };
         let branch_id = branch_id_from_inherited_layer_task(task)?;
+        // #3934: a delete leaves the task queued. With its branch deleted or
+        // its id recreated, the layer it names died with the old generation:
+        // consume the task as Canceled instead of failing the drain.
+        if materialization_task_is_stale(&self.branch_catalog, task) {
+            let Some(task) = self
+                .maintenance
+                .start_next_matching(state, |queued| queued.id() == task_id)?
+            else {
+                return Ok(None);
+            };
+            let outcome = self.maintenance.finish_started(
+                task,
+                stale_materialization_canceled_outcome(),
+                false,
+            )?;
+            self.record_optional_maintenance_health(&Ok(Some(outcome.clone())));
+            return Ok(Some(outcome));
+        }
         let table_builder_config = self.materialization_table_builder_config()?;
         // Hold the per-branch publish slot across this foreground materialization so its manifest
         // fsync cannot run concurrently with a background off-lock fsync for the same branch.
@@ -4135,6 +4162,16 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         else {
             return Ok(None);
         };
+        // #3934: the foreground runner's stale-task cancel.
+        if materialization_task_is_stale(&self.branch_catalog, task) {
+            let outcome = self.maintenance.finish_started(
+                task,
+                stale_materialization_canceled_outcome(),
+                false,
+            )?;
+            self.record_optional_maintenance_health(&Ok(Some(outcome.clone())));
+            return Ok(Some(DurableBackgroundMaintenanceStep::completed(outcome)));
+        }
         let request = materialization_request_from_maintenance_task(&task)?;
         let generation = match self.branch_catalog.registry().lookup(branch_id) {
             Ok(descriptor) => descriptor.generation(),
