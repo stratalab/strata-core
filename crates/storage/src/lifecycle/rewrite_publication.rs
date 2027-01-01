@@ -28,7 +28,10 @@ use crate::service::{
     TableManifestService, TableObjectFacts, TableObjectReadError, TableObjectReaderService,
     TableObjectService, TableObjectServiceError,
 };
-use crate::table::{BuiltTableArtifact, TableCompactionReport, TableKeyBounds, TableReaderConfig};
+use crate::table::{
+    BuiltTableArtifact, TableBuilderConfig, TableCompactionReport, TableKeyBounds,
+    TableReaderConfig,
+};
 use strata_core::BranchId;
 
 pub(crate) struct PreparedDurableCompaction {
@@ -595,6 +598,8 @@ fn compaction_request_with_durable_budget_target(
     Ok(request.with_table_compaction_config(config))
 }
 
+// The return types below are spelled out rather than `LifecycleResult` so the mutation gate can
+// build their `Ok`/`Err` mutants (#3337).
 pub(crate) fn materialize_durable_branch_manifest_backed(
     branch: &mut BranchLocalState,
     table_service: &TableObjectService<'_>,
@@ -602,10 +607,11 @@ pub(crate) fn materialize_durable_branch_manifest_backed(
     manifest_service: &TableManifestService<'_>,
     catalog: &mut LifecycleDurableTableCatalog,
     request: &LifecycleMaterializationRequest,
+    table_builder_config: TableBuilderConfig,
     budget: Option<&StorageBudgetLedger>,
     sweep_staged: &super::durable::InFlightTableOutputs,
-) -> LifecycleResult<LifecycleMaterializationOutcome> {
-    let build = match begin_durable_materialization_build(branch, request)? {
+) -> Result<LifecycleMaterializationOutcome, LifecycleError> {
+    let build = match begin_durable_materialization_build(branch, request, table_builder_config)? {
         DurableMaterializationBegin::Deferred(outcome) => return Ok(*outcome),
         DurableMaterializationBegin::Build(build) => *build,
     };
@@ -623,10 +629,13 @@ pub(crate) fn materialize_durable_branch_manifest_backed(
     )
 }
 
+/// #3927: `table_builder_config` is how the output tables are built: the durable lifecycle's
+/// codec, filter and block bytes, the config every flush and compaction table is built with.
 pub(crate) fn begin_durable_materialization_build(
     branch: &mut BranchLocalState,
     request: &LifecycleMaterializationRequest,
-) -> LifecycleResult<DurableMaterializationBegin> {
+    table_builder_config: TableBuilderConfig,
+) -> Result<DurableMaterializationBegin, LifecycleError> {
     let request = request
         .clone()
         .with_durability(LifecycleTableRewriteDurability::DurableTableManifestBacked);
@@ -642,6 +651,7 @@ pub(crate) fn begin_durable_materialization_build(
     }
     let (materialization_handle, reachability_snapshot, branch_request) =
         materialization_binding_and_request(branch, &request)?;
+    let branch_request = branch_request.with_table_builder_config(table_builder_config);
     Ok(DurableMaterializationBegin::Build(Box::new(
         DurableMaterializationBuild {
             request,

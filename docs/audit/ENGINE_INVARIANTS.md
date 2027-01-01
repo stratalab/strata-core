@@ -11,7 +11,7 @@
 > **Maintenance**: Update when the *architecture* changes, not when code is refactored.
 > If a new compaction strategy is added, add invariants for it. If a function is renamed, do nothing.
 >
-> **Categories**: LSM (8), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (22), NAME (6) = 102 entries, 101 active
+> **Categories**: LSM (9), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (22), NAME (6) = 103 entries, 102 active
 >
 > **2026-08-19 V1 refresh**: a four-way audit of every entry against the post-promotion codebase
 > re-anchored the pre-V1 families (LSM/CMP/COW/MVCC/ACID/ARCH/SCALE) to V1 mechanisms, retired
@@ -130,6 +130,33 @@ inside table machinery.
 **Audit**: Verify the memtable insert rejects duplicate internal keys (`table/mutable.rs`),
 sorted-unique validation runs at table build (`table/key.rs`), and compaction's global
 duplicate pass fails closed (`table/compaction.rs`).
+
+### LSM-009: Every durable table object is built with the lifecycle's builder config
+
+Every table object a durable database writes is built with the lifecycle's table builder
+config (`lifecycle_table_builder_config`): the configured codec (Zstd by default, #3499), a
+bloom filter (W2.2), and the configured data-block byte target (B2). A table built with
+`TableBuilderConfig::default()` instead is uncompressed and unfiltered: still correct to
+read, because each block frame names its own codec, but larger on disk and slower to probe.
+Until #3927 materialization did this, and a fork of a fork that materialized wrote 256 MB for
+a 16 MB dataset.
+
+Because the config decides an output's bytes, it is also part of the output's name wherever
+names are derived rather than content-hashed (NAME-001): compaction folds it into its id hash
+(#3469), and materialization into its output prefix (#3927).
+
+**Audit**: Find the producers behind the two table-object publish paths
+(`publish_or_load_existing` in `lifecycle/flush.rs`, `publish_or_load_rewrite_output` in
+`lifecycle/rewrite_publication.rs`): flush, the eager fork rebuild
+(`lifecycle/durable/bootstrap.rs`), compaction (`with_table_builder_config` in
+`lifecycle/compaction.rs`) and materialization (the required `table_builder_config` parameter
+of `begin_durable_materialization_build`). Verify each builds with
+`lifecycle_table_builder_config`. Verify every other production `TableBuilderConfig::default()`
+is either a request default the durable lifecycle overrides, or builds in memory only (cache
+mode, snapshot installs). Tests: `zstd_flush_shrinks_on_disk_tables_versus_uncompressed`,
+`test_a_foreground_materialization_compresses_its_tables_with_the_configured_codec`,
+`test_a_background_materialization_compresses_its_tables_with_the_configured_codec` and
+`test_every_materialized_table_carries_a_bloom_filter` (`api/tests/maintenance.rs`).
 
 ---
 
@@ -1824,6 +1851,8 @@ WA = W_wal + W_ckpt + c × (1 + W_L0 + Σ W_mid + W_term) + W_q
 - `W_wal ≈ 1`: the WAL is written once and is not compressed.
 - `W_ckpt ≤ 0.25`: at most a 64 MiB delta per 256 MiB of retained WAL, plus one per clean close.
 - `c` is the Zstd table ratio.
+- Fork materialization is outside the formula: it writes a fork child's inherited rows once
+  more, into tables the child owns, at `c` since #3927 (LSM-009).
 - `W_L0 ≤ 1 + |L1| / (P − |L1|)`.
 - Each of the five middle crossings costs 0 (a metadata-only move) to `1 + 3T/S`.
 - `W_term ≈ 1 + D / P`, where `D` is the terminal-level bytes and `P ≈ min(256 MiB, 4R + |L1|)` is
@@ -2546,8 +2575,10 @@ for everything else: a FRESH output's read failure (its name is sweep-pinned by 
 in-flight registry, so it cannot legally vanish) and an adopted object that still EXISTS
 with conflicting bytes (a content conflict on a content-deterministic id is corruption).
 That last arm is sound only because compaction output ids are CONTENT-COMPLETE (#3469).
-Materialization output ids are positional (`{prefix}-layer-{i}-table-{n}`) and are not;
-whether two different contents can reach one materialization id is unchecked (NAME-001).
+Materialization output ids are positional (`{prefix}-layer-{i}-table-{n}`) and are not. Their
+prefix folds the builder config (#3927), so a retry under another codec or block size never
+meets an earlier session's bytes; whether two different contents can reach one materialization
+id otherwise is unchecked (NAME-001).
 For compaction, the id hash folds every input that decides the output's bytes — source table ids, the
 compaction and builder configs (split target, output bound, block size, rows per block,
 codec, filter frame), the grandparent cut hints, the row policy with the proof floors it
@@ -3323,9 +3354,15 @@ bytes.
   `publish_or_load_rewrite_output`, which compares the existing object with the built bytes
   (`require_exact_bytes`) and fails closed on a mismatch.
   - Compaction ids are content-complete (DUR-016, #3469).
-  - Materialization ids are positional (`{prefix}-layer-{i}-table-{n}`), and the prefix names
-    no generation of the child. A mismatch there fails closed rather than adopting. Whether
-    two different contents can reach one materialization name is unchecked.
+  - Materialization ids are positional (`{prefix}-layer-{i}-table-{n}`). The prefix carries a
+    fingerprint of the builder config (#3927, LSM-009), so a retry under another codec or block
+    size publishes fresh names, and a retry under the same config reuses the earlier names and
+    adopts their bytes
+    (`test_a_materialization_under_another_codec_does_not_collide_with_an_earlier_sessions_outputs`,
+    `test_a_materialization_under_the_same_codec_adopts_an_earlier_sessions_outputs`). The
+    prefix still names no generation of the child. A mismatch there fails closed rather than
+    adopting. Whether two different contents can otherwise reach one materialization name is
+    unchecked.
 - **Flush and fork: violated.** They adopt through `publish_or_load_existing` on
   `PreconditionFailed` with no byte check, and take the object's facts from the new build
   (`TableObjectService::facts_for_table`). Their ids omit the builder config (block size,

@@ -12,10 +12,10 @@ use crate::branch::read::{BranchMaterializationSource, BranchOwnedTable};
 use crate::observability::perf_trace;
 use crate::row::StorageRow;
 use crate::table::{
-    BuiltTableArtifact, ImmutableTableReader, TableBuilderConfig, TableCompactionInput,
-    TableCompactionMergeCursor, TableCompactionSourceId, TableCursor, TableIdentity,
-    TableInternalKeyBytes, TableReaderConfig, TableRow, TableRuntimeError, TableRuntimeResult,
-    TableStreamingArtifactBuilder, TableStreamingArtifactReport,
+    BuiltTableArtifact, ImmutableTableReader, OutputContentHasher, TableBuilderConfig,
+    TableCompactionInput, TableCompactionMergeCursor, TableCompactionSourceId, TableCursor,
+    TableIdentity, TableInternalKeyBytes, TableReaderConfig, TableRow, TableRuntimeError,
+    TableRuntimeResult, TableStreamingArtifactBuilder, TableStreamingArtifactReport,
 };
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -81,6 +81,9 @@ pub(crate) struct BranchMaterializationRequest {
     source_branch_id: Option<BranchId>,
     fork_version: Option<CommitVersion>,
     output_identity_prefix: String,
+    /// #3927: how the output tables are built. The durable lifecycle stamps its
+    /// own config (codec, filter, block bytes), as it does for compaction.
+    table_builder_config: TableBuilderConfig,
 }
 
 impl BranchMaterializationRequest {
@@ -157,6 +160,7 @@ impl BranchMaterializationRequest {
             source_branch_id,
             fork_version,
             output_identity_prefix,
+            table_builder_config: TableBuilderConfig::default(),
         })
     }
 
@@ -180,6 +184,32 @@ impl BranchMaterializationRequest {
 
     pub(crate) fn output_identity_prefix(&self) -> &str {
         &self.output_identity_prefix
+    }
+
+    pub(crate) const fn table_builder_config(&self) -> TableBuilderConfig {
+        self.table_builder_config
+    }
+
+    /// The config decides the output tables' bytes, so it is part of their
+    /// names: the output prefix gains the config's fingerprint. A retry under
+    /// another config (another codec or block size than an orphan an earlier
+    /// session left) then publishes distinct names instead of colliding with
+    /// bytes it cannot adopt (NAME-001; #3469's rule for compaction outputs).
+    pub(crate) fn with_table_builder_config(
+        mut self,
+        table_builder_config: TableBuilderConfig,
+    ) -> Self {
+        let mut fingerprint = OutputContentHasher::new();
+        for word in table_builder_config.output_content_words() {
+            fingerprint.word(word);
+        }
+        self.output_identity_prefix = format!(
+            "{}-config-{:016x}",
+            self.output_identity_prefix,
+            fingerprint.finish()
+        );
+        self.table_builder_config = table_builder_config;
+        self
     }
 }
 
@@ -416,6 +446,7 @@ impl BranchLocalState {
             MaterializationOutputMode::Build {
                 output_identity_prefix: request.output_identity_prefix(),
                 output_index_start: existing_summary.map_or(0, |summary| summary.next_output_index),
+                table_builder_config: request.table_builder_config(),
             },
         )?;
         Ok(Some(BranchMaterializationPreparedOutput {
@@ -916,6 +947,7 @@ enum MaterializationOutputMode<'a> {
     Build {
         output_identity_prefix: &'a str,
         output_index_start: usize,
+        table_builder_config: TableBuilderConfig,
     },
     Verify {
         artifacts: &'a [BuiltTableArtifact],
@@ -929,6 +961,7 @@ fn materialization_artifact_builder<'a>(
     let MaterializationOutputMode::Build {
         output_identity_prefix,
         output_index_start,
+        table_builder_config,
     } = output_mode
     else {
         return Ok(None);
@@ -941,7 +974,7 @@ fn materialization_artifact_builder<'a>(
             ))
         });
     TableStreamingArtifactBuilder::new(
-        TableBuilderConfig::default(),
+        table_builder_config,
         MATERIALIZATION_ROWS_PER_OUTPUT_TABLE,
         identity_for_output,
     )
