@@ -1260,6 +1260,25 @@ fn open_pruning(
         .map(crate::api::StorageOpenOutcome::into_runtime)
 }
 
+/// [`open_pruning`] with maintenance run inline. For a test that forces a
+/// compaction and reads the floor it left: no background worker can hold the
+/// branch's publish slot (the compaction defers) or claim the queued
+/// compaction (the forced run finds no task) between the test's steps.
+#[cfg(feature = "localfs")]
+fn open_pruning_inline(
+    backend: &'static StorageBackend,
+) -> StorageApiResult<StorageRuntime<'static>> {
+    StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+            .with_version_retention_window(Some(1))
+            .with_maintenance_scheduling_policy(
+                crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            ),
+        backend,
+    )
+    .map(crate::api::StorageOpenOutcome::into_runtime)
+}
+
 #[cfg(feature = "localfs")]
 fn flush_branch(runtime: &mut StorageRuntime<'static>, branch_id: BranchId) {
     runtime
@@ -1393,29 +1412,43 @@ pub(super) fn grow_chain_to_depth_limit(
     source
 }
 
+/// How long [`materialize_all_layers`] waits out deferrals. Generous: a
+/// background publish on a loaded CI runner can hold a slot for a while, and
+/// the wait ends as soon as the chain is gone.
+#[cfg(feature = "localfs")]
+const MATERIALIZE_ALL_LAYERS_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Materializes every inherited layer of `branch_id` with explicit
 /// `Materialize` tasks, the only way a chain materializes (COW-009). Each
 /// retires one layer, or defers while a background manifest publish holds the
-/// branch's slot, and is retried.
+/// branch's slot. That publish frees the slot only once it takes the runtime
+/// lock, which a retry would re-take at once, so a deferral waits for the
+/// background workers to go idle before the retry. Any other outcome fails the
+/// test.
 #[cfg(feature = "localfs")]
 pub(super) fn materialize_all_layers(runtime: &mut StorageRuntime<'static>, branch_id: BranchId) {
-    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
-    for _ in 0..limit * 10 {
-        if chain_depth(runtime, branch_id) == 0 {
-            break;
-        }
-        runtime
+    let deadline = std::time::Instant::now() + MATERIALIZE_ALL_LAYERS_BUDGET;
+    while chain_depth(runtime, branch_id) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} layers left after {MATERIALIZE_ALL_LAYERS_BUDGET:?}",
+            chain_depth(runtime, branch_id)
+        );
+        let outcome = runtime
             .maintenance(&MaintenanceRequest::new(
                 MaintenanceTask::Materialize,
                 MaintenanceScope::Branch(branch_id),
             ))
             .expect("materialize");
+        match outcome.status() {
+            MaintenanceSummaryStatus::Completed => {}
+            MaintenanceSummaryStatus::Deferred => {
+                runtime.wait_background_idle_for_test();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            status => panic!("a materialization ended {status:?}: {outcome:?}"),
+        }
     }
-    assert_eq!(
-        chain_depth(runtime, branch_id),
-        0,
-        "every layer materialized"
-    );
 }
 
 /// #3822/#3913: a fork child rebuilt from its source takes the source's
@@ -1520,7 +1553,7 @@ fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
     let durable = branch_with(0xDC);
     let child_floor = {
-        let mut runtime = open_pruning(backend, false).expect("open");
+        let mut runtime = open_pruning_inline(backend).expect("open");
         runtime.commit(&put_batch(b"root", b"r")).expect("commit");
         let source = grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
         runtime
@@ -1563,7 +1596,7 @@ fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
         child_floor
         // Dropped without a close: a crash.
     };
-    let runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+    let runtime = reopen_after_drop(|| open_pruning_inline(backend)).expect("reopen");
     assert_eq!(
         runtime
             .retained_history_floor_for_test(durable)
@@ -1595,7 +1628,7 @@ fn test_a_durable_fork_child_keeps_versions_its_source_prunes_later() {
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
     let durable = branch_with(0xDA);
     let (source, forked) = {
-        let mut runtime = open_pruning(backend, false).expect("open");
+        let mut runtime = open_pruning_inline(backend).expect("open");
         runtime.commit(&put_batch(b"root", b"r")).expect("commit");
         let source = grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
         let forked = runtime
@@ -1615,6 +1648,8 @@ fn test_a_durable_fork_child_keeps_versions_its_source_prunes_later() {
         // source can.
         materialize_all_layers(&mut runtime, source);
         commit_flushed_versions(&mut runtime, source, 6);
+        // A background publish holding the source's slot would defer the
+        // compaction, which then prunes nothing.
         runtime
             .force_branch_compaction_for_test(source)
             .expect("force pruning compaction");
@@ -1628,7 +1663,7 @@ fn test_a_durable_fork_child_keeps_versions_its_source_prunes_later() {
         (source, forked)
         // Dropped without a close: a crash.
     };
-    let runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+    let runtime = reopen_after_drop(|| open_pruning_inline(backend)).expect("reopen");
     assert!(
         runtime
             .retained_history_floor_for_test(source)
