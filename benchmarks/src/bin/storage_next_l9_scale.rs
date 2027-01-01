@@ -2323,10 +2323,6 @@ fn perf_trace_json(perf_trace: StoragePerfSnapshot) -> serde_json::Value {
         perf_trace.lifecycle_compaction_largest_input_selections()
     );
     field!(
-        "lifecycle_materialization_score_candidates",
-        perf_trace.lifecycle_materialization_score_candidates()
-    );
-    field!(
         "lifecycle_snapshot_floor_advancements",
         perf_trace.lifecycle_snapshot_floor_advancements()
     );
@@ -3059,12 +3055,6 @@ fn source_shape_metrics_json(
             "bottommost": perf_trace.lifecycle_compaction_bottommost_operations(),
         },
     });
-    let lifecycle_materialization = serde_json::json!({
-        "score_candidates": perf_trace.lifecycle_materialization_score_candidates(),
-        "score_layer_index_sum": perf_trace.lifecycle_materialization_score_layer_index_sum(),
-        "score_table_count": perf_trace.lifecycle_materialization_score_table_count(),
-        "score_byte_count": perf_trace.lifecycle_materialization_score_byte_count(),
-    });
     let lifecycle_snapshot_pruning = serde_json::json!({
         "floor_advancements": perf_trace.lifecycle_snapshot_floor_advancements(),
         "floor_implicit_rejections": perf_trace.lifecycle_snapshot_floor_implicit_rejections(),
@@ -3223,7 +3213,6 @@ fn source_shape_metrics_json(
         wal_truncation_failed_segments
     );
     field!("lifecycle_compaction", lifecycle_compaction);
-    field!("lifecycle_materialization", lifecycle_materialization);
     field!("lifecycle_snapshot_pruning", lifecycle_snapshot_pruning);
     field!("post_load_compaction_mode", post_load_compaction_mode);
     field!(

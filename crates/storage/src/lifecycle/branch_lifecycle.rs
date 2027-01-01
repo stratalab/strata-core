@@ -27,7 +27,7 @@ pub(crate) type ForkUnsealedTableBuilder<'a> =
 /// durability contract (delete-guard exemption, stale-manifest removal,
 /// recovery rebuild skip).
 pub(crate) type ForkSealedTableDurability<'a> = &'a dyn Fn(&crate::table::TableIdentity) -> bool;
-use crate::branch::read::BranchOwnedTable;
+use crate::branch::read::{BranchInheritedLayer, BranchOwnedTable};
 use crate::branch::state::snapshot::{
     install_snapshot_rows_into_branches, BranchSnapshotInstallRequest,
 };
@@ -964,9 +964,10 @@ impl LifecycleBranchCatalog {
     }
 
     /// The eager fork fallback: materialize the source's whole `<= V` state
-    /// into fresh child tables. O(dataset) — kept for fork-of-fork sources
-    /// and sources with no sealed `<= V` table to reference (#2527 moved
-    /// every other shape to the hybrid COW path). #3795: in the durable
+    /// into fresh child tables. O(dataset) — kept for a chain past the depth
+    /// limit or outside the shape rules (#3913; #3917 materializes the source
+    /// instead) and for sources with no durable sealed `<= V` table to
+    /// reference (#2527 moved every other shape to the hybrid COW path). #3795: in the durable
     /// runtime only when `durable_eager_fork_child` could not write them.
     fn materialized_fork_child(
         source: &BranchLocalState,
@@ -1109,21 +1110,22 @@ impl LifecycleBranchCatalog {
             });
         }
 
-        // Historical-fork COW (Option A + #2527 hybrid): when the source owns no inherited layers,
-        // build a copy-on-write child that references the source's owned tables at
-        // `fork_version = V` instead of materializing the whole `<= V` state (O(dataset) reads and
-        // a full duplicate — the #2527 seconds-scale `fork_current`). Unsealed `<= V` rows (active/
-        // frozen — bounded by the rotation threshold, so `fork_current` almost always has some) ride
-        // a single small L0 table the caller builds via `unsealed_table_builder`; it shadows the
-        // layer, and its union with the layer is exactly the `<= V` state. The eager snapshot
-        // install remains for: sources that are themselves forks, sources whose `<= V` rows are
-        // entirely unsealed (no table to reference), and callers without a builder.
+        // Historical-fork COW (Option A + #2527 hybrid + #3913 chains): build a copy-on-write child
+        // that references the source's fork chain at `fork_version = V` (its owned tables, then its
+        // own inherited layers, each capped) instead of materializing the whole `<= V` state
+        // (O(dataset) reads and a full duplicate — the #2527 seconds-scale `fork_current`).
+        // Unsealed `<= V` rows (active/frozen — bounded by the rotation threshold, so
+        // `fork_current` almost always has some) ride a single small L0 table the caller builds via
+        // `unsealed_table_builder`; it shadows the chain, and its union with the chain is exactly
+        // the `<= V` state. The eager snapshot install remains for: sources whose `<= V` rows are
+        // entirely unsealed (no table to reference), chains that do not fit a child, and callers
+        // without a builder.
         let has_unsealed = source.has_in_fork_unsealed_rows(fork_version);
-        let cow_structural = cow_fork_structural(source, fork_version, sealed_table_is_durable);
+        let cow_chain = cow_fork_chain(source, fork_version, sealed_table_is_durable)?;
         // #3795: the builder writes the hybrid's unsealed table, or else the
         // eager child's tables; never both.
         let (unsealed_table, eager_builder) = match unsealed_table_builder {
-            Some(builder) if cow_structural && has_unsealed => {
+            Some(builder) if cow_chain.is_some() && has_unsealed => {
                 let rows = source
                     .fork_unsealed_snapshot_rows(fork_version, destination_branch_id)
                     .map_err(branch_error)?;
@@ -1131,10 +1133,10 @@ impl LifecycleBranchCatalog {
             }
             builder => (None, builder),
         };
-        let cow_eligible = cow_structural && (!has_unsealed || unsealed_table.is_some());
-        let (child, inherited_layer_count, inherited_table_count) = if cow_eligible {
+        let cow_chain = cow_chain.filter(|_| !has_unsealed || unsealed_table.is_some());
+        let (child, inherited_layer_count, inherited_table_count) = if let Some(chain) = cow_chain {
             let (mut child, outcome) = source
-                .fork_into_empty_child_at_version(destination_branch_id, fork_version)
+                .fork_into_empty_child_with_chain(destination_branch_id, fork_version, chain)
                 .map_err(branch_error)?;
             if let Some(table) = unsealed_table {
                 // Installed AFTER the layer attach (layers attach only to an
@@ -1482,38 +1484,34 @@ struct LifecycleTableRefDedupKey {
     table_index: usize,
 }
 
-/// #2527/#2855: whether the source qualifies for the hybrid COW fork at
-/// `fork_version` — no inherited layers, at least one in-fork sealed table
-/// (any table with a `<= V` row participates), and every in-fork sealed
-/// table durably cataloged. The durability premise is #2855's: a COW layer
-/// over a VOLATILE table (an eager fork child's materialized table; before
-/// #3903, a checkpoint-recovered base) guarantees the child's fork-time manifest
-/// publish fails ("volatile rewrite output without durable catalog entry"),
-/// leaving a child that LOOKS layered without durable coverage — the eager
-/// path handles those sources instead. `None` (cache mode, no recovery)
+/// #2527/#2855/#3913: the source's fork chain at `fork_version`
+/// ([`BranchLocalState::fork_chain_at`]) when it qualifies for the
+/// copy-on-write fork, `None` when it does not. It qualifies when it holds at
+/// least one table, fits a child (the depth limit and chain-shape rules; one
+/// that does not is copied until materialization makes it fit, #3917), and
+/// every table in it is durably cataloged. The durability premise is #2855's: a
+/// COW layer over a VOLATILE table (an eager fork child's materialized table;
+/// before #3903, a checkpoint-recovered base) guarantees the child's fork-time
+/// manifest publish fails ("volatile rewrite output without durable catalog
+/// entry"), leaving a child that LOOKS layered without durable coverage; the
+/// eager path handles those sources instead. `None` (cache mode, no recovery)
 /// trusts every table.
-fn cow_fork_structural(
+fn cow_fork_chain(
     source: &BranchLocalState,
     fork_version: CommitVersion,
     sealed_table_is_durable: Option<ForkSealedTableDurability<'_>>,
-) -> bool {
-    if !source.inherited_layers().is_empty() {
-        return false;
+) -> Result<Option<Vec<BranchInheritedLayer>>, LifecycleError> {
+    let chain = source.fork_chain_at(fork_version).map_err(branch_error)?;
+    if chain.is_empty() || !source.fork_chain_attaches(&chain) {
+        return Ok(None);
     }
-    let in_fork_sealed: Vec<&BranchOwnedTable> = source
-        .owned_levels()
-        .iter()
-        .flatten()
-        .filter(|table| table.facts().commit_range().min().as_u64() <= fork_version.as_u64())
-        .collect();
-    if in_fork_sealed.is_empty() {
-        return false;
-    }
-    sealed_table_is_durable.is_none_or(|is_durable| {
-        in_fork_sealed
+    let durable = sealed_table_is_durable.is_none_or(|is_durable| {
+        chain
             .iter()
+            .flat_map(|layer| layer.owned_levels().iter().flatten())
             .all(|table| is_durable(table.descriptor().identity()))
-    })
+    });
+    Ok(durable.then_some(chain))
 }
 
 fn table_ref_dedup_key(table_ref: &BranchTableRef) -> LifecycleTableRefDedupKey {

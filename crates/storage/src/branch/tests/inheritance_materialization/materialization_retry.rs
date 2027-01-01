@@ -547,7 +547,7 @@ fn branch_materialization_handle_marks_source_reachability_before_replacement() 
 }
 
 #[test]
-fn branch_materialization_rejects_unavailable_same_source_and_invalid_descriptors() {
+fn branch_materialization_rejects_unavailable_and_invalid_descriptors_but_allows_the_same_source() {
     let source = branch_id(103);
     let child = branch_id(104);
     let unavailable = branch_inherited_layer(
@@ -567,11 +567,11 @@ fn branch_materialization_rejects_unavailable_same_source_and_invalid_descriptor
         InheritedLayerStatus::Active,
         Vec::new(),
     );
+    // #3913: a re-created name attaches its earlier generation's layer.
     let mut same_branch_child = BranchLocalState::empty(child);
-    assert!(matches!(
-        same_branch_child.attach_inherited_layers(vec![same_branch_layer]),
-        Err(BranchRuntimeError::InvalidInheritedLayer { .. }),
-    ));
+    assert!(same_branch_child
+        .attach_inherited_layers(vec![same_branch_layer])
+        .is_ok());
 
     let wrong_source_table = branch_owned_table(
         branch_id(105),

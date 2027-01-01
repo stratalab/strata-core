@@ -142,12 +142,19 @@ child's inherited tables at every open until it materializes (#3816).
 
 A copy-on-write child's inherited layers and floor ride its own table manifest,
 published at fork. An eager child gets its rows as a volatile L0 table instead.
-A fork is eager when its source has inherited layers (any fork of a fork), or
-when the source's tables up to the fork version are not yet durably cataloged
-(an early fork, before the source's first flush publishes its manifest). That
-table is not in the WAL, not in the durable catalog, and not in any manifest. So
-every open re-derives it from the source's recovered state
-(`rebuild_fork_snapshot_rows`). Three defects follow:
+A fork is eager when its chain cannot be used:
+- a table the chain names is not durably cataloged (a source holding a volatile
+  copy, such as an over-budget eager child's);
+- no table the source owns or inherits starts at or below the fork version;
+- the chain would exceed the inherited-layer depth limit (15); or
+- the chain breaks the shape rules (COW-009). This check is defensive: no known
+  sequence of forks, deletes and materializations builds such a chain.
+
+Until #3913 a fork of a fork was eager too; it now references its source's
+chain (COW-009). Before #3795, an eager child's copy was a table that was not
+in the WAL, not in the durable catalog, and not in any manifest (today, only the
+over-budget fallback's copy is). So every open re-derives it from the source's
+recovered state (`rebuild_fork_snapshot_rows`). Three defects followed:
 - The child's floor is not re-inherited, so it reads as `None` after a reopen
   (#3795, `pin_3795_*`).
 - Rows the source has since pruned are gone from the rebuild, and the child's
@@ -213,7 +220,9 @@ comes back with a durable design that every recovery path respects (R4).
   those rows into memory.
 - B: copy-on-write over sources with inherited layers (layer chains). This
   removes most eager forks, but it is a larger change to COW-001..006 and the
-  inherited-layer limits.
+  inherited-layer limits. B was later adopted on top of A, for a fork of a fork
+  whose chain fits the depth limit and names only durable tables (#3915,
+  #3913).
 - C: keep re-derivation and patch each gap: re-inherit the floor at recovery,
   and make the source's clear and prune respect eager dependents. The second
   part couples a source's retention to its children's fork points.

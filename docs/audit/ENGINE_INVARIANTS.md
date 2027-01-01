@@ -530,13 +530,66 @@ with direction controls `fork_child_own_timeline_survives_reopen_through_the_che
 ### COW-009: Fork layer structure and flattening precedence
 
 Inherited-layer attach MUST validate structure: layers nearest-first (fork_version
-descending), unique source ids, none self-referential, none Unavailable
-(`validate_inherited_attach`). Fork snapshot flattening MUST give own rows precedence over
-inherited rows on key collision, and cap each inherited layer's contribution at
+non-increasing), no Unavailable layer, and each (source, fork version) pair at most once.
+That is the durable format's own rule (`validate_inherited_layers` in
+`format/table_manifest.rs`), and one function, `validate_inherited_chain_shape`
+(`branch/state/fork.rs`), checks it for every runtime path that builds or accepts a chain:
+`validate_inherited_attach`, the fork's fit test (`fork_chain_attaches`), and manifest
+recovery's validation and staged install. The read view (`branch/read.rs`
+`validate_inherited_layers`) checks each layer's own contents, not the chain's shape. A source
+may appear more than once, and may be the child's
+own id: a deleted name re-created as a fork of its descendant inherits its earlier generation's
+tables (#3913). The reference kind, never a comparison of branch ids, tells an inherited table
+reference from an owned one (`BranchTableRef`), and the scan cursor rewrites an inherited key
+onto the child without comparing the two ids. Fork snapshot flattening MUST give own rows precedence over inherited rows
+on key collision, and cap each inherited layer's contribution at
 `min(watermark, layer.fork_version)` (`fork_snapshot_rows`).
 
-**Audit**: Verify both functions (`branch/state/fork.rs`, `branch/state/snapshot.rs`)
-enforce the stated rules; the validation tests live in
+A fork's chain has one definition, `fork_chain_at` (`branch/state/fork.rs`). It is the source's
+own tables committed at or below the fork version, then each of the source's readable layers
+capped at `min(fork version, layer.fork_version)`, keeping only tables that start at or below
+the cap. Materialized layers are skipped, an Unavailable layer refuses the fork, and empty
+layers are dropped. A fork of a fork therefore references its source's chain instead of
+copying its tables (#3913); only the source's unsealed rows at or below the fork version are
+written, to one small L0 table of the child (#2527). `cow_fork_chain` takes the copy-on-write
+path whenever that chain is non-empty, fits the depth limit and validates, and (durably) every
+table it names is cataloged; the fork attaches the chain that check built. A source with
+unsealed rows at or below the fork version also needs the builder to write their table, or the
+fork is eager.
+
+Chains stay lazy. Maintenance never materializes a child's inherited layers on its own: no
+pressure, score or resubmit queues a materialization, and only an explicit `Materialize` task
+runs one. What bounds read amplification is the depth limit, `DEFAULT_MAX_INHERITED_LAYERS`
+(15; the retired pressure blocked writes from 16 layers on): attach
+(`validate_inherited_attach`) and manifest recovery (`validate_against_config`) refuse a longer
+chain. A fork whose chain would exceed it is eager on the product path
+(`fork_at_retained_version_with_unsealed_builder`); the lifecycle `fork_current`, which only
+tests reach, refuses it instead. The limit can only go up: a database holding a chain longer
+than the limit fails its open, since recovery's refusal propagates. Lazy chains cost space:
+every ancestor's shared tables stay pinned, and the shared-table gate keeps refusing their
+prune until a materialization runs (#3492).
+
+**Audit**: Verify `validate_inherited_chain_shape` is the only runtime chain-shape check, and
+that attach, the fork's fit test and both manifest-recovery sites call it. Verify `fork_chain_at` is the only
+builder of a fork's layers (`fork_into_empty_child_with_chain` attaches its result), and that
+`fork_snapshot_rows` (`branch/state/snapshot.rs`) applies the precedence and the cap. Verify
+nothing in `lifecycle/compaction.rs` scores, suggests or resubmits a materialization; the
+source guard `automatic_maintenance_never_enqueues_a_materialization`
+(`tests/lifecycle_source_guard.rs`) enforces that no lifecycle source enqueues one. Tests:
+`a_fork_chain_refuses_an_unavailable_layer_and_skips_a_materialized_one` and
+`a_fork_chain_attaches_only_within_the_depth_limit_and_the_shape_rules` (`branch/state/fork.rs`),
+`test_a_rebuilt_fork_child_takes_its_sources_floor` (a fork past the depth limit,
+`api/tests/maintenance.rs`),
+`no_chain_a_fork_allows_reports_materialization_pressure`,
+`a_fork_past_the_depth_limit_does_not_attach`,
+`inherited_layers_stay_lazy_across_maintenance_rounds`
+(`lifecycle/tests/compaction/mod.rs`),
+`test_a_fork_of_a_fork_references_its_sources_chain`,
+`test_a_fork_below_the_sources_fork_point_caps_the_inherited_layer` and
+`test_a_name_recreated_as_a_fork_of_its_descendant_references_the_chain`
+(`lifecycle/tests/branch_lifecycle/fork.rs`); `test_a_fork_of_a_fork_keeps_its_chain_across_a_reopen`
+and `test_a_name_recreated_as_a_fork_of_its_descendant_survives_reopen_materialize_and_delete`
+(`api/tests/fork_reopen.rs`); the validation tests in
 `branch/tests/inheritance_materialization/`.
 
 ---
@@ -814,8 +867,8 @@ which runs that same `resolve_read_bound`, called from `read_rows` in
 (`api/tests/branch.rs`),
 `a_fork_child_names_its_first_commit_only_from_a_timeline_that_covers_its_birth`
 (`api/tests/branch.rs`), `test_fork_child_inherited_floor_persists_across_reopen`
-(`api/tests/maintenance.rs`, a real prune, then a current and a historical copy-on-write fork,
-after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_with_its_coverage`
+(`api/tests/maintenance.rs`, a real prune, then a current and a historical copy-on-write fork
+and a durable eager fork past the depth limit, after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_with_its_coverage`
 (`branch/state/fork.rs`), and `opt_in_retention_prunes_old_versions_end_to_end`
 (`tests/version_retention.rs`, through a real pruning compaction),
 `test_a_pruning_compaction_below_the_live_floor_keeps_the_floor` and its direction control
@@ -823,7 +876,8 @@ after a clean close and after a crash), `a_fork_child_inherits_the_source_floor_
 (`branch/tests/row_pruning.rs`), and
 `test_a_foreground_prune_below_the_live_floor_keeps_reads_below_it_refused`
 (`api/tests/maintenance.rs`, #3801), and `test_a_rebuilt_fork_child_takes_its_sources_floor`
-(a volatile child and its volatile grandchild, through three crashes) with its direction controls
+(a volatile child forked past the depth limit and its volatile grandchild, through three
+crashes) with its direction controls
 `test_a_durable_fork_child_keeps_versions_its_source_prunes_later` and
 `test_a_durable_fork_child_that_pruned_keeps_its_own_floor` (`api/tests/maintenance.rs`), and
 `rebuilt_child_takes_source_history_truth_table` (`lifecycle/durable/bootstrap.rs`, #3822).
@@ -2256,8 +2310,9 @@ durable delete only; `branch_delete_refused_while_layerless_fork_children_live`,
 `test_a_refork_over_an_unfinished_delete_does_not_look_recorded` and the control
 `test_a_child_with_a_durable_manifest_never_blocks_its_source_delete` (api tests);
 `branch_dag_model` (engine, cache) pins the cache exemption. The durability gate:
-`in_fork_sealed_durable` in `fork_at_retained_version_with_unsealed_builder` with the
-table-catalog predicate passed by both durable fork wrappers (`bootstrap.rs`);
+`cow_fork_chain` (`lifecycle/branch_lifecycle.rs`, called from
+`fork_at_retained_version_with_unsealed_builder`) with the table-catalog predicate passed by
+both durable fork wrappers (`bootstrap.rs`);
 `cow_fork_over_a_volatile_source_keeps_inheritance_across_reopen` and
 `refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest` (api tests)
 pin the two failure legs, the layered-delete test above pins the durable-COW keep

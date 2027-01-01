@@ -397,7 +397,6 @@ pub enum CommitAdmissionPressureReason {
     FrozenBacklog,
     LevelZeroTableBacklog,
     NonZeroLevelTableBacklog,
-    InheritedLayerBacklog,
     MaintenanceQueueBacklog,
 }
 

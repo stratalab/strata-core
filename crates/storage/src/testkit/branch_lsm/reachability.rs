@@ -106,15 +106,26 @@ fn check_reachability_fact_model(
     }
     outcome.reachability_aggregate_rebuilds += 1;
 
-    expect_invalid_reachability(BranchTableRef::inherited(
+    // #3913: a branch may inherit from its own id (a re-created name forked
+    // from its descendant inherits its earlier generation); the reference
+    // kind, not the branch ids, makes the reference inherited.
+    let self_inherited = BranchTableRef::inherited(
         owner,
         owner,
         CommitVersion::new(1),
         0,
         BranchLevel::ZERO,
         0,
-        table_identity("generated-reach-invalid-same-branch")?,
-    ))?;
+        table_identity("generated-reach-same-branch")?,
+    )
+    .map_err(|err| TestkitError::new(format!("self-inherited reference failed: {err}")))?;
+    if !self_inherited.reference_kind().is_inherited_like()
+        || self_inherited.reference_kind().is_owned_like()
+    {
+        return Err(TestkitError::new(
+            "a self-inherited reference was not classified inherited",
+        ));
+    }
     expect_invalid_reachability(BranchReachabilitySnapshot::new(
         owner,
         vec![inherited.clone(), inherited],
@@ -123,7 +134,7 @@ fn check_reachability_fact_model(
         snapshot.clone(),
         snapshot,
     ]))?;
-    outcome.invalid_reachability_rejections += 3;
+    outcome.invalid_reachability_rejections += 2;
     Ok(())
 }
 

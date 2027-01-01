@@ -158,7 +158,6 @@ pub enum DiagnosticsStoragePressureReason {
     FrozenBacklog,
     LevelZeroTableBacklog,
     NonZeroLevelTableBacklog,
-    InheritedLayerBacklog,
     MaintenanceQueueBacklog,
 }
 

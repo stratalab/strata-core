@@ -1380,7 +1380,6 @@ const fn storage_pressure_reason_name(reason: LifecycleStoragePressureReason) ->
         LifecycleStoragePressureReason::FrozenBacklog => "frozen table backlog",
         LifecycleStoragePressureReason::LevelZeroTableBacklog => "level-zero table backlog",
         LifecycleStoragePressureReason::NonZeroLevelTableBacklog => "nonzero-level table backlog",
-        LifecycleStoragePressureReason::InheritedLayerBacklog => "inherited-layer backlog",
         LifecycleStoragePressureReason::MaintenanceQueueBacklog => "maintenance queue backlog",
     }
 }

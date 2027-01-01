@@ -119,9 +119,6 @@ pub(super) const fn map_commit_admission_pressure_reason(
         LifecycleStoragePressureReason::NonZeroLevelTableBacklog => {
             CommitAdmissionPressureReason::NonZeroLevelTableBacklog
         }
-        LifecycleStoragePressureReason::InheritedLayerBacklog => {
-            CommitAdmissionPressureReason::InheritedLayerBacklog
-        }
         LifecycleStoragePressureReason::MaintenanceQueueBacklog => {
             CommitAdmissionPressureReason::MaintenanceQueueBacklog
         }

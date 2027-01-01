@@ -994,27 +994,6 @@ impl BranchInheritedLayer {
         owned_table_count(&self.owned_levels)
     }
 
-    pub(crate) fn clone_active_for_fork(&self) -> BranchRuntimeResult<Option<Self>> {
-        let status = self.status();
-        match status {
-            InheritedLayerStatus::Active | InheritedLayerStatus::Materializing => {
-                Ok(Some(Self::new(
-                    InheritedLayerDescriptor::new(
-                        self.source_branch_id(),
-                        self.fork_version(),
-                        status,
-                        self.table_count(),
-                    ),
-                    self.owned_levels.clone(),
-                )?))
-            }
-            InheritedLayerStatus::Materialized => Ok(None),
-            InheritedLayerStatus::Unavailable => Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "unavailable inherited layers cannot be forked",
-            }),
-        }
-    }
-
     fn is_readable(&self) -> bool {
         matches!(
             self.status(),
@@ -3332,20 +3311,17 @@ impl<'a> BranchScanCursor<'a> {
         };
         match source {
             BranchScanCursorSource::Inherited {
-                source_branch_id,
-                child_branch_id,
-                ..
+                child_branch_id, ..
             } => {
                 perf_trace::record_scan_logical_key_encode();
                 let key = rewrite_physical_key_branch(row.physical_key(), child_branch_id)
                     .map_err(|_| BranchRuntimeError::InvalidInheritedLayer {
                         reason: "inherited scan key branch rewrite failed",
                     })?;
-                if key.branch_id() == source_branch_id {
-                    return Err(BranchRuntimeError::InvalidInheritedLayer {
-                        reason: "inherited scan key rewrite did not change branch",
-                    });
-                }
+                // #3913: the rewrite builds the key on the child by
+                // construction. The source may be the child's own id (a
+                // re-created name inheriting its earlier generation), where it
+                // is a no-op, so no check compares the two ids.
                 Ok(Some(TablePhysicalKeyBytes::from_physical_key(&key)))
             }
             BranchScanCursorSource::Active
@@ -4497,7 +4473,7 @@ fn validate_read_view_inputs(
         facts,
     )?;
     validate_owned_levels(owned_levels)?;
-    validate_inherited_layers(branch_id, inherited_layers)?;
+    validate_inherited_layers(inherited_layers)?;
 
     perf_trace::record_read_view_validation_scan(read_view_validation_row_count(
         active,
@@ -4827,16 +4803,11 @@ fn validate_inherited_layer_unique_table_identities(
     Ok(())
 }
 
-fn validate_inherited_layers(
-    branch_id: BranchId,
-    layers: &[BranchInheritedLayer],
-) -> BranchRuntimeResult<()> {
+/// A layer's source may be the child's own id (#3913: a deleted name
+/// re-created as a fork of its descendant inherits its earlier generation's
+/// tables); each layer is read through its own tables and fork-version cap.
+fn validate_inherited_layers(layers: &[BranchInheritedLayer]) -> BranchRuntimeResult<()> {
     for layer in layers {
-        if layer.source_branch_id() == branch_id {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "inherited layer source branch must differ from child branch",
-            });
-        }
         if layer.status() == InheritedLayerStatus::Unavailable {
             return Err(BranchRuntimeError::InvalidInheritedLayer {
                 reason: "unavailable inherited layers cannot be read",

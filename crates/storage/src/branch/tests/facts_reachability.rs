@@ -4,7 +4,7 @@ use super::*;
 fn branch_runtime_config_rejects_unusable_zero_limits() {
     let default_config = BranchRuntimeConfig::default();
     assert_eq!(default_config.max_level_count(), 8);
-    assert_eq!(default_config.max_inherited_layers(), 64);
+    assert_eq!(default_config.max_inherited_layers(), 15);
     assert_eq!(default_config.max_frozen_tables(), 32);
     assert_eq!(default_config.active_rotation_bytes(), 64 * 1024 * 1024);
 
@@ -494,18 +494,18 @@ fn branch_reachability_fact_types_are_deterministic_and_validated() {
         TableIdentity::new("valid").expect("identity"),
     )
     .is_ok());
-    assert!(matches!(
-        BranchTableRef::inherited(
-            owner,
-            owner,
-            CommitVersion::new(1),
-            0,
-            BranchLevel::ZERO,
-            0,
-            TableIdentity::new("bad-same-branch").expect("identity"),
-        ),
-        Err(BranchRuntimeError::InvalidReachability { .. })
-    ));
+    // #3913: a re-created name inherits its earlier generation's tables, so an
+    // inherited reference may name its owner's own id.
+    assert!(BranchTableRef::inherited(
+        owner,
+        owner,
+        CommitVersion::new(1),
+        0,
+        BranchLevel::ZERO,
+        0,
+        TableIdentity::new("earlier-generation").expect("identity"),
+    )
+    .is_ok());
     let wrong_owner_error = BranchReachabilitySnapshot::new(branch_id(113), vec![owned.clone()])
         .expect_err("wrong owner rejected");
     assert!(matches!(

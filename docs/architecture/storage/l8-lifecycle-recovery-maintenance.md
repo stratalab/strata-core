@@ -157,8 +157,9 @@ diagnostics, not evidence that compaction or flush moved the retention floor.
 Storage runs an in-process maintenance coverage pass after a successful
 mutating commit has evaluated the committing branch's post-commit maintenance
 pressure. The pass scans the deterministic live branch list and can discover
-quiet branches with frozen-table, L0, nonzero-level, or inherited-layer
-backlog.
+quiet branches with frozen-table, L0, or nonzero-level backlog. Inherited
+layers are not backlog: chains stay lazy, and only an explicit materialization
+request copies a layer (#3913).
 
 The committing branch is inspected for scan accounting but is not enqueued by
 the coverage pass, because the source branch was already handled by the normal
@@ -726,7 +727,7 @@ L4 publishes output table and manifest
 L6 swaps branch level state
 L8 quarantines replaced tables when unreferenced
 L8 wakes write backpressure waiters
-L8 may run inherited-layer materialization when no compaction is ready
+L8 runs inherited-layer materialization only on an explicit request
 ```
 
 Write stalls should be tied to storage facts such as L0 count, mutable-table

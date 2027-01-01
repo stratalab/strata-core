@@ -787,3 +787,207 @@ fn test_a_fork_recovers_from_a_checkpoint_and_its_wal_tail_after_a_crash() {
         );
     }
 }
+
+fn flush_branch(runtime: &mut StorageRuntime<'static>, branch: BranchId) {
+    let outcome = runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(branch),
+        ))
+        .expect("flush outcome");
+    assert_eq!(
+        outcome.status(),
+        MaintenanceSummaryStatus::Completed,
+        "{outcome:?}"
+    );
+}
+
+/// #3913: a fork of a flushed fork references the middle branch's tables and,
+/// through them, the root's: two inherited layers and no copied rows, across a
+/// reopen. As-of reads before the middle branch's write fall through to the
+/// root's layer.
+#[test]
+fn test_a_fork_of_a_fork_keeps_its_chain_across_a_reopen() {
+    let root = temp_dir_for_api_test("fork-of-fork-chain");
+    let middle = fork_branch_id(0x43);
+    let grandchild = fork_branch_id(0x44);
+    {
+        let mut runtime = open_without_background_maintenance(root.clone());
+        put_key(&mut runtime, default_branch(), b"k", b"root", 1_000);
+        put_key(&mut runtime, default_branch(), b"root-only", b"root", 1_000);
+        runtime
+            .flush_default_branch_for_test()
+            .expect("flush the root");
+        fork_current(&mut runtime, middle, default_branch());
+        put_key(&mut runtime, middle, b"k", b"middle", 2_000);
+        flush_branch(&mut runtime, middle);
+        fork_current(&mut runtime, grandchild, middle);
+        assert_eq!(inherited_layers(&runtime, grandchild), 2);
+        put_key(&mut runtime, grandchild, b"own", b"grandchild", 3_000);
+        runtime.close().expect("close");
+    }
+    let runtime = open_without_background_maintenance(root);
+    assert_eq!(inherited_layers(&runtime, grandchild), 2);
+    assert_eq!(
+        read_key_at(&runtime, grandchild, b"k", ReadBound::Latest),
+        Some(b"middle".to_vec())
+    );
+    assert_eq!(
+        read_key_at(&runtime, grandchild, b"root-only", ReadBound::Latest),
+        Some(b"root".to_vec())
+    );
+    assert_eq!(
+        read_key_at(
+            &runtime,
+            grandchild,
+            b"k",
+            ReadBound::AtTimestamp(Timestamp::from_micros(1_500))
+        ),
+        Some(b"root".to_vec()),
+        "before the middle branch's write the root's row shows through"
+    );
+    assert_eq!(
+        read_key_at(&runtime, grandchild, b"own", ReadBound::Latest),
+        Some(b"grandchild".to_vec())
+    );
+    assert_eq!(
+        read_key_at(&runtime, middle, b"own", ReadBound::Latest),
+        None
+    );
+    assert_eq!(
+        read_key_at(&runtime, default_branch(), b"k", ReadBound::Latest),
+        Some(b"root".to_vec())
+    );
+}
+
+fn branch_action(
+    runtime: &mut StorageRuntime<'static>,
+    branch: BranchId,
+    action: BranchAction,
+    generation: u64,
+) {
+    runtime
+        .branch(&BranchRequest::new(
+            branch,
+            action,
+            Some(BranchGeneration::new(generation)),
+        ))
+        .expect("branch action");
+}
+
+/// A durable runtime whose maintenance runs only when a test asks, so a chain's
+/// shape is the test's to observe.
+fn open_without_background_maintenance(root: std::path::PathBuf) -> StorageRuntime<'static> {
+    StorageRuntime::open_durable_local_with_options(
+        root,
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+            .with_maintenance_scheduling_policy(StorageMaintenanceSchedulingPolicy::Disabled),
+    )
+    .expect("open durable runtime")
+    .into_runtime()
+}
+
+/// #3913: a name deleted and re-created as a fork of its own descendant
+/// inherits a chain that names its branch id twice: the descendant, then the
+/// name's earlier generation, then the root. Reads, a reopen, materialization
+/// of the chain, a delete of the re-created name and a delete of the
+/// descendant each keep every surviving branch's rows.
+#[test]
+fn test_a_name_recreated_as_a_fork_of_its_descendant_survives_reopen_materialize_and_delete() {
+    let root = temp_dir_for_api_test("fork-recreated-name");
+    let name = fork_branch_id(0x45);
+    let descendant = fork_branch_id(0x46);
+    let assert_reads = |runtime: &StorageRuntime<'static>| {
+        assert_eq!(
+            read_key_at(runtime, name, b"k", ReadBound::Latest),
+            Some(b"descendant".to_vec())
+        );
+        assert_eq!(
+            read_key_at(runtime, name, b"first-only", ReadBound::Latest),
+            Some(b"first".to_vec())
+        );
+        assert_eq!(
+            read_key_at(runtime, name, b"root-only", ReadBound::Latest),
+            Some(b"root".to_vec())
+        );
+        assert_eq!(
+            read_key_at(runtime, name, b"own", ReadBound::Latest),
+            Some(b"second".to_vec())
+        );
+    };
+    {
+        let mut runtime = open_without_background_maintenance(root.clone());
+        put_key(&mut runtime, default_branch(), b"root-only", b"root", 1_000);
+        runtime
+            .flush_default_branch_for_test()
+            .expect("flush the root");
+        fork_current(&mut runtime, name, default_branch());
+        put_key(&mut runtime, name, b"k", b"first", 2_000);
+        put_key(&mut runtime, name, b"first-only", b"first", 2_000);
+        flush_branch(&mut runtime, name);
+        fork_current(&mut runtime, descendant, name);
+        put_key(&mut runtime, descendant, b"k", b"descendant", 3_000);
+        flush_branch(&mut runtime, descendant);
+        branch_action(&mut runtime, name, BranchAction::Delete, 1);
+        branch_action(
+            &mut runtime,
+            name,
+            BranchAction::ForkCurrent { source: descendant },
+            2,
+        );
+        assert_eq!(inherited_layers(&runtime, name), 3);
+        put_key(&mut runtime, name, b"own", b"second", 4_000);
+        assert_reads(&runtime);
+        runtime.close().expect("close");
+    }
+    {
+        let mut runtime = open_without_background_maintenance(root.clone());
+        assert_eq!(inherited_layers(&runtime, name), 3);
+        assert_reads(&runtime);
+        let outcome = runtime
+            .maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Materialize,
+                MaintenanceScope::Branch(name),
+            ))
+            .expect("materialize outcome");
+        assert_eq!(
+            outcome.status(),
+            MaintenanceSummaryStatus::Completed,
+            "{outcome:?}"
+        );
+        assert!(
+            inherited_layers(&runtime, name) < 3,
+            "materialization folded at least one layer"
+        );
+        assert_reads(&runtime);
+        runtime.close().expect("close");
+    }
+    {
+        let mut runtime = open_without_background_maintenance(root.clone());
+        assert_reads(&runtime);
+        branch_action(&mut runtime, name, BranchAction::Delete, 2);
+        assert_eq!(
+            read_key_at(&runtime, descendant, b"first-only", ReadBound::Latest),
+            Some(b"first".to_vec())
+        );
+        runtime.close().expect("close");
+    }
+    {
+        let mut runtime = open_without_background_maintenance(root.clone());
+        assert_eq!(
+            read_key_at(&runtime, descendant, b"k", ReadBound::Latest),
+            Some(b"descendant".to_vec())
+        );
+        assert_eq!(
+            read_key_at(&runtime, descendant, b"first-only", ReadBound::Latest),
+            Some(b"first".to_vec())
+        );
+        branch_action(&mut runtime, descendant, BranchAction::Delete, 1);
+        runtime.close().expect("close");
+    }
+    let runtime = open_without_background_maintenance(root);
+    assert_eq!(
+        read_key_at(&runtime, default_branch(), b"root-only", ReadBound::Latest),
+        Some(b"root".to_vec())
+    );
+}

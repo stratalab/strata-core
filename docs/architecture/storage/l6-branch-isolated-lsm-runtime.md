@@ -875,7 +875,9 @@ It does not need:
 4. Should materialization always produce L0 tables, or may it target lower
    levels when safe?
 5. What is the maximum inherited-layer depth before automatic materialization
-   should run?
+   should run? Answered by #3913: none runs. Chains stay lazy, and the depth
+   limit (15) bounds them; a fork past it copies, and #3917 materializes the
+   source instead.
 6. Should fork-at-history be part of V1 storage API or reserved behind an
    internal capability for post-V1?
 9. What exact facts must L6 expose so L8 can safely schedule retention and

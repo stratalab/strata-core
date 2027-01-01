@@ -566,14 +566,13 @@ impl BranchTableRef {
             });
         }
         if let Some(source_branch_id) = reference_kind.source_branch_id() {
+            // #3913: the source may be the owner's own id (a deleted name
+            // re-created as a fork of its descendant inherits its earlier
+            // generation's tables); the reference kind, not the branch ids,
+            // tells an inherited reference from an owned one.
             if source_branch_id != table_branch_id {
                 return Err(BranchRuntimeError::InvalidReachability {
                     reason: "inherited table reference source branch must match table branch",
-                });
-            }
-            if source_branch_id == owner_branch_id {
-                return Err(BranchRuntimeError::InvalidReachability {
-                    reason: "inherited table reference source must differ from owner branch",
                 });
             }
         }

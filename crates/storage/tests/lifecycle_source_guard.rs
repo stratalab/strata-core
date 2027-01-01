@@ -521,6 +521,29 @@ fn automatic_storage_pressure_does_not_suggest_pruning_tasks() {
     }
 }
 
+/// #3913: chains stay lazy. Automatic lifecycle maintenance (pressure,
+/// scoring, resubmits, coverage) never enqueues a materialization; only an
+/// explicit `MaintenanceTask::Materialize` through the storage API does.
+#[test]
+fn automatic_maintenance_never_enqueues_a_materialization() {
+    let mut files = Vec::new();
+    collect_rs_files(&common::crate_root().join("src/lifecycle"), &mut files);
+    assert!(!files.is_empty(), "found the lifecycle sources");
+    for path in files {
+        let text = fs::read_to_string(&path).expect("read lifecycle source");
+        for forbidden in [
+            "MaintenanceTaskRequest::materialization(",
+            "Self::materialization(",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{}: automatic maintenance must not enqueue a materialization ({forbidden})",
+                path.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn recovery_preserves_snapshot_floor_ownership_boundary() {
     let root = common::crate_root();
@@ -561,7 +584,8 @@ fn maintenance_coverage_semantic_decisions_are_recorded() {
         "Maintenance Coverage Trigger Model",
         "after a successful mutating commit",
         "deterministic live branch list",
-        "quiet branches with frozen-table, L0, nonzero-level, or inherited-layer backlog",
+        "quiet branches with frozen-table, L0, or nonzero-level backlog",
+        "Inherited layers are not backlog",
         "committing branch is inspected for scan accounting but is not enqueued",
         "flush-before-compaction ordering",
         "Cross-branch coverage work is queued deterministically and is not driven inline",

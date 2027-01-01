@@ -3269,8 +3269,8 @@ fn eager_refork_over_deleted_name_recovers_current_lineage() {
             .expect("enqueue flush");
         runtime.drain_maintenance().expect("drain flush");
         // delete leaf gen 1, leaving its manifest (#3834), and re-fork the
-        // name from MID (source has inherited layers -> EAGER path, durable
-        // since #3795 -> gen 2's manifest).
+        // name from MID: a fork of a fork, which references mid's chain and
+        // publishes gen 2's manifest at the fork (#3913; eager before it).
         delete_leaving_the_manifest(&mut runtime, &root, leaf);
         runtime
             .branch(&BranchRequest::new(
@@ -3279,12 +3279,12 @@ fn eager_refork_over_deleted_name_recovers_current_lineage() {
                 Some(BranchGeneration::new(2)),
             ))
             .expect("re-fork leaf gen 2 from mid");
-        // The eager re-fork replaced gen 1's stale manifest with gen 2's own
-        // (#3795), and the layered mid fork published one; the reopen below
-        // proves the manifest carries gen 2's lineage.
+        // The re-fork replaced gen 1's stale manifest with gen 2's own, and
+        // the layered mid fork published one; the reopen below proves the
+        // manifest carries gen 2's lineage.
         assert!(
             table_manifest_path(&root, leaf).exists(),
-            "the eager re-fork publishes the new generation's manifest"
+            "the re-fork publishes the new generation's manifest"
         );
         assert!(
             table_manifest_path(&root, mid).exists(),
@@ -4710,12 +4710,11 @@ fn test_a_fork_into_a_recreated_name_never_recovers_the_dead_generation() {
 
 /// #3795: an eager fork larger than one table writes its rows as several
 /// durable tables of equal size, each named by its own content. The child
-/// reads every row from them at once, and again after a crash.
+/// reads every row from them at once, and again after a crash. The source is
+/// never flushed, so the fork has no table to reference and is eager.
 #[cfg(feature = "localfs")]
 #[test]
 fn test_an_eager_fork_of_two_full_tables_reads_every_row_after_a_crash() {
-    use crate::api::{MaintenanceRequest, MaintenanceScope, MaintenanceTask};
-
     let rows_per_table = crate::branch::state::snapshot::SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE;
     let root = temp_dir_for_api_test("eager-fork-two-tables");
     let backend = StorageBackend::local_fs(root);
@@ -4730,7 +4729,6 @@ fn test_an_eager_fork_of_two_full_tables_reads_every_row_after_a_crash() {
         .map(StorageOpenOutcome::into_runtime)
     };
     let key = |index: usize| format!("row-{index:06}").into_bytes();
-    let middle = branch_with(0x8F);
     let eager = branch_with(0x90);
     let assert_rows = |runtime: &StorageRuntime<'_>, when: &str| {
         for index in [
@@ -4747,7 +4745,7 @@ fn test_an_eager_fork_of_two_full_tables_reads_every_row_after_a_crash() {
         }
     };
     {
-        let mut runtime = open().expect("durable open");
+        let runtime = open().expect("durable open");
         for start in (0..2 * rows_per_table).step_by(512) {
             let mutations = (start..start + 512)
                 .map(|index| CommitMutation::Put {
@@ -4765,25 +4763,16 @@ fn test_an_eager_fork_of_two_full_tables_reads_every_row_after_a_crash() {
                 .expect("commit");
         }
         runtime
-            .enqueue_maintenance(&MaintenanceRequest::new(
-                MaintenanceTask::Flush,
-                MaintenanceScope::Branch(branch()),
-            ))
-            .expect("enqueue flush");
-        runtime.drain_maintenance().expect("drain flush");
-        runtime
-            .branch(&branch_request(
-                middle,
-                BranchAction::ForkCurrent { source: branch() },
-            ))
-            .expect("copy-on-write fork");
-        // A fork of a fork copies its rows: an eager child.
-        runtime
             .branch(&branch_request(
                 eager,
-                BranchAction::ForkCurrent { source: middle },
+                BranchAction::ForkCurrent { source: branch() },
             ))
             .expect("eager fork");
+        let layout = runtime
+            .branch_source_layout_for_test(eager)
+            .expect("eager child layout");
+        assert_eq!(layout.inherited_layers(), 0, "the fork is eager");
+        assert_eq!(layout.owned_total_tables(), 2, "two full tables");
         assert_rows(&runtime, "after the fork");
         // Dropped without a close: a crash.
     }

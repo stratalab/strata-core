@@ -112,28 +112,39 @@ impl BranchLocalState {
         let fork_version = observed_rows
             .max_commit_version
             .expect("fork source retained-row precondition checked");
-        let mut layers = Vec::with_capacity(self.inherited_layers.len() + 1);
-        layers.push(BranchInheritedLayer::new(
-            InheritedLayerDescriptor::new(
-                self.branch_id,
-                fork_version,
-                InheritedLayerStatus::Active,
-                self.owned_table_count(),
-            ),
-            self.owned_levels().to_vec(),
-        )?);
-        for layer in &self.inherited_layers {
-            if let Some(layer) = layer.clone_active_for_fork()? {
-                layers.push(layer);
-            }
-        }
+        let layers = self.fork_chain_at(fork_version)?;
+        self.fork_into_empty_child_with_chain(destination_branch_id, fork_version, layers)
+    }
 
+    /// Copy-on-write fork at `fork_version = V`: a child that references this
+    /// branch's tables through `layers`, the chain [`Self::fork_chain_at`]
+    /// built for V, instead of copying its `<= V` rows. The caller
+    /// (`fork_at_retained_version`) gates this on every `<= V` row of this
+    /// branch being in a table (the source may hold `> V` active or frozen
+    /// rows; they are outside the fork), so the chain's version-capped reads
+    /// reproduce `source as_of V`.
+    pub(crate) fn fork_into_empty_child_with_chain(
+        &self,
+        destination_branch_id: BranchId,
+        fork_version: CommitVersion,
+        layers: Vec<BranchInheritedLayer>,
+    ) -> BranchRuntimeResult<(Self, BranchForkOutcome)> {
+        if destination_branch_id == self.branch_id {
+            return Err(BranchRuntimeError::InvalidInheritedLayer {
+                reason: "fork source and destination branches must differ",
+            });
+        }
+        if layers.is_empty() {
+            return Err(BranchRuntimeError::InvalidInheritedLayer {
+                reason: "fork source must contain at least one retained row at or before the fork version",
+            });
+        }
         let mut child = Self::new(destination_branch_id, self.config)?;
-        // #3515: the child inherits the source's tables, which the source may
-        // have pruned below its retained-history floor — so the child inherits
-        // that floor too. Without this a legal fork (at/above the floor) yields
-        // a child that serves discarded pre-floor history and can fork
-        // grandchildren below it (MVCC-009).
+        // #3515: the chain references this branch's tables, which it may have
+        // pruned below its retained-history floor, so the child inherits that
+        // floor too. Without it a legal fork (at/above the floor) yields a child
+        // that serves discarded pre-floor history and can fork grandchildren
+        // below it (MVCC-009).
         child.inherit_retained_history(self);
         let attach_outcome = child.attach_inherited_layers(layers)?;
         let outcome = BranchForkOutcome {
@@ -146,72 +157,57 @@ impl BranchLocalState {
         Ok((child, outcome))
     }
 
-    /// Copy-on-write historical fork: build a child that references the source's owned tables at
-    /// `fork_version = V` via a single straddle inherited layer, instead of materializing the source's
-    /// `<= V` rows. The caller (`fork_at_retained_version`) gates this on the source having no `<= V`
-    /// rows in active/frozen and no inherited layers of its own, so every `<= V` row is durable in an
-    /// owned table and the layer's version-capped reads reproduce `source as_of V`. Unlike
-    /// `fork_into_empty_child`, the source may hold `> V` active/frozen rows — they are outside the fork.
-    pub(crate) fn fork_into_empty_child_at_version(
+    /// #3913: the inherited layers a child forked from this branch at
+    /// `fork_version = V` reads, nearest-first: this branch's owned tables as a
+    /// layer at V, then each of this branch's own inherited layers capped at
+    /// the earlier of V and that layer's fork version. Each layer keeps only
+    /// the tables holding a row at or below its cap (a table straddling the cap
+    /// is read capped), and a layer left with no table is dropped. A
+    /// materialized layer is skipped: its rows are in this branch's owned
+    /// tables. A copied layer keeps its readable status (a materializing layer
+    /// stays materializing). The one definition of a fork's chain: the fork's
+    /// eligibility check and the fork itself both read it.
+    pub(crate) fn fork_chain_at(
         &self,
-        destination_branch_id: BranchId,
         fork_version: CommitVersion,
-    ) -> BranchRuntimeResult<(Self, BranchForkOutcome)> {
-        if destination_branch_id == self.branch_id {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "fork source and destination branches must differ",
-            });
-        }
-        if !self.inherited_layers.is_empty() {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "copy-on-write historical fork requires a source with no inherited layers",
-            });
-        }
-        // Reference only the owned tables that hold at least one `<= V` row. A table entirely above V
-        // (`min > V`) has no in-fork rows — the child does not need it, and Slice 1's constructor would
-        // reject it. Boundary (straddle) tables are admitted and version-capped at read time.
-        let owned_levels: Vec<Vec<BranchOwnedTable>> = self
-            .owned_levels()
-            .iter()
-            .map(|level| {
-                level
-                    .iter()
-                    .filter(|table| {
-                        table.facts().commit_range().min().as_u64() <= fork_version.as_u64()
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .collect();
-        let owned_table_count: usize = owned_levels.iter().map(Vec::len).sum();
-        if owned_table_count == 0 {
-            return Err(BranchRuntimeError::InvalidInheritedLayer {
-                reason: "fork source must contain at least one retained row at or before the fork version",
-            });
-        }
-        let layer = BranchInheritedLayer::new(
-            InheritedLayerDescriptor::new(
-                self.branch_id,
-                fork_version,
-                InheritedLayerStatus::Active,
-                owned_table_count,
-            ),
-            owned_levels,
-        )?;
-        let mut child = Self::new(destination_branch_id, self.config)?;
-        // #3515: inherit the source's retained-history floor (see the twin in
-        // `fork_into_empty_child`) — the COW layer references the source's
-        // pruned tables, so pre-floor history is unavailable to the child too.
-        child.inherit_retained_history(self);
-        let attach_outcome = child.attach_inherited_layers(vec![layer])?;
-        let outcome = BranchForkOutcome {
-            source_branch_id: self.branch_id,
-            destination_branch_id,
+    ) -> BranchRuntimeResult<Vec<BranchInheritedLayer>> {
+        let mut layers = Vec::with_capacity(self.inherited_layers.len() + 1);
+        if let Some(layer) = capped_fork_layer(
+            self.branch_id,
             fork_version,
-            inherited_layer_count: attach_outcome.inherited_layer_count(),
-            inherited_table_count: attach_outcome.inherited_table_count(),
-        };
-        Ok((child, outcome))
+            InheritedLayerStatus::Active,
+            self.owned_levels(),
+        )? {
+            layers.push(layer);
+        }
+        for layer in &self.inherited_layers {
+            let status = layer.status();
+            match status {
+                InheritedLayerStatus::Active | InheritedLayerStatus::Materializing => {}
+                InheritedLayerStatus::Materialized => continue,
+                InheritedLayerStatus::Unavailable => {
+                    return Err(BranchRuntimeError::InvalidInheritedLayer {
+                        reason: "unavailable inherited layers cannot be forked",
+                    });
+                }
+            }
+            let cap = layer.fork_version().min(fork_version);
+            if let Some(capped) =
+                capped_fork_layer(layer.source_branch_id(), cap, status, layer.owned_levels())?
+            {
+                layers.push(capped);
+            }
+        }
+        Ok(layers)
+    }
+
+    /// #3913: whether `chain` (from [`Self::fork_chain_at`]) can attach to a
+    /// fresh child of this branch: the chain-shape rules and the depth limit.
+    /// A chain that cannot is still copied, until materialization makes it fit
+    /// (#3917).
+    pub(crate) fn fork_chain_attaches(&self, chain: &[BranchInheritedLayer]) -> bool {
+        chain.len() <= self.config.max_inherited_layers()
+            && validate_inherited_chain_shape(chain).is_ok()
     }
 
     fn validate_inherited_attach(
@@ -238,42 +234,84 @@ impl BranchLocalState {
                 reason: "inherited layer count exceeds branch runtime configuration",
             });
         }
-        let mut previous_fork_version = None::<CommitVersion>;
-        let mut source_branches = BTreeSet::<[u8; BranchId::BYTE_LEN]>::new();
-        for layer in layers {
-            if layer.source_branch_id() == self.branch_id {
-                return Err(BranchRuntimeError::InvalidInheritedLayer {
-                    reason: "inherited layer source branch must differ from child branch",
-                });
-            }
-            if !source_branches.insert(*layer.source_branch_id().as_bytes()) {
-                return Err(BranchRuntimeError::InvalidInheritedLayer {
-                    reason: "inherited layer source branches must be unique",
-                });
-            }
-            if previous_fork_version
-                .is_some_and(|previous| layer.fork_version().as_u64() > previous.as_u64())
-            {
-                return Err(BranchRuntimeError::InvalidInheritedLayer {
-                    reason: "inherited layers must be ordered nearest-first by fork version",
-                });
-            }
-            previous_fork_version = Some(layer.fork_version());
-            if layer.status() == InheritedLayerStatus::Unavailable {
-                return Err(BranchRuntimeError::InvalidInheritedLayer {
-                    reason: "unavailable inherited layers cannot attach",
-                });
-            }
-        }
-        Ok(())
+        validate_inherited_chain_shape(layers)
     }
+}
+
+/// The layer over `levels` that a fork at `cap` inherits from `source`, with
+/// `status`: the tables holding at least one row at or below `cap` (a table
+/// entirely above it has no in-fork row, and a layer would reject it). `None`
+/// when no table qualifies.
+fn capped_fork_layer(
+    source: BranchId,
+    cap: CommitVersion,
+    status: InheritedLayerStatus,
+    levels: &[Vec<BranchOwnedTable>],
+) -> BranchRuntimeResult<Option<BranchInheritedLayer>> {
+    let levels: Vec<Vec<BranchOwnedTable>> = levels
+        .iter()
+        .map(|level| {
+            level
+                .iter()
+                .filter(|table| table.facts().commit_range().min() <= cap)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let table_count: usize = levels.iter().map(Vec::len).sum();
+    if table_count == 0 {
+        return Ok(None);
+    }
+    BranchInheritedLayer::new(
+        InheritedLayerDescriptor::new(source, cap, status, table_count),
+        levels,
+    )
+    .map(Some)
+}
+
+/// #3913: the shape every inherited-layer chain keeps, at fork, at attach and
+/// at table-manifest recovery: nearest-first by fork version, no unavailable
+/// layer, and no two layers from one source at one fork version (the table
+/// manifest format's own rule). A source may appear more than once, even with
+/// the child's own id: a deleted name re-created as a fork of its descendant
+/// inherits its earlier generation's tables, and each layer keeps its own
+/// tables and its own fork-version cap.
+pub(crate) fn validate_inherited_chain_shape(
+    layers: &[BranchInheritedLayer],
+) -> BranchRuntimeResult<()> {
+    let mut previous_fork_version = None::<CommitVersion>;
+    let mut sources = BTreeSet::<([u8; BranchId::BYTE_LEN], u64)>::new();
+    for layer in layers {
+        if !sources.insert((
+            *layer.source_branch_id().as_bytes(),
+            layer.fork_version().as_u64(),
+        )) {
+            return Err(BranchRuntimeError::InvalidInheritedLayer {
+                reason: "inherited layers must not repeat a source at one fork version",
+            });
+        }
+        if previous_fork_version.is_some_and(|previous| layer.fork_version() > previous) {
+            return Err(BranchRuntimeError::InvalidInheritedLayer {
+                reason: "inherited layers must be ordered nearest-first by fork version",
+            });
+        }
+        previous_fork_version = Some(layer.fork_version());
+        if layer.status() == InheritedLayerStatus::Unavailable {
+            return Err(BranchRuntimeError::InvalidInheritedLayer {
+                reason: "an inherited-layer chain must not hold an unavailable layer",
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::BranchLocalState;
     use crate::branch::config::BranchRuntimeConfig;
-    use crate::branch::read::BranchTimestampCoverage;
+    use crate::branch::error::BranchRuntimeError;
+    use crate::branch::facts::{InheritedLayerDescriptor, InheritedLayerStatus};
+    use crate::branch::read::{BranchInheritedLayer, BranchTimestampCoverage};
     use strata_core::{BranchId, CommitVersion, Timestamp};
 
     fn state(byte: u8) -> BranchLocalState {
@@ -310,6 +348,103 @@ mod tests {
         assert_eq!(
             child.timestamp_coverage(),
             BranchTimestampCoverage::complete()
+        );
+    }
+
+    /// #3913: a fork refuses a source holding an unavailable layer, and skips
+    /// a materialized one (its rows are in the source's own tables). Attach
+    /// and manifest recovery both refuse an unavailable layer, so only a state
+    /// built past them can hold one.
+    #[test]
+    fn a_fork_chain_refuses_an_unavailable_layer_and_skips_a_materialized_one() {
+        let layer_source = BranchId::from_bytes([9; BranchId::BYTE_LEN]);
+        let table = crate::branch::tests::branch_owned_table(
+            layer_source,
+            crate::branch::facts::BranchLevel::ZERO,
+            "fork-chain-status-table",
+            vec![crate::branch::tests::storage_row_with(
+                layer_source,
+                b"k".to_vec(),
+                1,
+                10,
+                Timestamp::EPOCH,
+                b"v".to_vec(),
+            )],
+        );
+        let layer = |status| {
+            BranchInheritedLayer::new_unchecked_for_test(
+                InheritedLayerDescriptor::new(layer_source, CommitVersion::new(1), status, 1),
+                vec![vec![table.clone()]],
+            )
+        };
+        let mut source = state(5);
+        source.inherited_layers = vec![layer(InheritedLayerStatus::Unavailable)];
+        assert_eq!(
+            source
+                .fork_chain_at(CommitVersion::new(1))
+                .expect_err("an unavailable layer refuses the fork"),
+            BranchRuntimeError::InvalidInheritedLayer {
+                reason: "unavailable inherited layers cannot be forked",
+            }
+        );
+        source.inherited_layers = vec![layer(InheritedLayerStatus::Materialized)];
+        assert!(source
+            .fork_chain_at(CommitVersion::new(1))
+            .expect("a materialized layer is skipped")
+            .is_empty());
+        // Direction control: the same layer, active, is in the chain.
+        source.inherited_layers = vec![layer(InheritedLayerStatus::Active)];
+        assert_eq!(
+            source
+                .fork_chain_at(CommitVersion::new(1))
+                .expect("an active layer is kept")
+                .len(),
+            1
+        );
+    }
+
+    /// #3913: a chain attaches to a fork child only within the depth limit
+    /// and the shape rules; a fork whose chain does not is eager. A source may
+    /// repeat at different fork versions, never at one.
+    #[test]
+    fn a_fork_chain_attaches_only_within_the_depth_limit_and_the_shape_rules() {
+        let layer = |byte: u8, version: u64| {
+            BranchInheritedLayer::new_unchecked_for_test(
+                InheritedLayerDescriptor::new(
+                    BranchId::from_bytes([byte; BranchId::BYTE_LEN]),
+                    CommitVersion::new(version),
+                    InheritedLayerStatus::Active,
+                    0,
+                ),
+                Vec::new(),
+            )
+        };
+        let source = state(6);
+        let limit = BranchRuntimeConfig::default().max_inherited_layers();
+        let mut chain: Vec<BranchInheritedLayer> = (0..limit)
+            .map(|index| {
+                let index = u8::try_from(index).expect("a small depth limit");
+                layer(10 + index, 100 - u64::from(index))
+            })
+            .collect();
+        assert!(source.fork_chain_attaches(&chain), "at the limit");
+        chain.push(layer(200, 1));
+        assert!(!source.fork_chain_attaches(&chain), "past the limit");
+
+        assert!(source.fork_chain_attaches(&[layer(7, 5), layer(7, 4)]));
+        assert!(
+            !source.fork_chain_attaches(&[layer(7, 5), layer(7, 5)]),
+            "one source at one fork version twice"
+        );
+        assert!(
+            !source.fork_chain_attaches(&[layer(7, 4), layer(8, 5)]),
+            "not nearest-first"
+        );
+        assert!(
+            !source.fork_chain_attaches(&[layer(7, 5)
+                .with_status(InheritedLayerStatus::Unavailable)
+                .expect("status")]),
+            "an unavailable layer"
         );
     }
 

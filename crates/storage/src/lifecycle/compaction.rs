@@ -12,7 +12,7 @@ use crate::branch::facts::{
     BranchLevel, BranchReachabilitySnapshot, BranchSourceLayout, BranchTableRef,
 };
 use crate::branch::pruning::BranchCompactionPruningProof;
-use crate::branch::read::{BranchInheritedLayer, BranchOwnedTable};
+use crate::branch::read::BranchOwnedTable;
 use crate::branch::state::compaction::{
     BranchCompactionCandidate, BranchCompactionKind, BranchCompactionOperation,
     BranchCompactionOutcome, BranchCompactionPlan, BranchCompactionRequest,
@@ -120,19 +120,6 @@ const NONZERO_LEVEL_MIN_BASE_TARGET_BYTES: u64 = 1024 * 1024;
 const NONZERO_LEVEL_MAX_BASE_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 const NONZERO_LEVEL_TARGET_GROWTH_FACTOR: u64 = 10;
 const NONZERO_LEVEL_URGENT_TARGET_MULTIPLIER: u64 = 2;
-// Urgency-score normalizer for inherited-layer backlog (`count_pressure_score(layer_count, ..)`): a layer
-// counts as `layer_count * 1000` pressure, so materialization ranks linearly by backlog depth against
-// compaction. This is the *rank* input and is deliberately independent of the onset gate below.
-const INHERITED_LAYER_MATERIALIZATION_THRESHOLD: usize = 1;
-// Onset gate: proactive inherited-layer flattening starts at 2 layers, not 1. A lone Active inherited layer
-// is a healthy copy-on-write fork (every historical COW fork and every `fork_current`), and flattening it
-// would re-materialize the parent's `<= fork_version` snapshot into O(dataset) child-owned tables — the
-// exact copy COW eliminates. A lone layer therefore stays lazy indefinitely; its pinned snapshot is retained
-// correctly (the child needs it, and reachability-gated reclaim never deletes a still-referenced object).
-// Deeper fork-of-fork chains still flatten: Background (2-3), Urgent (>=4), Blocking write-admission (>=16).
-const INHERITED_LAYER_PROACTIVE_MATERIALIZATION_MIN: usize = 2;
-const INHERITED_LAYER_URGENT_MATERIALIZATION_THRESHOLD: usize = 4;
-const INHERITED_LAYER_BLOCKING_MATERIALIZATION_THRESHOLD: usize = 16;
 pub(crate) const FROZEN_BLOCKING_FLUSH_THRESHOLD: usize = 4;
 const PENDING_MAINTENANCE_BLOCKING_THRESHOLD: usize = 16;
 const DEFAULT_COMPACTION_DRAIN_PASS_LIMIT: usize = 16;
@@ -308,18 +295,12 @@ struct LifecycleCompactionScore {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LifecycleTableRewriteScore {
-    work: LifecycleTableRewriteWork,
+    level: u8,
     score: u64,
     severity: LifecycleStoragePressureSeverity,
     reason: LifecycleStoragePressureReason,
     item_count: usize,
     byte_count: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LifecycleTableRewriteWork {
-    Compaction { level: u8 },
-    Materialization { layer_index: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -328,7 +309,6 @@ pub(crate) struct LifecycleTableRewriteScoreKey {
     score: u64,
     item_count: usize,
     byte_count: u64,
-    work_tiebreaker: u8,
     low_level_tiebreaker: std::cmp::Reverse<u8>,
 }
 
@@ -358,7 +338,6 @@ pub(crate) enum LifecycleStoragePressureReason {
     FrozenBacklog,
     LevelZeroTableBacklog,
     NonZeroLevelTableBacklog,
-    InheritedLayerBacklog,
     MaintenanceQueueBacklog,
 }
 
@@ -2048,7 +2027,7 @@ pub(crate) fn collect_storage_pressure_with_budget(
     }
 }
 
-/// The eligible table-rewrite task (compaction/materialization) for the most-backed-up
+/// The eligible compaction task for the most-backed-up
 /// level, decoupled from the flush-first `suggested_task` cascade so a backed-up level is
 /// scheduled even while frozen memtables pin the single suggestion to flush. Returns
 /// `None` when no level is at its rewrite trigger, or when an optional (Background)
@@ -2068,8 +2047,8 @@ pub(crate) fn eligible_compaction_task(
     Some(score.task_request(branch.branch_id()))
 }
 
-/// Every eligible compaction level for the branch as a separate task request (plus
-/// materialization if eligible), rather than only the single top-scored one. Per-(branch,
+/// Every eligible compaction level for the branch as a separate task request, rather
+/// than only the single top-scored one. Per-(branch,
 /// level) coalescing keeps re-enqueues idempotent; concurrent workers then pick disjoint
 /// levels. Applies the same background/global-pressure defer gate per level as
 /// [`eligible_compaction_task`].
@@ -2109,11 +2088,6 @@ pub(crate) fn eligible_compaction_tasks(
             continue;
         }
         requests.push(rewrite.task_request(branch_id));
-    }
-    if let Some(score) = materialization_score(branch) {
-        if !(score.severity == LifecycleStoragePressureSeverity::Background && defers) {
-            requests.push(score.task_request(branch_id));
-        }
     }
     requests
 }
@@ -2395,24 +2369,11 @@ pub(crate) fn table_rewrite_score_key_for_task_with_budget(
     task: MaintenanceTask,
     budget: Option<StorageRuntimeBudget>,
 ) -> Option<LifecycleTableRewriteScoreKey> {
-    Some(table_rewrite_score_key(match task.scope() {
-        MaintenanceTaskScope::TableLevel { branch_id, .. }
-            if branch_id == branch.branch_id()
-                && task.kind() == MaintenanceTaskKind::Compaction =>
-        {
-            selected_compaction_score_for_task(branch, &task, budget)?.into()
-        }
-        MaintenanceTaskScope::InheritedLayer {
-            branch_id,
-            layer_index,
-        } if branch_id == branch.branch_id()
-            && task.kind() == MaintenanceTaskKind::Materialization
-            && layer_index < branch.inherited_layer_count() =>
-        {
-            materialization_score_for_layer(branch, layer_index)?
-        }
-        _ => return None,
-    }))
+    // #3913: only a compaction scores. Storage pressure never asks for a
+    // materialization (inherited chains stay lazy), so a queued one, asked
+    // for explicitly, ranks below every scored compaction.
+    selected_compaction_score_for_task(branch, &task, budget)
+        .map(|score| table_rewrite_score_key(score.into()))
 }
 
 fn selected_compaction_score_for_task(
@@ -2480,16 +2441,7 @@ fn selected_table_rewrite_score(
     branch: &BranchLocalState,
     budget: Option<StorageRuntimeBudget>,
 ) -> Option<LifecycleTableRewriteScore> {
-    let mut best = selected_compaction_score(branch, budget).map(LifecycleTableRewriteScore::from);
-    if let Some(score) = materialization_score(branch) {
-        best = Some(match best {
-            Some(current) if table_rewrite_score_key(current) >= table_rewrite_score_key(score) => {
-                current
-            }
-            _ => score,
-        });
-    }
-    best
+    selected_compaction_score(branch, budget).map(LifecycleTableRewriteScore::from)
 }
 
 fn selected_compaction_score(
@@ -2652,64 +2604,10 @@ fn nonzero_compaction_pressure_for_target(
     Some((severity, count_score.max(byte_score), target_bytes))
 }
 
-fn materialization_score(branch: &BranchLocalState) -> Option<LifecycleTableRewriteScore> {
-    let (layer_index, _, _) = selected_materialization_layer(branch)?;
-    materialization_score_for_layer(branch, layer_index)
-}
-
-fn materialization_score_for_layer(
-    branch: &BranchLocalState,
-    layer_index: usize,
-) -> Option<LifecycleTableRewriteScore> {
-    let layer_count = branch.inherited_layer_count();
-    if layer_count < INHERITED_LAYER_PROACTIVE_MATERIALIZATION_MIN {
-        return None;
-    }
-    let layer = branch.inherited_layers().get(layer_index)?;
-    let severity = if layer_count >= INHERITED_LAYER_BLOCKING_MATERIALIZATION_THRESHOLD {
-        LifecycleStoragePressureSeverity::BlockMutatingAdmission
-    } else if layer_count >= INHERITED_LAYER_URGENT_MATERIALIZATION_THRESHOLD {
-        LifecycleStoragePressureSeverity::Urgent
-    } else {
-        LifecycleStoragePressureSeverity::Background
-    };
-    Some(LifecycleTableRewriteScore {
-        work: LifecycleTableRewriteWork::Materialization { layer_index },
-        score: count_pressure_score(layer_count, INHERITED_LAYER_MATERIALIZATION_THRESHOLD),
-        severity,
-        reason: LifecycleStoragePressureReason::InheritedLayerBacklog,
-        item_count: layer_count,
-        byte_count: inherited_layer_byte_count(layer),
-    })
-}
-
-fn selected_materialization_layer(branch: &BranchLocalState) -> Option<(usize, usize, u64)> {
-    branch
-        .inherited_layers()
-        .iter()
-        .enumerate()
-        .map(|(layer_index, layer)| {
-            let table_count = layer.table_count();
-            let byte_count = inherited_layer_byte_count(layer);
-            let score =
-                count_pressure_score(table_count, INHERITED_LAYER_MATERIALIZATION_THRESHOLD);
-            crate::observability::perf_trace::record_lifecycle_materialization_score_candidate(
-                layer_index,
-                score,
-                table_count,
-                byte_count,
-            );
-            (layer_index, table_count, byte_count)
-        })
-        .max_by_key(|(layer_index, table_count, byte_count)| {
-            (*table_count, *byte_count, std::cmp::Reverse(*layer_index))
-        })
-}
-
 impl From<LifecycleCompactionScore> for LifecycleTableRewriteScore {
     fn from(score: LifecycleCompactionScore) -> Self {
         Self {
-            work: LifecycleTableRewriteWork::Compaction { level: score.level },
+            level: score.level,
             score: score.score,
             severity: score.severity,
             reason: score.reason,
@@ -2721,14 +2619,7 @@ impl From<LifecycleCompactionScore> for LifecycleTableRewriteScore {
 
 impl LifecycleTableRewriteScore {
     fn task_request(self, branch_id: BranchId) -> MaintenanceTaskRequest {
-        match self.work {
-            LifecycleTableRewriteWork::Compaction { level } => {
-                MaintenanceTaskRequest::compaction(branch_id, level)
-            }
-            LifecycleTableRewriteWork::Materialization { layer_index } => {
-                MaintenanceTaskRequest::materialization_layer(branch_id, layer_index)
-            }
-        }
+        MaintenanceTaskRequest::compaction(branch_id, self.level)
     }
 }
 
@@ -2743,17 +2634,12 @@ fn compaction_score_key(score: LifecycleCompactionScore) -> LifecycleCompactionS
 }
 
 fn table_rewrite_score_key(score: LifecycleTableRewriteScore) -> LifecycleTableRewriteScoreKey {
-    let (work_tiebreaker, level) = match score.work {
-        LifecycleTableRewriteWork::Compaction { level } => (1, level),
-        LifecycleTableRewriteWork::Materialization { .. } => (0, u8::MAX),
-    };
     LifecycleTableRewriteScoreKey {
         severity_rank: score.severity.rank(),
         score: score.score,
         item_count: score.item_count,
         byte_count: score.byte_count,
-        work_tiebreaker,
-        low_level_tiebreaker: std::cmp::Reverse(level),
+        low_level_tiebreaker: std::cmp::Reverse(score.level),
     }
 }
 
@@ -2789,16 +2675,6 @@ fn level_byte_count(tables: &[crate::branch::read::BranchOwnedTable]) -> u64 {
     tables.iter().fold(0u64, |total, table| {
         total.saturating_add(table.facts().byte_count())
     })
-}
-
-fn inherited_layer_byte_count(layer: &BranchInheritedLayer) -> u64 {
-    layer
-        .owned_levels()
-        .iter()
-        .flat_map(|tables| tables.iter())
-        .fold(0u64, |total, table| {
-            total.saturating_add(table.facts().byte_count())
-        })
 }
 
 fn selected_nonzero_compaction_table_index_for_branch(
