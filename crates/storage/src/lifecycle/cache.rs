@@ -1,7 +1,7 @@
 //! Cache-mode lifecycle runtime.
 
 use super::{
-    branch_config_with_storage_budget_for_cache, branch_resident_bytes,
+    branch_config_with_storage_budget_for_cache,
     compaction::{
         begin_cache_materialization_build, bind_materialization_task_for_enqueue,
         collect_storage_pressure_with_budget, compact_cache_branch_to_fixed_point_with_policy,
@@ -30,13 +30,14 @@ use super::{
     },
     projected_commit_rotation_would_exceed_frozen_budget, require_maintenance_enqueue_budget,
     require_rotate_budget, snapshot_with_runtime_usage, validate_backend_capabilities_for_open,
-    BudgetedCommitBranch, CloseOutcome, CloseOutcomeEffects, CloseOutcomeStatus, ClosePhase,
-    FlushFrozenOutcome, FlushFrozenRequest, FlushTableIdentitySeed, FlushTableObjectId,
-    LifecycleBranchCatalog, LifecycleBranchCreateOutcome, LifecycleBranchDeleteOutcome,
-    LifecycleBranchDescriptor, LifecycleBranchForkOutcome, LifecycleCapabilityOutcome,
-    LifecycleCloseFact, LifecycleCompactionDrainOutcome, LifecycleCompactionDrainRequest,
-    LifecycleCompactionIoPolicy, LifecycleCompactionOutcome, LifecycleCompactionRequest,
-    LifecycleError, LifecycleMaintenanceExecutor, LifecycleMaintenanceSchedulingPolicy,
+    BranchTableSetStamp, BudgetedCommitBranch, CloseOutcome, CloseOutcomeEffects,
+    CloseOutcomeStatus, ClosePhase, DistinctTableBytes, FlushFrozenOutcome, FlushFrozenRequest,
+    FlushTableIdentitySeed, FlushTableObjectId, LifecycleBranchCatalog,
+    LifecycleBranchCreateOutcome, LifecycleBranchDeleteOutcome, LifecycleBranchDescriptor,
+    LifecycleBranchForkOutcome, LifecycleCapabilityOutcome, LifecycleCloseFact,
+    LifecycleCompactionDrainOutcome, LifecycleCompactionDrainRequest, LifecycleCompactionIoPolicy,
+    LifecycleCompactionOutcome, LifecycleCompactionRequest, LifecycleError,
+    LifecycleMaintenanceExecutor, LifecycleMaintenanceSchedulingPolicy,
     LifecycleMaterializationOutcome, LifecycleMaterializationRequest, LifecycleOperationKind,
     LifecyclePostCommitMaintenanceOutcome, LifecycleResult, LifecycleState, LifecycleStateMachine,
     LifecycleStats, LifecycleStoragePressure, LifecycleStoragePressureReason,
@@ -107,6 +108,9 @@ pub(crate) struct LifecycleCacheRuntime<S = CommitManualTimestampSource> {
     pressure_rejected_commit_branches: HashSet<BranchId>,
     last_write_admission: Option<LifecycleWriteAdmissionOutcome>,
     budget: StorageBudgetLedger,
+    /// #3912: the resident bytes of every distinct table the live branches hold, kept until a
+    /// branch's table set changes. Behind a lock because the memory total refreshes through `&self`.
+    distinct_tables: parking_lot::Mutex<DistinctTableBytes>,
     // The CloseOutcome from the first successful close is preserved here so
     // subsequent idempotent close calls return the *prior final facts*
     // (cancel count, stats, close fact) instead of fabricating fresh
@@ -475,6 +479,7 @@ impl<S> LifecycleCacheRuntime<S> {
             pressure_rejected_commit_branches: HashSet::new(),
             last_write_admission: None,
             budget,
+            distinct_tables: parking_lot::Mutex::new(DistinctTableBytes::default()),
             last_close_outcome: None,
         };
         // BS2.3: seed a published snapshot for every branch before any read can observe the runtime.
@@ -507,22 +512,45 @@ impl<S> LifecycleCacheRuntime<S> {
         snapshot_with_runtime_usage(&self.budget, branch, self.maintenance.status())
     }
 
-    /// Recompute and record the database-wide runtime memory total for cache mode: resident bytes
-    /// (memtables plus owned-table readers) across active branches. Cache mode holds no durable
-    /// block cache, so there is no cache term.
+    /// Recompute and record the database-wide runtime memory total for cache mode: every live
+    /// branch's memtables, plus every distinct table the live branches hold, owned or inherited,
+    /// counted once (#3912). Cache mode holds no durable block cache, so there is no cache term.
     fn refresh_runtime_memory_total(&self) {
-        let resident =
-            self.branch_catalog
-                .list_branches(false)
-                .iter()
-                .fold(0u64, |total, descriptor| {
-                    self.branch_catalog
-                        .branch_state(descriptor.branch_id())
-                        .map_or(total, |branch| {
-                            total.saturating_add(branch_resident_bytes(branch))
-                        })
-                });
-        self.budget.set_runtime_total_bytes(resident);
+        let descriptors = self.branch_catalog.list_branches(false);
+        let branches: Vec<(BranchTableSetStamp, &BranchLocalState)> = descriptors
+            .iter()
+            .filter_map(|descriptor| {
+                // Rationale: a branch whose state is checked out is skipped, as it always was;
+                // its return changes the stamps, which refolds the tables.
+                let branch = self
+                    .branch_catalog
+                    .branch_state(descriptor.branch_id())
+                    .ok()?;
+                Some((
+                    BranchTableSetStamp::new(
+                        descriptor.branch_id(),
+                        descriptor.generation(),
+                        branch,
+                    ),
+                    branch,
+                ))
+            })
+            .collect();
+        let memtables = branches.iter().fold(0u64, |total, (_, branch)| {
+            total
+                .saturating_add(branch.active_byte_count())
+                .saturating_add(branch.frozen_byte_count())
+        });
+        let tables = self.distinct_tables.lock().refresh(&branches);
+        self.budget
+            .set_runtime_total_bytes(memtables.saturating_add(tables));
+    }
+
+    /// How many times the distinct table total was refolded. Test-only: pins that a commit that
+    /// changes no table set does not refold.
+    #[cfg(test)]
+    pub(crate) fn distinct_table_folds(&self) -> u64 {
+        self.distinct_tables.lock().folds()
     }
 
     pub(crate) fn budget_total_used_bytes(&self) -> u64 {

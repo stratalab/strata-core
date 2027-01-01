@@ -376,6 +376,104 @@ fn cache_multi_branch_over_global_budget_is_refused() {
     );
 }
 
+/// A cache database at the minimum 1 MiB memory budget.
+fn one_mebibyte_cache_runtime() -> StorageRuntime<'static> {
+    let budget = crate::api::StorageMemoryBudget::new(1024 * 1024).expect("valid memory budget");
+    StorageRuntime::open(StorageOpenOptions::cache().with_memory_budget(budget))
+        .expect("cache open should succeed")
+        .into_runtime()
+}
+
+/// Create `source` and write 150 KiB into it.
+fn create_a_written_source(runtime: &StorageRuntime<'_>, source: BranchId) {
+    runtime
+        .branch(&BranchRequest::new(
+            source,
+            BranchAction::Create,
+            Some(BranchGeneration::new(1)),
+        ))
+        .expect("create source");
+    runtime
+        .commit(&put_on_branch(source, b"shared", vec![0x56; 150 * 1024]))
+        .expect("the source's rows fit the budget");
+}
+
+/// Fork `child` from `source`: the fork seals the source's rows into a table
+/// the child inherits.
+fn fork_cache_branch(runtime: &StorageRuntime<'_>, source: BranchId, child: BranchId) {
+    runtime
+        .branch(&BranchRequest::new(
+            child,
+            BranchAction::ForkCurrent { source },
+            Some(BranchGeneration::new(1)),
+        ))
+        .expect("fork");
+}
+
+#[test]
+fn cache_memory_budget_counts_tables_only_fork_children_keep() {
+    // Six sources, each forked and then deleted: their children's inherited
+    // layers keep ~900 KiB of tables resident that no live branch owns. A
+    // commit that fits only if those tables are ignored is refused, and one
+    // that fits beside them lands.
+    let runtime = one_mebibyte_cache_runtime();
+    let mut children = Vec::new();
+    for index in 0..6u8 {
+        let source = branch_id(0x74 + 2 * index);
+        let child = branch_id(0x75 + 2 * index);
+        create_a_written_source(&runtime, source);
+        fork_cache_branch(&runtime, source, child);
+        runtime
+            .branch(&BranchRequest::new(
+                source,
+                BranchAction::Delete,
+                Some(BranchGeneration::new(1)),
+            ))
+            .expect("delete source");
+        children.push(child);
+    }
+
+    let error = runtime
+        .commit(&put_on_branch(
+            children[0],
+            b"too-much",
+            vec![0x57; 150 * 1024],
+        ))
+        .expect_err("the children's tables and the commit exceed the database memory budget");
+    assert_eq!(error.code(), "resource_exhausted.storage_api.memory_budget");
+    assert_eq!(
+        error.class(),
+        crate::api::StorageApiErrorClass::ResourceExhausted
+    );
+
+    runtime
+        .commit(&put_on_branch(children[0], b"fits", vec![0x58; 50 * 1024]))
+        .expect(
+            "the refused commit left nothing behind, so a commit that fits beside the tables lands",
+        );
+}
+
+#[test]
+fn cache_memory_budget_counts_a_table_a_source_and_its_fork_children_share_once() {
+    // A fork costs the cap nothing: seven children inherit one 150 KiB table,
+    // which counts once, so a 150 KiB commit lands. Counted once per holder,
+    // the table alone would be ~1.2 MiB, past the cap.
+    let runtime = one_mebibyte_cache_runtime();
+    let source = branch_id(0x8a);
+    create_a_written_source(&runtime, source);
+    for index in 0..7u8 {
+        fork_cache_branch(&runtime, source, branch_id(0x8b + index));
+    }
+
+    runtime
+        .commit(&put_on_branch(
+            branch_id(0x8b),
+            b"fits",
+            vec![0x59; 150 * 1024],
+        ))
+        .expect("the shared table counts once");
+}
+
 #[cfg(feature = "perf-trace")]
 #[test]
 fn cache_close_performs_no_durable_finalization_work() {
