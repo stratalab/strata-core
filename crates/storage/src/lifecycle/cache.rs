@@ -60,7 +60,9 @@ use crate::commit::{
     CommitUnresolvedDurableGate, CommitVersionAllocator, VisibleVersionTracker,
 };
 use crate::lifecycle::maintenance::{
+    materialization_task_is_stale,
     schedule_post_commit_maintenance as schedule_suggested_post_commit_maintenance,
+    stale_materialization_canceled_outcome, with_current_materialization_generation,
     MAINTENANCE_COVERAGE_IDLE_ROUND_LIMIT,
 };
 use crate::lifecycle::RuntimeReadHandles;
@@ -1449,6 +1451,7 @@ impl<S> LifecycleCacheRuntime<S> {
         let budget = self.budget.clone();
         let maintenance_status = self.maintenance.status();
         let state = self.state;
+        let request = with_current_materialization_generation(&self.branch_catalog, request)?;
         {
             let maintenance = &mut self.maintenance;
             let branch_catalog = &mut self.branch_catalog;
@@ -1745,6 +1748,13 @@ impl<S> LifecycleCacheRuntime<S> {
         else {
             return Ok(None);
         };
+        // #3934: the foreground runner's stale-task cancel.
+        if materialization_task_is_stale(&self.branch_catalog, task) {
+            return self
+                .maintenance
+                .finish_started(task, stale_materialization_canceled_outcome(), false)
+                .map(|outcome| Some(CacheBackgroundMaintenanceStep::Completed(Box::new(outcome))));
+        }
         let request = materialization_request_from_maintenance_task(&task)?;
         let generation = match self.branch_catalog.registry().lookup(branch_id) {
             Ok(descriptor) => descriptor.generation(),
@@ -1946,6 +1956,15 @@ impl<S> LifecycleCacheRuntime<S> {
         prepared: PreparedCacheMaterialization,
         _elapsed: std::time::Duration,
     ) -> LifecycleResult<MaintenanceOutcome> {
+        // #3934: the branch was deleted, or its id recreated, while the build
+        // ran off the lock. Cancel: the built tables belong to no branch.
+        if materialization_task_is_stale(&self.branch_catalog, task) {
+            return self.maintenance.finish_started(
+                task,
+                stale_materialization_canceled_outcome(),
+                false,
+            );
+        }
         let result: LifecycleResult<LifecycleMaterializationOutcome> = (|| {
             let generation = self
                 .branch_catalog
@@ -2185,6 +2204,21 @@ impl<S> LifecycleCacheRuntime<S> {
             return Ok(None);
         };
         let branch_id = branch_id_from_inherited_layer_task(task)?;
+        // #3934: a delete leaves the task queued. With its branch deleted or
+        // its id recreated, the layer it names died with the old generation:
+        // consume the task as Canceled instead of failing the drain.
+        if materialization_task_is_stale(&self.branch_catalog, task) {
+            let Some(task) = self
+                .maintenance
+                .start_next_matching(state, |queued| queued.id() == task_id)?
+            else {
+                return Ok(None);
+            };
+            return self
+                .maintenance
+                .finish_started(task, stale_materialization_canceled_outcome(), false)
+                .map(Some);
+        }
         // Pre-sync the shadow into the catalog so any direct shadow
         // mutations (e.g. test-only branch_state_mut writes) are visible
         // when the runner fetches branch state via the catalog.

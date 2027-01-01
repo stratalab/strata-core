@@ -15,6 +15,7 @@ use super::{
     RecoveryFaultKind, RecoveryHealth,
 };
 use crate::branch::state::materialization::BranchMaterializationHandle;
+use crate::commit::CommitBranchGeneration;
 use crate::observability::perf_trace;
 use std::collections::HashSet;
 use strata_core::{BranchId, CommitVersion};
@@ -74,6 +75,11 @@ pub(crate) struct MaintenanceTaskRequest {
     flush_watermark_candidate: Option<CommitVersion>,
     retention_options: Option<MaintenanceRetentionOptions>,
     materialization_handle: Option<BranchMaterializationHandle>,
+    /// #3934: the generation of the branch a materialization was bound to at
+    /// enqueue. A delete leaves the task queued; once the branch is deleted or
+    /// its id recreated, the layer it names belongs to a dead generation, and
+    /// the task is cancelled rather than run against the new one.
+    materialization_generation: Option<CommitBranchGeneration>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,6 +112,9 @@ pub(crate) struct MaintenanceCoalesceKey {
     checkpoint_options: Option<MaintenanceCheckpointOptions>,
     flush_watermark_candidate: Option<CommitVersion>,
     retention_options: Option<MaintenanceRetentionOptions>,
+    /// #3934: a recreated branch's materialization must not coalesce into
+    /// its dead generation's queued one, which is cancelled when it runs.
+    materialization_generation: Option<CommitBranchGeneration>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -426,6 +435,7 @@ impl MaintenanceTaskRequest {
             flush_watermark_candidate: None,
             retention_options: None,
             materialization_handle: None,
+            materialization_generation: None,
         };
         request.validate()?;
         Ok(request)
@@ -490,6 +500,7 @@ impl MaintenanceTaskRequest {
             flush_watermark_candidate: Some(candidate),
             retention_options: None,
             materialization_handle: None,
+            materialization_generation: None,
         };
         request
             .validate()
@@ -636,6 +647,17 @@ impl MaintenanceTaskRequest {
         Ok(self)
     }
 
+    /// #3934: bind a materialization to the generation of the branch it was
+    /// enqueued for.
+    pub(crate) fn with_materialization_generation(
+        mut self,
+        generation: CommitBranchGeneration,
+    ) -> Result<Self, LifecycleError> {
+        self.materialization_generation = Some(generation);
+        self.validate()?;
+        Ok(self)
+    }
+
     pub(crate) const fn kind(self) -> MaintenanceTaskKind {
         self.kind
     }
@@ -668,6 +690,10 @@ impl MaintenanceTaskRequest {
         self.materialization_handle
     }
 
+    pub(crate) const fn materialization_generation(self) -> Option<CommitBranchGeneration> {
+        self.materialization_generation
+    }
+
     pub(crate) const fn coalesce_key(self) -> Option<MaintenanceCoalesceKey> {
         if self.policy.coalesces() {
             Some(MaintenanceCoalesceKey {
@@ -684,6 +710,7 @@ impl MaintenanceTaskRequest {
                     }
                     _ => None,
                 },
+                materialization_generation: self.materialization_generation,
             })
         } else {
             None
@@ -732,6 +759,13 @@ impl MaintenanceTaskRequest {
         {
             return Err(LifecycleError::MaintenanceTaskFailed {
                 reason: "retention options require a retention task",
+            });
+        }
+        if self.materialization_generation.is_some()
+            && self.kind != MaintenanceTaskKind::Materialization
+        {
+            return Err(LifecycleError::MaintenanceTaskFailed {
+                reason: "a materialization generation requires a materialization task",
             });
         }
         if let Some(handle) = self.materialization_handle {
@@ -864,6 +898,10 @@ impl MaintenanceTask {
 
     pub(crate) const fn materialization_handle(self) -> Option<BranchMaterializationHandle> {
         self.request.materialization_handle()
+    }
+
+    pub(crate) const fn materialization_generation(self) -> Option<CommitBranchGeneration> {
+        self.request.materialization_generation()
     }
 
     const fn coalesce_key(self) -> Option<MaintenanceCoalesceKey> {
@@ -2090,6 +2128,73 @@ const fn rewrite_scope_branch(scope: MaintenanceTaskScope) -> Option<BranchId> {
         | MaintenanceTaskScope::InheritedLayer { branch_id, .. } => Some(branch_id),
         _ => None,
     }
+}
+
+/// #3934: whether a queued materialization no longer belongs to its branch. A
+/// delete leaves the branch's queued tasks in the queue, and a materialization
+/// names one inherited layer of the generation it was enqueued for
+/// (`bound`). Once that branch is `deleted`, or its id holds another
+/// generation (`current`), the layer is gone with the dead generation: the
+/// task is cancelled, as a flush or a compaction of a deleted branch is, and
+/// never runs against a recreated branch. A task with no bound generation, or
+/// a branch with no descriptor (`current` is `None`), is not judged here.
+pub(crate) fn materialization_binding_is_stale(
+    bound: Option<CommitBranchGeneration>,
+    current: Option<CommitBranchGeneration>,
+    deleted: bool,
+) -> bool {
+    deleted || matches!((bound, current), (Some(bound), Some(current)) if bound != current)
+}
+
+/// #3934: [`materialization_binding_is_stale`] for a queued `task`, judged
+/// against the branch catalog now.
+pub(crate) fn materialization_task_is_stale(
+    branch_catalog: &super::LifecycleBranchCatalog,
+    task: MaintenanceTask,
+) -> bool {
+    let MaintenanceTaskScope::InheritedLayer { branch_id, .. } = task.scope() else {
+        return false;
+    };
+    // Rationale: a branch with no descriptor is not judged stale here; the
+    // caller's own lookup reports it, as it did before.
+    let current = branch_catalog.lookup(branch_id).ok();
+    materialization_binding_is_stale(
+        task.materialization_generation(),
+        current.map(super::LifecycleBranchDescriptor::generation),
+        current
+            .is_some_and(|descriptor| descriptor.status() == super::LifecycleBranchStatus::Deleted),
+    )
+}
+
+/// #3934: stamp a materialization request with its branch's generation now.
+/// It runs before the queue's coalesce lookup, so a request folds into a
+/// queued task of its own generation (post-commit coverage re-enqueues a
+/// fork's materialization on every commit) and never into a dead one's. Only a
+/// materialization carries an `InheritedLayer` scope (request validation), so
+/// every other request passes unchanged, as does one for a branch with no
+/// descriptor: the enqueue's bind reports the missing branch.
+pub(crate) fn with_current_materialization_generation(
+    branch_catalog: &super::LifecycleBranchCatalog,
+    request: MaintenanceTaskRequest,
+) -> Result<MaintenanceTaskRequest, LifecycleError> {
+    let MaintenanceTaskScope::InheritedLayer { branch_id, .. } = request.scope() else {
+        return Ok(request);
+    };
+    match branch_catalog.lookup(branch_id) {
+        Ok(descriptor) => request.with_materialization_generation(descriptor.generation()),
+        // Rationale: the lookup error is not lost; the bind repeats the
+        // lookup and fails the enqueue with it.
+        Err(_) => Ok(request),
+    }
+}
+
+/// #3934: the outcome a stale materialization finishes with.
+pub(crate) fn stale_materialization_canceled_outcome() -> MaintenanceOutcome {
+    MaintenanceOutcome::new(
+        MaintenanceTaskKind::Materialization,
+        MaintenanceOutcomeStatus::Canceled,
+    )
+    .with_reason("materialization target branch was deleted or recreated after enqueue")
 }
 
 /// Default Rewrite-lane concurrency for the durable runtime — matches the default background

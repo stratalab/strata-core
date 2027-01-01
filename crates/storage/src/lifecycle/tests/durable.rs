@@ -6873,3 +6873,149 @@ fn durable_close_drains_a_drain_before_close_global_retention_task_and_prunes_sn
     );
     assert_eq!(snapshot_ids(backend), vec![before[1]]);
 }
+
+/// #3934 scaffolding: a durable fork `child` of the flushed `parent`, with its
+/// materialization queued: bound to its one inherited layer, at generation 1.
+fn queue_a_durable_fork_materialization(
+    backend: &'static DurableTestBackend,
+    parent: BranchId,
+    child: BranchId,
+) -> LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource> {
+    let mut runtime = open_runtime(StorageMode::DurableLocalStandard, parent, backend);
+    runtime
+        .execute_durable_commit(
+            durable_put_batch(parent, b"parent-row", b"parent"),
+            generation_guard(),
+        )
+        .expect("parent commit");
+    runtime
+        .rotate_active_for_maintenance()
+        .expect("rotate active");
+    assert!(runtime
+        .flush_frozen(&flush_request(parent, "materialize-seal"))
+        .expect("flush the parent")
+        .completed());
+    runtime
+        .fork_current(
+            parent,
+            child,
+            CommitBranchGeneration::new(1).expect("generation"),
+            None,
+        )
+        .expect("fork the flushed parent");
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::materialization(child))
+        .expect("enqueue the child's materialization");
+    runtime
+}
+
+/// #3934 scaffolding: delete the child's generation 1 and, with `recreate`,
+/// create its id again as generation 2.
+fn delete_the_fork_child(
+    runtime: &mut LifecycleDurableLocalRuntime<'static, CommitManualTimestampSource>,
+    child: BranchId,
+    recreate: bool,
+) {
+    let deleted_at = Some(runtime.visible_version());
+    runtime
+        .delete_branch(
+            child,
+            CommitBranchGenerationGuard::exact(CommitBranchGeneration::new(1).expect("generation")),
+            deleted_at,
+        )
+        .expect("delete the child");
+    if recreate {
+        let created_at = Some(runtime.visible_version());
+        runtime
+            .create_branch(
+                child,
+                CommitBranchGeneration::new(2).expect("generation"),
+                created_at,
+            )
+            .expect("recreate the child's id");
+    }
+}
+
+/// #3934: a background worker that starts a materialization whose branch was
+/// deleted, or whose id was recreated, after the enqueue cancels it at the
+/// start instead of ringing a failure.
+#[test]
+fn test_a_background_worker_cancels_a_dead_generations_materialization_at_start() {
+    for recreate in [false, true] {
+        let backend: &'static DurableTestBackend =
+            crate::testkit::leak_static(DurableTestBackend::new());
+        let parent = branch_id(0xc1);
+        let child = branch_id(0xc2);
+        let mut runtime = queue_a_durable_fork_materialization(backend, parent, child);
+        delete_the_fork_child(&mut runtime, child, recreate);
+
+        let step = runtime
+            .start_next_background_table_rewrite_maintenance()
+            .expect("start the background rewrite")
+            .expect("the queued materialization starts");
+        let DurableBackgroundMaintenanceStep::Completed(outcome) = step else {
+            panic!("recreate={recreate}: the stale task must finish at its start");
+        };
+        assert_eq!(outcome.task_kind(), MaintenanceTaskKind::Materialization);
+        assert_eq!(
+            outcome.status(),
+            MaintenanceOutcomeStatus::Canceled,
+            "recreate={recreate}: {outcome:?}"
+        );
+        assert_eq!(runtime.maintenance_status().active_task(), None);
+        assert!(runtime.recent_maintenance_failures().is_empty());
+    }
+}
+
+/// #3934: a background materialization whose branch is deleted, or whose id
+/// is recreated, while its build runs off the lock is cancelled at the
+/// publish; with the branch untouched (the direction control) the publish
+/// goes ahead.
+#[test]
+fn test_a_background_materialization_whose_branch_dies_mid_build_is_cancelled_at_publish() {
+    for (case, delete, recreate) in [
+        ("live", false, false),
+        ("deleted", true, false),
+        ("recreated", true, true),
+    ] {
+        let backend: &'static DurableTestBackend =
+            crate::testkit::leak_static(DurableTestBackend::new());
+        let parent = branch_id(0xc3);
+        let child = branch_id(0xc4);
+        let mut runtime = queue_a_durable_fork_materialization(backend, parent, child);
+        let step = runtime
+            .start_next_background_table_rewrite_maintenance()
+            .expect("start the background rewrite")
+            .expect("the queued materialization starts");
+        let DurableBackgroundMaintenanceStep::Build(pending) = step else {
+            panic!("{case}: expected a build step");
+        };
+        let built = pending.build().expect("off-lock materialization build");
+        if delete {
+            delete_the_fork_child(&mut runtime, child, recreate);
+        }
+
+        let publish = runtime
+            .begin_publish_phase(built)
+            .expect("begin the publish");
+        match (delete, publish) {
+            (false, PreparedPublishStep::OffLock(_)) => {}
+            (true, PreparedPublishStep::Done(outcome)) => {
+                let outcome = outcome.expect("the stale publish finishes");
+                assert_eq!(
+                    outcome.status(),
+                    MaintenanceOutcomeStatus::Canceled,
+                    "{case}: {outcome:?}"
+                );
+                assert_eq!(runtime.maintenance_status().active_task(), None);
+                assert!(runtime.recent_maintenance_failures().is_empty());
+            }
+            (_, PreparedPublishStep::Done(outcome)) => {
+                panic!("{case}: the publish must go ahead: {outcome:?}")
+            }
+            (_, PreparedPublishStep::OffLock(_)) => {
+                panic!("{case}: a dead generation's build must not publish")
+            }
+        }
+    }
+}
