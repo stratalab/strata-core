@@ -1378,15 +1378,33 @@ fn durable_post_commit_schedules_compaction_even_while_a_flush_is_suggested() {
     // Build an L0 backlog at the compaction trigger (four flushed L0 tables)...
     build_durable_l0_tables_with_scheduled_flushes(&mut runtime, branch, 4);
     // ...then leave a frozen memtable so the single flush-first suggested task is a flush.
+    // The row goes in without a commit: a commit schedules its own post-commit maintenance
+    // before the rotation, when nothing is frozen yet and the suggested task is the
+    // compaction, which would queue it before the call under test.
+    {
+        let state = runtime
+            .branch_catalog_mut_for_test()
+            .branch_state_mut(branch, generation_guard())
+            .expect("durable branch state");
+        state
+            .append_committed_rows_atomically(vec![active_pressure_put_row_owned(
+                branch,
+                b"post-compact-frozen".to_vec(),
+                5,
+                20_004,
+                128,
+                0x42,
+            )])
+            .expect("append frozen-seed row");
+        state.rotate_active();
+    }
     runtime
-        .execute_durable_commit(
-            durable_put_batch(branch, b"post-compact-frozen", b"value"),
-            generation_guard(),
-        )
-        .expect("frozen-seed commit");
-    runtime
-        .rotate_active_for_maintenance()
-        .expect("rotate to freeze");
+        .catch_up_commit_frontier_for_test(CommitVersion::new(5), Timestamp::from_micros(20_004));
+    assert_eq!(
+        runtime.maintenance_status().pending_tasks(),
+        0,
+        "nothing is queued before the post-commit scheduling under test"
+    );
 
     // Precondition: the single suggested task is the flush (frozen wins the cascade), so
     // before Lever A nothing would have scheduled the L0 compaction on the source branch.

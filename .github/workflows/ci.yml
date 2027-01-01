@@ -327,9 +327,9 @@ jobs:
       - name: Build the cfg-aware survivor filter (#3254)
         # Lane C compiles strata-inference WITHOUT `local`, so cargo-mutants —
         # which mutates source text without evaluating cfg — reports every
-        # `#[cfg(feature = "local")]` mutant as MISSED, vacuously. This tool
-        # drops such survivors by parsing the cfg spans; see its use in the
-        # lane below. It is workspace-excluded (its own Cargo.lock, deps `syn`),
+        # `#[cfg(feature = "local")]` mutant as MISSED, vacuously, and lane A
+        # compiles strata-storage without `perf-trace`. This tool drops such
+        # survivors by parsing the cfg spans; see its use in the lanes below. It is workspace-excluded (its own Cargo.lock, deps `syn`),
         # so it touches no other job; built once per shard here.
         run: cargo build --release --locked --manifest-path tools/mutants-cfg-filter/Cargo.toml
       - name: Self-test the cfg-aware survivor filter (#3254)
@@ -413,7 +413,16 @@ jobs:
           # own verdict.
           rm -rf mutants.out
           cargo mutants "${common[@]}" > mutants-a.log 2>&1
-          check a $?
+          a_rc=$?
+          # The same filter as lane C's, for `perf-trace`: lane A builds every
+          # crate at its default features, and only the workspace-excluded
+          # `benchmarks` crate turns `strata-storage/perf-trace` on, so a
+          # survivor inside a `#[cfg(feature = "perf-trace")]` span is one no
+          # lane A test can reach (#3913 deleted counters from `reset` and
+          # `snapshot`).
+          tools/mutants-cfg-filter/target/release/mutants-cfg-filter \
+            --inactive-feature perf-trace --in-place mutants.out/missed.txt >> mutants-a.log 2>&1 || true
+          check a $a_rc
           rm -rf mutants.out
           cargo mutants "${common[@]}" \
             --config .cargo/mutants-executor.toml \
