@@ -149,8 +149,9 @@ impl TableBuilderConfig {
     /// config decides a compaction output's bytes (block cuts, codec, filter
     /// frame), so it is part of the output's content-complete identity. The
     /// exhaustive destructure makes a new field a compile error here rather
-    /// than a silent identity hole.
-    pub(super) fn output_content_words(self) -> [u64; 5] {
+    /// than a silent identity hole. #3927: a materialization's output names
+    /// carry them too.
+    pub(crate) fn output_content_words(self) -> [u64; 5] {
         let Self {
             target_data_block_size,
             rows_per_block,

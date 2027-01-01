@@ -25,6 +25,7 @@ A committed row is written to the device by these stages:
 | 5 | L*n* → L*n*+1 compaction, n = 1..6 | Each row once per level crossing, plus the overlapped rows of the next level | Yes |
 | 6 | Bottommost consolidation (L7) | Runs of at most 4 terminal tables repacked into fewer tables | Yes |
 | 7 | Quarantine stage of reclaim | Each table a compaction retires, moved into `quarantine/` before its source is deleted. On local-fs this is a hard link (no payload bytes, #3721). Backends without a durable link copy the bytes. | As stored |
+| 8 | Fork materialization | A fork child's inherited rows, once more, into tables the child owns. Only forks write it, so the formula below leaves it out. | Yes (since #3927) |
 
 Manifest, catalog and watermark objects are also written. They are metadata,
 proportional to the number of tables and commits rather than to bytes, and are

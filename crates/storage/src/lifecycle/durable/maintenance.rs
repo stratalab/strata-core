@@ -91,7 +91,7 @@ use crate::service::{
     QuarantineService, TableManifestService, TableManifestWrite, TableObjectReaderService,
     TableObjectService, WalGrowthFacts, WalRetentionProof, WalService,
 };
-use crate::table::{TableBlockCache, TableCacheTableId, TableIdentity};
+use crate::table::{TableBlockCache, TableBuilderConfig, TableCacheTableId, TableIdentity};
 use std::sync::Arc;
 use strata_core::{BranchId, CommitVersion, Timestamp};
 
@@ -750,8 +750,9 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
     pub(crate) fn materialize_inherited_layer(
         &mut self,
         request: &LifecycleMaterializationRequest,
-    ) -> LifecycleResult<LifecycleMaterializationOutcome> {
+    ) -> Result<LifecycleMaterializationOutcome, LifecycleError> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
+        let table_builder_config = self.materialization_table_builder_config()?;
         let branch_id = request.child_branch_id();
         let generation = self
             .branch_catalog
@@ -770,11 +771,22 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 self.services.table_manifest(),
                 &mut self.table_catalog,
                 request,
+                table_builder_config,
                 Some(&self.budget),
                 &self.sweep_staged_names,
             )
         };
         outcome
+    }
+
+    /// #3927: the config every durable materialization builds its output tables with: the
+    /// lifecycle's codec, filter and block bytes, as every flush and compaction table is built.
+    fn materialization_table_builder_config(&self) -> Result<TableBuilderConfig, LifecycleError> {
+        let config = self.open_plan.lifecycle_config();
+        crate::lifecycle::compaction::lifecycle_table_builder_config(
+            config.data_block_bytes(),
+            config.table_compression(),
+        )
     }
 
     #[allow(
@@ -4048,6 +4060,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             return Ok(None);
         };
         let branch_id = branch_id_from_inherited_layer_task(task)?;
+        let table_builder_config = self.materialization_table_builder_config()?;
         // Hold the per-branch publish slot across this foreground materialization so its manifest
         // fsync cannot run concurrently with a background off-lock fsync for the same branch.
         let Some(_publish_guard) = self.try_acquire_branch_publish_guard(branch_id) else {
@@ -4079,6 +4092,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 table_reader,
                 table_manifest,
                 table_catalog,
+                table_builder_config,
                 budget,
                 sweep_staged: &self.sweep_staged_names,
             };
@@ -4114,6 +4128,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
     ) -> LifecycleResult<Option<DurableBackgroundMaintenanceStep<'a>>> {
         let state = self.state;
         let branch_id = branch_id_from_inherited_layer_task(task)?;
+        let table_builder_config = self.materialization_table_builder_config()?;
         let Some(task) = self
             .maintenance
             .start_next_matching(state, |queued| queued.id() == task.id())?
@@ -4146,7 +4161,7 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
                 return Ok(Some(DurableBackgroundMaintenanceStep::completed(outcome)));
             }
         };
-        match begin_durable_materialization_build(branch, &request)? {
+        match begin_durable_materialization_build(branch, &request, table_builder_config)? {
             DurableMaterializationBegin::Deferred(outcome) => {
                 let outcome =
                     self.maintenance
@@ -5342,6 +5357,7 @@ struct DurableMaterializationMaintenanceRunner<'a, 'b> {
     table_reader: &'a TableObjectReaderService<'static>,
     table_manifest: &'a TableManifestService<'b>,
     table_catalog: &'a mut crate::lifecycle::LifecycleDurableTableCatalog,
+    table_builder_config: TableBuilderConfig,
     budget: &'a crate::lifecycle::StorageBudgetLedger,
     sweep_staged: &'a super::inflight::InFlightTableOutputs,
 }
@@ -5356,6 +5372,7 @@ impl MaintenanceTaskRunner for DurableMaterializationMaintenanceRunner<'_, '_> {
             self.table_manifest,
             self.table_catalog,
             &request,
+            self.table_builder_config,
             Some(self.budget),
             self.sweep_staged,
         )?

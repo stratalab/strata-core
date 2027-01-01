@@ -3380,6 +3380,269 @@ fn zstd_flush_shrinks_on_disk_tables_versus_uncompressed() {
     );
 }
 
+/// #3927: which runtime path runs a materialization.
+#[cfg(feature = "localfs")]
+#[derive(Clone, Copy, Debug)]
+enum MaterializationPath {
+    /// The explicit maintenance call, run inline under the runtime lock.
+    Foreground,
+    /// An enqueued task the background workers build off-lock.
+    Background,
+}
+
+/// #3927: forks a child from a source holding 256 highly compressible rows,
+/// materializes the child's one inherited layer along `path` under
+/// `compression`, and returns the object bytes of every table the
+/// materialization wrote. The child reads the same rows before and after a
+/// reopen, so the materialized tables decode under either codec.
+#[cfg(feature = "localfs")]
+fn materialize_a_compressible_fork(
+    compression: crate::format::TableCompression,
+    path: MaterializationPath,
+) -> Vec<Vec<u8>> {
+    let root = temp_dir_for_api_test(&format!("materialize-{path:?}-{compression:?}"));
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+    let options = match path {
+        MaterializationPath::Foreground => deterministic_durable_options(),
+        MaterializationPath::Background => {
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Standard)
+        }
+    }
+    .with_table_compression_for_test(compression);
+    let mut runtime = StorageRuntime::open_with_backend(options, backend)
+        .expect("open durable runtime")
+        .into_runtime();
+    let source = branch_with(0x6a);
+    let child = branch_with(0x6b);
+    runtime
+        .branch(&branch_request(source, BranchAction::Create))
+        .expect("create the source");
+    let payload = vec![b'a'; 4096];
+    for index in 0..256u32 {
+        runtime
+            .commit(&put_batch_for(
+                source,
+                format!("m-{index:08}").as_bytes(),
+                &payload,
+            ))
+            .expect("commit a compressible row");
+    }
+    runtime
+        .maintenance(&MaintenanceRequest::new(
+            MaintenanceTask::Flush,
+            MaintenanceScope::Branch(source),
+        ))
+        .expect("flush the source");
+    runtime
+        .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
+        .expect("fork the child");
+    let materialize = MaintenanceRequest::new(
+        MaintenanceTask::Materialize,
+        MaintenanceScope::Branch(child),
+    );
+    match path {
+        MaterializationPath::Foreground => {
+            runtime
+                .maintenance(&materialize)
+                .expect("materialize the child");
+        }
+        MaterializationPath::Background => {
+            runtime
+                .enqueue_maintenance(&materialize)
+                .expect("enqueue the child's materialization");
+            runtime.wait_background_idle_for_test();
+        }
+    }
+    let tables: Vec<Vec<u8>> = branch_data_objects(&root, child)
+        .into_iter()
+        .filter(|object| object.contains("maintenance-materialization"))
+        .map(|object| std::fs::read(object).expect("read a materialized table"))
+        .collect();
+    assert!(
+        !tables.is_empty(),
+        "the {path:?} materialization wrote the child's tables"
+    );
+    assert_eq!(
+        latest_value(&runtime, child, b"m-00000255"),
+        Some(payload.clone())
+    );
+    runtime.close().expect("close");
+    let reopened = reopen_and_drain(backend);
+    assert_eq!(latest_value(&reopened, child, b"m-00000255"), Some(payload));
+    tables
+}
+
+/// #3927: a materialization writes its tables with the configured codec, as a
+/// flush and a compaction do. The payload is one repeated byte, so Zstd tables
+/// come in far under half the uncompressed size.
+#[cfg(feature = "localfs")]
+fn assert_materialization_compresses_its_tables(path: MaterializationPath) {
+    let bytes = |tables: Vec<Vec<u8>>| tables.iter().map(Vec::len).sum::<usize>();
+    let zstd = bytes(materialize_a_compressible_fork(
+        crate::format::TableCompression::Zstd,
+        path,
+    ));
+    let plain = bytes(materialize_a_compressible_fork(
+        crate::format::TableCompression::Uncompressed,
+        path,
+    ));
+    assert!(
+        zstd * 2 < plain,
+        "the {path:?} materialization's Zstd tables ({zstd} B) must be under half its \
+         uncompressed tables ({plain} B): the codec is not reaching the materialization"
+    );
+}
+
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_foreground_materialization_compresses_its_tables_with_the_configured_codec() {
+    assert_materialization_compresses_its_tables(MaterializationPath::Foreground);
+}
+
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_background_materialization_compresses_its_tables_with_the_configured_codec() {
+    assert_materialization_compresses_its_tables(MaterializationPath::Background);
+}
+
+/// #3927: every table a materialization writes persists a bloom filter, as
+/// every other lifecycle-built table does (W2.2).
+#[cfg(feature = "localfs")]
+#[test]
+fn test_every_materialized_table_carries_a_bloom_filter() {
+    for path in [
+        MaterializationPath::Foreground,
+        MaterializationPath::Background,
+    ] {
+        for table in materialize_a_compressible_fork(crate::format::TableCompression::Zstd, path) {
+            let decoded =
+                crate::format::decode_immutable_table(&table).expect("decode a materialized table");
+            assert!(
+                decoded.filter().is_some(),
+                "a {path:?} materialized table carries a bloom filter"
+            );
+        }
+    }
+}
+
+/// #3927: materializes a fork under `earlier`, then the same fork in a fresh
+/// database under `later` with the earlier outputs planted at the same paths,
+/// as orphans a session that published them and never installed them leaves.
+/// Returns the planted output names, and the later database's output names
+/// the earlier session did not use.
+#[cfg(feature = "localfs")]
+fn materialize_over_an_earlier_sessions_outputs(
+    earlier: crate::format::TableCompression,
+    later: crate::format::TableCompression,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let fork_a_child = |compression: crate::format::TableCompression| {
+        let root = temp_dir_for_api_test(&format!("materialize-over-orphans-{compression:?}"));
+        let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
+        let mut runtime = StorageRuntime::open_with_backend(
+            deterministic_durable_options().with_table_compression_for_test(compression),
+            backend,
+        )
+        .expect("open durable runtime")
+        .into_runtime();
+        let source = branch_with(0x6c);
+        let child = branch_with(0x6d);
+        runtime
+            .branch(&branch_request(source, BranchAction::Create))
+            .expect("create the source");
+        commit_and_flush(&mut runtime, source, b"inherited");
+        runtime
+            .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
+            .expect("fork the child");
+        (root, runtime, child)
+    };
+    let materialize = |runtime: &mut StorageRuntime<'_>, child: BranchId| {
+        runtime
+            .maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Materialize,
+                MaintenanceScope::Branch(child),
+            ))
+            .expect("materialize the child");
+        assert_eq!(
+            latest_value(runtime, child, b"inherited"),
+            Some(b"v".to_vec())
+        );
+    };
+    let outputs = |root: &std::path::Path, child: BranchId| -> std::collections::BTreeSet<String> {
+        branch_data_objects(root, child)
+            .into_iter()
+            .filter(|object| object.contains("maintenance-materialization"))
+            .map(|object| {
+                std::path::Path::new(&object)
+                    .strip_prefix(root)
+                    .expect("under the database root")
+                    .display()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    let (earlier_root, mut earlier_runtime, child) = fork_a_child(earlier);
+    materialize(&mut earlier_runtime, child);
+    let planted = outputs(&earlier_root, child);
+    assert!(!planted.is_empty(), "the earlier session materialized");
+    earlier_runtime.close().expect("close the earlier session");
+
+    // The later database forks the same child, then finds the earlier outputs
+    // at the paths its own materialization will use.
+    let (root, mut runtime, later_child) = fork_a_child(later);
+    assert_eq!(later_child, child);
+    for output in &planted {
+        let orphan = root.join(output);
+        std::fs::create_dir_all(orphan.parent().expect("a level directory"))
+            .expect("create the level directory");
+        std::fs::copy(earlier_root.join(output), &orphan).expect("plant the orphan");
+    }
+    materialize(&mut runtime, child);
+    let later_outputs = outputs(&root, child)
+        .difference(&planted)
+        .cloned()
+        .collect();
+    (planted, later_outputs)
+}
+
+/// #3927: a materialization's output names carry its builder config, because
+/// the config decides the output bytes. Outputs an earlier session built under
+/// another codec sit at names the retry never reuses, so the retry publishes
+/// its own tables instead of failing closed on bytes it cannot adopt
+/// (NAME-001; #3469's rule for compaction outputs).
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_materialization_under_another_codec_does_not_collide_with_an_earlier_sessions_outputs() {
+    let (_planted, new_names) = materialize_over_an_earlier_sessions_outputs(
+        crate::format::TableCompression::Uncompressed,
+        crate::format::TableCompression::Zstd,
+    );
+    assert!(
+        !new_names.is_empty(),
+        "the retry under another codec publishes tables of its own"
+    );
+}
+
+/// #3927, the other side: under the same config a retry reuses the earlier
+/// session's names and adopts their bytes, so a retried materialization
+/// writes nothing new.
+#[cfg(feature = "localfs")]
+#[test]
+fn test_a_materialization_under_the_same_codec_adopts_an_earlier_sessions_outputs() {
+    let (planted, new_names) = materialize_over_an_earlier_sessions_outputs(
+        crate::format::TableCompression::Zstd,
+        crate::format::TableCompression::Zstd,
+    );
+    assert!(!planted.is_empty());
+    assert!(
+        new_names.is_empty(),
+        "a retry under the same config reuses the earlier names: {new_names:?}"
+    );
+}
+
 /// The BACKGROUND checkpoint path (off-lock build, under-lock publish) takes
 /// the same delta-cap deferral: the publish step chains a flush and a retried
 /// checkpoint, and the worker completes the retry with a bounded delta — the
