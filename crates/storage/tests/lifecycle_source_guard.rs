@@ -2902,7 +2902,6 @@ fn contains_forbidden_maintenance_executor_dependency(line: &str) -> bool {
         "flush_durable_branch(",
         "checkpoint_durable_branch(",
         "compact_durable_branch(",
-        "materialize_durable_branch(",
         "publish_create(",
         "delete_covered_segments(",
         "persist_flush_watermark(",

@@ -2838,7 +2838,19 @@ never from `manifest().load_*` directly.
   publish, and none starts after, so every publish has recorded before the
   close takes the runtime lock. A worker that panics after the close starts
   fails the close (`failed_precondition.storage_api.maintenance`) and leaves
-  the runtime open; a second close goes ahead.
+  the runtime open; a second close goes ahead. A task still claimed after the
+  join was not left by a running worker: an error path that never finished it
+  (#3929) or a worker panic left it, before this close or before a close that
+  failed on the panic. The close drain runs it through the close runner
+  (`drain_active_for_close`), which holds only the initial branch. A
+  compaction (#3678) and a materialization (#3928) defer there: another
+  branch's task was refused and failed every close attempt, and on the
+  initial branch either would install tables in memory that no catalog entry
+  or table manifest records
+  (`close_defers_an_in_flight_compaction_instead_of_running_it_inline`,
+  `close_defers_an_in_flight_materialization_instead_of_running_it_inline`).
+  The flush arm still runs inline against the initial branch whatever branch
+  its task names (#3931).
   Then a bounded reclaim drive runs mark,
   sweep and purge (`ReclaimBudget`, default 500 ms; reclaim-kind tasks are
   drain-before-close via `close_policy_for_kind`). Its mark pins every table a
