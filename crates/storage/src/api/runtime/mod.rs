@@ -173,6 +173,8 @@ pub(crate) enum ParkedBuild {
     Flush,
     /// A checkpoint.
     Checkpoint,
+    /// A materialization of the branch's deepest inherited layer (#3917).
+    Materialization(BranchId),
 }
 
 /// Rotates `branch_id`'s active table, starts its flush as a background build, and builds it
@@ -199,6 +201,39 @@ fn build_background_flush_for_test(
         }
     };
     pending.build().expect("build the flush")
+}
+
+/// Starts a materialization of `branch_id`'s deepest inherited layer as a background build and
+/// builds it with the runtime lock released, as a background worker does (#3917).
+#[cfg(all(test, feature = "localfs"))]
+fn build_background_materialization_for_test(
+    runtime: &ParkingMutex<LifecycleDurableLocalRuntime<'static, ApiTimestampSource>>,
+    branch_id: BranchId,
+) -> crate::lifecycle::DurableBackgroundMaintenanceBuilt {
+    let pending = {
+        let mut runtime = runtime.lock();
+        let deepest = runtime
+            .branch_catalog()
+            .branch_state(branch_id)
+            .expect("the branch")
+            .inherited_layers()
+            .len()
+            .checked_sub(1)
+            .expect("an inherited layer");
+        runtime
+            .enqueue_maintenance(LifecycleMaintenanceTaskRequest::materialization_layer(
+                branch_id, deepest,
+            ))
+            .expect("enqueue the materialization");
+        match runtime
+            .start_next_background_table_rewrite_maintenance()
+            .expect("start the materialization")
+        {
+            Some(DurableBackgroundMaintenanceStep::Build(pending)) => pending,
+            _ => panic!("the materialization must start as a background build"),
+        }
+    };
+    pending.build().expect("build the materialization")
 }
 
 /// Starts a checkpoint as a background build and builds it with the runtime lock released, as
@@ -719,6 +754,9 @@ impl StorageRuntime<'static> {
             let built = match task {
                 ParkedBuild::Flush => build_background_flush_for_test(&runtime, branch_id),
                 ParkedBuild::Checkpoint => build_background_checkpoint_for_test(&runtime),
+                ParkedBuild::Materialization(branch_id) => {
+                    build_background_materialization_for_test(&runtime, branch_id)
+                }
             };
             held.send(()).expect("signal the task is built");
             proceed.recv().expect("wait for the signal to publish");

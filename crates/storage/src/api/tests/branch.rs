@@ -1562,89 +1562,6 @@ fn test_a_fork_after_a_small_first_session_shares_the_source_tables() {
     );
 }
 
-/// Every open rebuilds a layer-less fork child from its source
-/// (`rebuild_fork_snapshot_rows`) and skips each row the child already holds.
-/// A durable eager child holds them all, in owned tables. The check must
-/// decode each of those tables' data blocks once, not once per row: a probe
-/// per row cost 3.9 s per command on a 90k-row child.
-#[cfg(all(feature = "localfs", feature = "perf-trace"))]
-#[test]
-fn test_reopening_an_eager_fork_child_does_not_decode_a_block_per_row() {
-    const ROWS: u64 = 500;
-    let root = temp_dir_for_api_test("eager-fork-child-reopen-block-decodes");
-    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
-    let child = branch_with(0x93);
-    {
-        let mut runtime = open_durable_at(backend);
-        for index in 0..ROWS {
-            let key = format!("fork-row-{index:04}");
-            put_at(&mut runtime, branch(), key.as_bytes(), b"v", 10 + index);
-        }
-        // A fork references its source's tables (#3475) unless its chain
-        // would pass the depth limit: fork the child past it, so it copies.
-        let source = super::maintenance::grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
-        runtime
-            .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
-            .expect("fork");
-        assert_eq!(
-            super::maintenance::chain_depth(&runtime, child),
-            0,
-            "past the depth limit: a copy"
-        );
-        runtime.close().expect("fork close");
-    }
-    {
-        // Seal whatever the first reopen's rebuild put in the child's
-        // memtable, so the next open finds every row in an owned table.
-        let mut runtime = open_durable_at(backend);
-        flush_branch(&mut runtime, child);
-        runtime.close().expect("flush close");
-    }
-
-    let open_decodes = || {
-        let capture = crate::observability::perf_trace::begin_test_capture();
-        let runtime = open_durable_at(backend);
-        let decodes = crate::observability::perf_trace::snapshot().table_data_block_decodes();
-        drop(capture);
-        (runtime, decodes)
-    };
-    let (mut runtime, with_child) = open_decodes();
-    let layout = runtime
-        .branch_source_layout_for_test(child)
-        .expect("child layout");
-    assert_eq!(
-        layout.inherited_layers(),
-        0,
-        "the child must be a layer-less copy, so the open rebuilds it: {layout:?}",
-    );
-    assert_eq!(
-        read_value(&runtime, child, b"fork-row-0000"),
-        Some(b"v".to_vec())
-    );
-    assert_eq!(
-        read_value(&runtime, child, b"fork-row-0499"),
-        Some(b"v".to_vec())
-    );
-    runtime
-        .branch(&branch_request(child, BranchAction::Delete))
-        .expect("delete the child");
-    runtime.close().expect("delete close");
-    let (runtime, without_child) = open_decodes();
-    drop(runtime);
-
-    // The rest of the open, the chain's tables included, decodes the same
-    // blocks with or without the child. The child's share is a few blocks per
-    // owned table (55 here, against 565 with a probe per row), so
-    // half a decode per row separates the two with room on both sides.
-    let child_decodes = with_child.saturating_sub(without_child);
-    assert!(
-        child_decodes < ROWS / 2,
-        "the open decoded {child_decodes} data blocks for a {ROWS}-row child \
-         ({with_child} with it, {without_child} without): the rebuild must not decode a block \
-         per row",
-    );
-}
-
 /// What one drain round observed about the maintenance queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DrainRound {
@@ -4579,272 +4496,140 @@ fn test_a_fork_into_a_recreated_name_never_recovers_the_dead_generation() {
     }
 }
 
-/// #3795: an eager fork larger than one table writes its rows as several
-/// durable tables of equal size, each named by its own content. The child
-/// reads every row from them at once, and again after a crash. A fork flushes
-/// its source (#3475), so the one fork left that copies is a fork of a source
-/// whose chain is at the depth limit.
+/// A copy-on-write fork of `source` into `child`, whose every inherited
+/// layer an explicit `Materialize` then retires: a layer-less child with a
+/// parent, which the open rebuilds from its source and whose source's delete
+/// refuses (DUR-008). Since #3917 no fork copies, so this is how such a child
+/// arises, besides one a database written before #3917 holds.
 #[cfg(feature = "localfs")]
-#[test]
-fn test_an_eager_fork_of_two_full_tables_reads_every_row_after_a_crash() {
-    let rows_per_table = crate::branch::state::snapshot::SNAPSHOT_INSTALL_ROWS_PER_OUTPUT_TABLE;
-    let root = temp_dir_for_api_test("eager-fork-two-tables");
-    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
-    let open = || {
-        StorageRuntime::open_with_backend(
-            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
-                .with_maintenance_scheduling_policy(
-                    crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
-                ),
-            backend,
-        )
-        .map(StorageOpenOutcome::into_runtime)
-    };
-    let key = |index: usize| format!("row-{index:06}").into_bytes();
-    let eager = branch_with(0x90);
-    let assert_rows = |runtime: &StorageRuntime<'_>, when: &str| {
-        for index in [
-            0,
-            rows_per_table - 1,
-            rows_per_table,
-            2 * rows_per_table - 1,
-        ] {
-            assert_eq!(
-                read_value(runtime, eager, &key(index)),
-                Some(index.to_be_bytes().to_vec()),
-                "{when}: row {index}"
-            );
-        }
-    };
-    {
-        let mut runtime = open().expect("durable open");
-        for start in (0..2 * rows_per_table).step_by(512) {
-            let mutations = (start..start + 512)
-                .map(|index| CommitMutation::Put {
-                    storage_space: engine_space(),
-                    key: api_key(&key(index)),
-                    value: StorageValue::new(index.to_be_bytes().to_vec()),
-                    ttl: None,
-                })
-                .collect::<Vec<_>>();
-            runtime
-                .commit(
-                    &CommitBatch::new(branch(), mutations, CommitOptions::default())
-                        .expect("batch"),
-                )
-                .expect("commit");
-        }
-        let deepest = super::maintenance::grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
-        runtime
-            .branch(&branch_request(
-                eager,
-                BranchAction::ForkCurrent { source: deepest },
-            ))
-            .expect("eager fork");
-        let layout = runtime
-            .branch_source_layout_for_test(eager)
-            .expect("eager child layout");
-        assert_eq!(layout.inherited_layers(), 0, "past the depth limit: eager");
-        // Two full tables of the root's rows, plus the chain's own row.
-        assert!(
-            layout.owned_total_tables() >= 2,
-            "more than one table: {}",
-            layout.owned_total_tables()
-        );
-        assert_rows(&runtime, "after the fork");
-        // Dropped without a close: a crash.
-    }
-
-    let runtime = reopen_after_drop(open).expect("reopen");
-    assert_rows(&runtime, "after the crash");
+fn fork_a_fully_materialized_child(
+    runtime: &mut StorageRuntime<'static>,
+    source: BranchId,
+    child: BranchId,
+) {
+    runtime
+        .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
+        .expect("fork");
+    assert!(
+        super::maintenance::chain_depth(runtime, child) > 0,
+        "a chain"
+    );
+    super::maintenance::materialize_all_layers(runtime, child);
 }
 
-/// DUR-008: an eager fork child's recovery rebuilds its copy from its source,
-/// so deleting the source while the child lives would arm a permanent recovery
-/// failure, and the delete refuses. A fork flushes its source (#3475), so the
-/// one fork left that copies is a fork of a source whose chain is at the depth
-/// limit. Direction control: once the child is gone, the source's delete
-/// proceeds.
+/// DUR-008: a layer-less fork child's recovery rebuilds it from its source,
+/// so deleting the source while the child lives would arm a permanent
+/// recovery failure, and the delete refuses. Since #3917 no fork copies; a
+/// child whose every layer was materialized is layer-less all the same.
+/// Direction control: once the child is gone, the source's delete proceeds.
 #[cfg(feature = "localfs")]
 #[test]
-fn test_deleting_the_source_of_an_eager_fork_child_refuses() {
-    let root = temp_dir_for_api_test("eager-child-source-delete-refusal");
+fn test_deleting_the_source_of_a_fully_materialized_fork_child_refuses() {
+    let root = temp_dir_for_api_test("materialized-child-source-delete-refusal");
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
-    let eager = branch_with(0x61);
-    let mut runtime = StorageRuntime::open_with_backend(
-        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
-            .with_maintenance_scheduling_policy(
-                crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
-            ),
-        backend,
-    )
-    .expect("durable open")
-    .into_runtime();
+    let source = branch_with(0x60);
+    let child = branch_with(0x61);
+    let mut runtime = open_deterministic(backend);
     runtime
-        .commit(
-            &CommitBatch::new(
-                branch(),
-                vec![CommitMutation::Put {
-                    storage_space: engine_space(),
-                    key: api_key(b"root-row"),
-                    value: StorageValue::new(b"r".to_vec()),
-                    ttl: None,
-                }],
-                CommitOptions::default(),
-            )
-            .expect("batch"),
-        )
-        .expect("commit");
-    let source = super::maintenance::grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
-    runtime
-        .branch(&branch_request(eager, BranchAction::ForkCurrent { source }))
-        .expect("eager fork");
+        .branch(&branch_request(
+            source,
+            BranchAction::ForkCurrent { source: branch() },
+        ))
+        .expect("the source: not the default branch, whose own refusal would mask this one");
+    put_at(&mut runtime, source, b"source-row", b"s", 10);
+    fork_a_fully_materialized_child(&mut runtime, source, child);
     assert_eq!(
-        super::maintenance::chain_depth(&runtime, eager),
-        0,
-        "past the depth limit: eager"
+        read_value(&runtime, child, b"source-row"),
+        Some(b"s".to_vec())
     );
 
     let error = runtime
         .branch(&branch_request(source, BranchAction::Delete))
-        .expect_err("deleting an eager child's source must refuse");
+        .expect_err("deleting a layer-less child's source must refuse");
     assert_eq!(
         error.code(),
         "failed_precondition.storage_api.branch_dependent_children"
     );
 
     runtime
-        .branch(&branch_request(eager, BranchAction::Delete))
+        .branch(&branch_request(child, BranchAction::Delete))
         .expect("delete the child");
     runtime
         .branch(&branch_request(source, BranchAction::Delete))
         .expect("delete the source once its child is gone");
 }
 
-/// The copy a fork past the depth limit leaves, for
-/// [`test_a_source_does_not_prune_rows_a_volatile_fork_copy_needs`].
-#[cfg(feature = "localfs")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ForkCopy {
-    Volatile,
-    Durable,
-    FlushedBeforeThePrune,
-}
-
-/// #3822: a fork child whose copy of its source's rows is not yet in durable
-/// tables is rebuilt from the source at every open, so the source must not
-/// prune those rows. Here the copy is the volatile fallback of an over-budget
-/// eager fork, which the next open rebuilds into the child's memtable. The
-/// source then overwrites the row and runs a pruning compaction, and the
-/// process crashes before the child flushes. The child must still read the row
-/// it forked with. Direction controls: a durable eager child, and a volatile
-/// child that flushed its copy before the compaction, both leave the source
-/// free to prune. A fork flushes its source (#3475), so the forks that copy
-/// are forks of a source whose chain is at the depth limit, and that source
-/// prunes only once its layers are materialized.
-#[cfg(feature = "localfs")]
+/// Every open rebuilds a layer-less fork child from its source
+/// (`rebuild_fork_snapshot_rows`) and skips each row the child already holds.
+/// A child whose layers were materialized holds them all, in owned tables.
+/// The check must decode each of those tables' data blocks once, not once per
+/// row: a probe per row cost 3.9 s per command on a 90k-row child (#3906).
+#[cfg(all(feature = "localfs", feature = "perf-trace"))]
 #[test]
-fn test_a_source_does_not_prune_rows_a_volatile_fork_copy_needs() {
-    for copy in [
-        ForkCopy::Volatile,
-        ForkCopy::Durable,
-        ForkCopy::FlushedBeforeThePrune,
-    ] {
-        let root = temp_dir_for_api_test("prune-volatile-fork-copy");
-        let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
-        let open = |over_budget: bool| {
-            let mut options = StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
-                .with_version_retention_window(Some(1))
-                .with_maintenance_scheduling_policy(
-                    crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
-                );
-            if over_budget {
-                let parts = crate::lifecycle::StorageRuntimeBudgetParts {
-                    generated_artifact_bytes: 64,
-                    ..Default::default()
-                };
-                options = options.with_storage_budget_for_test(
-                    crate::lifecycle::StorageRuntimeBudget::from_parts(parts).expect("budget"),
-                );
-            }
-            StorageRuntime::open_with_backend(options, backend)
-                .map(StorageOpenOutcome::into_runtime)
-        };
-        let flush = |runtime: &mut StorageRuntime<'static>, branch_id| {
-            runtime
-                .maintenance(&MaintenanceRequest::new(
-                    MaintenanceTask::Flush,
-                    MaintenanceScope::Branch(branch_id),
-                ))
-                .expect("flush");
-        };
-        let child = branch_with(0x92);
-        let source = {
-            let mut runtime = open(false).expect("durable open");
-            runtime
-                .commit(&put_batch_for(branch(), b"root-row", b"r"))
-                .expect("commit");
-            let source =
-                super::maintenance::grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
-            runtime
-                .commit(&put_batch_for(source, b"k", b"forked"))
-                .expect("commit");
-            // Sealed now, so the over-budget fork below has nothing to flush.
-            flush(&mut runtime, source);
-            source
-            // Dropped without a close: a crash.
-        };
-        {
-            let runtime = reopen_after_drop(|| open(copy != ForkCopy::Durable)).expect("reopen");
-            runtime
-                .branch(&branch_request(child, BranchAction::ForkCurrent { source }))
-                .expect("eager fork");
-            assert_eq!(
-                super::maintenance::chain_depth(&runtime, child),
-                0,
-                "{copy:?}: past the depth limit, eager"
-            );
-            assert_eq!(
-                table_manifest_path(&root, child).exists(),
-                copy == ForkCopy::Durable,
-                "{copy:?}: only a durable eager child publishes a manifest at the fork"
-            );
-            // Dropped without a close: a crash.
+fn test_reopening_a_layer_less_fork_child_does_not_decode_a_block_per_row() {
+    const ROWS: u64 = 500;
+    let root = temp_dir_for_api_test("layer-less-fork-child-reopen-block-decodes");
+    let backend = crate::testkit::leak_static(StorageBackend::local_fs(root));
+    let child = branch_with(0x93);
+    {
+        let mut runtime = open_durable_at(backend);
+        for index in 0..ROWS {
+            let key = format!("fork-row-{index:04}");
+            put_at(&mut runtime, branch(), key.as_bytes(), b"v", 10 + index);
         }
-        {
-            let mut runtime = reopen_after_drop(|| open(false)).expect("reopen");
-            if copy == ForkCopy::FlushedBeforeThePrune {
-                flush(&mut runtime, child);
-            }
-            super::maintenance::materialize_all_layers(&mut runtime, source);
-            for index in 0..6_u8 {
-                runtime
-                    .commit(&put_batch_for(source, b"k", &[b'v', index]))
-                    .expect("commit");
-                if index % 3 == 2 {
-                    flush(&mut runtime, source);
-                }
-            }
-            runtime
-                .force_branch_compaction_for_test(source)
-                .expect("compaction");
-            assert_eq!(
-                runtime
-                    .retained_history_floor_for_test(source)
-                    .expect("source floor")
-                    .is_some(),
-                copy != ForkCopy::Volatile,
-                "{copy:?}: the source prunes unless a volatile copy needs its rows"
-            );
-            // Dropped without a close: a crash.
-        }
-        let runtime = reopen_after_drop(|| open(false)).expect("reopen");
-        assert_eq!(
-            read_value(&runtime, child, b"k"),
-            Some(b"forked".to_vec()),
-            "{copy:?}: the child keeps the row it forked with"
-        );
+        fork_a_fully_materialized_child(&mut runtime, branch(), child);
+        runtime.close().expect("fork close");
     }
+    {
+        // Seal whatever the first reopen's rebuild put in the child's
+        // memtable, so the next open finds every row in an owned table.
+        let mut runtime = open_durable_at(backend);
+        flush_branch(&mut runtime, child);
+        runtime.close().expect("flush close");
+    }
+
+    let open_decodes = || {
+        let capture = crate::observability::perf_trace::begin_test_capture();
+        let runtime = open_durable_at(backend);
+        let decodes = crate::observability::perf_trace::snapshot().table_data_block_decodes();
+        drop(capture);
+        (runtime, decodes)
+    };
+    let (mut runtime, with_child) = open_decodes();
+    let layout = runtime
+        .branch_source_layout_for_test(child)
+        .expect("child layout");
+    assert_eq!(
+        layout.inherited_layers(),
+        0,
+        "the child must be layer-less, so the open rebuilds it: {layout:?}",
+    );
+    assert_eq!(
+        read_value(&runtime, child, b"fork-row-0000"),
+        Some(b"v".to_vec())
+    );
+    assert_eq!(
+        read_value(&runtime, child, b"fork-row-0499"),
+        Some(b"v".to_vec())
+    );
+    runtime
+        .branch(&branch_request(child, BranchAction::Delete))
+        .expect("delete the child");
+    runtime.close().expect("delete close");
+    let (runtime, without_child) = open_decodes();
+    drop(runtime);
+
+    // The rest of the open decodes the same blocks with or without the
+    // child. The child's share is a few blocks per owned table, against one
+    // per row with a probe per row, so half a decode per row separates the
+    // two with room on both sides.
+    let child_decodes = with_child.saturating_sub(without_child);
+    assert!(
+        child_decodes < ROWS / 2,
+        "the open decoded {child_decodes} data blocks for a {ROWS}-row child \
+         ({with_child} with it, {without_child} without): the rebuild must not decode a block \
+         per row",
+    );
 }
 
 /// #3475: a fork flushes its source first, so a flush the generated-artifact

@@ -633,3 +633,248 @@ fn test_a_child_whose_source_holds_unflushed_rows_is_rebuilt_not_reattached() {
         "rebuilt, not reattached"
     );
 }
+
+/// Forks a chain from `root` to the depth limit, each link committing a row
+/// of its own, and returns the deepest: a fork of it would pass the limit.
+fn grow_a_chain_to_the_depth_limit(runtime: &mut Runtime, root: BranchId) -> BranchId {
+    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
+    let mut source = root;
+    for step in 0..limit {
+        let link = branch_id(0xd0 + u8::try_from(step).expect("a small depth limit"));
+        let version = runtime.visible_version();
+        fork(runtime, source, link, 1, version).expect("a chain fork");
+        commit(runtime, link, b"link-row");
+        source = link;
+    }
+    assert_eq!(inherited_layers(runtime, source), limit);
+    source
+}
+
+/// #3917: a fork past the depth limit materializes its source's deepest
+/// layer, the root's, whose rows the child then references as the source's
+/// own tables. When the materialization's own manifest publish fails (health
+/// debt for a background one), the fork publishes the source's manifest again
+/// at once, before its catalog, so those tables are durable first; the child
+/// reads the whole chain, across a crash too. Direction control: without the
+/// failure the fork publishes two manifests, the source's and the child's
+/// (`test_a_fork_that_materializes_its_source_queues_the_reclaim`).
+#[test]
+fn test_a_fork_pays_its_sources_materialization_manifest_debt_before_its_catalog() {
+    let backend = backend();
+    let initial = branch_id(0xc9);
+    let child = branch_id(0xca);
+    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
+    let mut runtime = open_runtime(initial, backend);
+    commit(&mut runtime, initial, b"root-row");
+    let source = grow_a_chain_to_the_depth_limit(&mut runtime, initial);
+    flush(&mut runtime, source, "deepest-flush");
+    let version = runtime.visible_version();
+    // The source holds nothing to flush, so the fork's first table-manifest
+    // publish is its materialization's.
+    let first_publish = backend.table_manifest_replace_call_count() + 1;
+    backend.fail_table_manifest_replacement_on_call(first_publish);
+
+    fork(&mut runtime, source, child, 1, version).expect("the fork pays the debt");
+    assert_eq!(
+        backend.table_manifest_replace_call_count(),
+        first_publish + 2,
+        "the failed publish, the source's again, then the child's"
+    );
+    assert_eq!(inherited_layers(&runtime, source), limit - 1);
+    assert!(
+        runtime
+            .branch_catalog()
+            .branch_state(source)
+            .expect("source")
+            .inherited_layers()
+            .iter()
+            .all(|layer| layer.source_branch_id() != initial),
+        "the deepest layer, the root's, is the one materialized"
+    );
+    assert_eq!(inherited_layers(&runtime, child), limit);
+    let source_tables = durable_table_objects(backend, source);
+    let materialized: Vec<ObjectName> = durable_table_objects(backend, child)
+        .into_iter()
+        .filter(|table| table.as_str().contains("fork-materialization"))
+        .collect();
+    assert!(!materialized.is_empty(), "the child references them");
+    assert!(
+        materialized
+            .iter()
+            .all(|table| source_tables.contains(table)),
+        "the source's manifest names every materialized table the child does"
+    );
+
+    drop(runtime); // A crash: no close, no checkpoint.
+
+    let runtime = reopen(initial, backend);
+    assert_eq!(inherited_layers(&runtime, child), limit);
+    assert!(reads(&runtime, child, b"root-row"));
+    assert!(reads(&runtime, child, b"link-row"));
+}
+
+/// #3917: the fork materializes its source until the chain fits, and fails
+/// rather than loop when a materialization leaves the chain as long.
+#[test]
+fn test_a_fork_requires_its_sources_materialization_to_retire_a_layer() {
+    for (before, after, retired) in [(3, 2, true), (3, 3, false), (3, 4, false), (1, 0, true)] {
+        let result = crate::lifecycle::require_fork_source_layer_materialized(before, after);
+        assert_eq!(result.is_ok(), retired, "{before} -> {after}");
+        if let Err(error) = result {
+            assert!(
+                matches!(error, LifecycleError::MaintenanceTaskFailed { .. }),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+/// Runs every queued retention task; `true` when there was one.
+fn drain_retention(runtime: &mut Runtime) -> bool {
+    let mut ran = false;
+    while runtime
+        .run_next_retention_maintenance()
+        .expect("run retention")
+        .is_some()
+    {
+        ran = true;
+    }
+    ran
+}
+
+/// #3917: a background materialization of the source, built off the lock,
+/// installs over the layer it read. A fork past the depth limit in the
+/// meantime refuses as busy (the storage API waits it out) and materializes
+/// nothing, rather than retire that layer itself and waste the build. Once
+/// the build installs, the chain fits and the fork lands.
+#[test]
+fn test_a_fork_refuses_while_its_sources_materialization_builds_off_the_lock() {
+    let backend = backend();
+    let initial = branch_id(0xcb);
+    let child = branch_id(0xcc);
+    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
+    let mut runtime = open_runtime(initial, backend);
+    commit(&mut runtime, initial, b"root-row");
+    let source = grow_a_chain_to_the_depth_limit(&mut runtime, initial);
+    flush(&mut runtime, source, "deepest-flush");
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::materialization_layer(
+            source,
+            limit - 1,
+        ))
+        .expect("enqueue the materialization");
+    let step = runtime
+        .start_next_background_table_rewrite_maintenance()
+        .expect("start the materialization")
+        .expect("a materialization step");
+    let DurableBackgroundMaintenanceStep::Build(pending) = step else {
+        panic!("the materialization must start as a background build");
+    };
+
+    let version = runtime.visible_version();
+    let error = fork(&mut runtime, source, child, 1, version).expect_err("the fork is busy");
+    assert!(
+        matches!(
+            error,
+            LifecycleError::BranchBusyOffLock { branch_id, reason }
+                if branch_id == source
+                    && reason == crate::lifecycle::BRANCH_MATERIALIZATION_BUILDING
+        ),
+        "{error:?}"
+    );
+    assert_no_child(&runtime, child, "while the build runs");
+    assert_eq!(
+        inherited_layers(&runtime, source),
+        limit,
+        "the fork materialized nothing"
+    );
+
+    let built = pending.build().expect("build the materialization");
+    match runtime.begin_publish_phase(built).expect("begin publish") {
+        PreparedPublishStep::OffLock(prepared) => {
+            let (prepared, write_result) = prepared.persist_off_lock();
+            runtime
+                .finish_publish_phase(prepared, write_result)
+                .expect("finish publish");
+        }
+        PreparedPublishStep::Done(result) => {
+            result.expect("publish done");
+        }
+    }
+    assert_eq!(
+        inherited_layers(&runtime, source),
+        limit - 1,
+        "the build retired its layer"
+    );
+    let version = runtime.visible_version();
+    fork(&mut runtime, source, child, 1, version).expect("the fork lands");
+    assert_eq!(inherited_layers(&runtime, child), limit);
+    assert!(reads(&runtime, child, b"root-row"));
+}
+
+/// #3917: a `Materialize` queued on the layer a fork then materializes finds
+/// its layer gone when it starts, and is canceled rather than run: its layer
+/// is already materialized, and once compaction merges the fork's tables it
+/// could not even recognize them as its own, and would fail.
+#[test]
+fn test_a_queued_materialization_of_a_layer_a_fork_materialized_is_canceled() {
+    let backend = backend();
+    let initial = branch_id(0xcd);
+    let child = branch_id(0xce);
+    let limit = crate::branch::config::BranchRuntimeConfig::default().max_inherited_layers();
+    let mut runtime = open_runtime(initial, backend);
+    commit(&mut runtime, initial, b"root-row");
+    let source = grow_a_chain_to_the_depth_limit(&mut runtime, initial);
+    flush(&mut runtime, source, "deepest-flush");
+    runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::materialization_layer(
+            source,
+            limit - 1,
+        ))
+        .expect("enqueue the materialization");
+
+    let version = runtime.visible_version();
+    fork(&mut runtime, source, child, 1, version).expect("a queued task does not hold the fork");
+    assert_eq!(inherited_layers(&runtime, source), limit - 1);
+    let step = runtime
+        .start_next_background_table_rewrite_maintenance()
+        .expect("start the queued materialization")
+        .expect("a materialization step");
+    let DurableBackgroundMaintenanceStep::Completed(outcome) = step else {
+        panic!("the queued materialization must end as it starts");
+    };
+    assert_eq!(outcome.status(), MaintenanceOutcomeStatus::Canceled);
+}
+
+/// #3917: the fork's materialization replaces its source's deepest layer, so
+/// the tables only that layer referenced may now be unreachable. Like a
+/// `Materialize` task, it records the replaced tables as reclaim debt and
+/// queues the table-object mark. It publishes two manifests: the
+/// materialization's, of the source, and the child's.
+#[test]
+fn test_a_fork_that_materializes_its_source_queues_the_reclaim() {
+    let backend = backend();
+    let initial = branch_id(0xcf);
+    let child = branch_id(0xbf);
+    let mut runtime = open_runtime(initial, backend);
+    commit(&mut runtime, initial, b"root-row");
+    let source = grow_a_chain_to_the_depth_limit(&mut runtime, initial);
+    flush(&mut runtime, source, "deepest-flush");
+    // Rationale: the growth's publishes queued retention of their own.
+    let _ = drain_retention(&mut runtime);
+    let debt_before = runtime.suspected_debt_objects();
+    let publishes_before = backend.table_manifest_replace_call_count();
+
+    let version = runtime.visible_version();
+    fork(&mut runtime, source, child, 1, version).expect("fork");
+    assert_eq!(
+        backend.table_manifest_replace_call_count(),
+        publishes_before + 2,
+        "the source's manifest once, then the child's"
+    );
+    assert!(
+        runtime.suspected_debt_objects() > debt_before,
+        "the replaced layer's tables are reclaim debt"
+    );
+    assert!(drain_retention(&mut runtime), "the fork queued the mark");
+}

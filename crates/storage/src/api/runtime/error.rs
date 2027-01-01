@@ -341,7 +341,10 @@ pub(super) fn map_open_lifecycle_error(error: LifecycleError) -> StorageApiError
 /// #3475: how long a fork waits out background work on its source (a flush
 /// building, a manifest publish persisting, a sweep deleting an output) before
 /// it refuses. Each holds the source for one table build or one manifest write
-/// and its fsync; the bound only stops stuck work from hanging the fork.
+/// and its fsync; the bound only stops stuck work from hanging the fork. A
+/// background materialization of the source (#3917) builds a whole inherited
+/// layer and can outlast it: the fork then refuses as busy. Only a storage
+/// caller's explicit `Materialize` queues one.
 pub(super) const FORK_SOURCE_PUBLISH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// #3475: run `operation` until it returns anything but

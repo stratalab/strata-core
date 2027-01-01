@@ -2375,6 +2375,22 @@ mod tests {
         assert!(error.source_arc().is_some());
     }
 
+    /// #3196: a delete refused for a dependent fork child maps to its own
+    /// code, whose remedy is deleting the children, not a wait. Since #3917
+    /// no engine fork makes such a child, so the mapping is pinned here.
+    #[test]
+    fn dependent_children_map_to_branch_has_children() {
+        let error = map_storage_error(StorageApiError::BranchHasDependentChildren {
+            branch_id: BranchId::from_bytes([7; BranchId::BYTE_LEN]),
+        });
+        assert_eq!(error.public_class(), ErrorClass::FailedPrecondition);
+        assert_eq!(
+            error.code(),
+            "failed_precondition.engine.branch_has_children"
+        );
+        assert!(!error.retryable());
+    }
+
     #[test]
     fn degraded_recovery_maps_to_corruption() {
         let error = map_storage_error(StorageApiError::RecoveryDegraded {
