@@ -1871,6 +1871,22 @@ impl LifecycleMaintenanceExecutor {
         })
     }
 
+    /// #3475: whether a flush of `branch_id` is in flight: an active flush
+    /// task scoped to the branch or to every branch. Seen from under the
+    /// runtime lock, an active flush is one building off the lock, which will
+    /// install over the frozen table it read; a fork must not flush that table
+    /// itself in the meantime.
+    pub(crate) fn has_active_flush_for_branch(&self, branch_id: BranchId) -> bool {
+        self.active.iter().any(|task| {
+            task.kind() == MaintenanceTaskKind::Flush
+                && match task.scope() {
+                    MaintenanceTaskScope::Global => true,
+                    MaintenanceTaskScope::Branch(scoped) => scoped == branch_id,
+                    _ => false,
+                }
+        })
+    }
+
     /// Whether a candidate Rewrite task would contend with any in-flight rewrite (same branch,
     /// equal or adjacent level). Dispatch uses this to hand concurrent workers non-conflicting
     /// levels; it is a waste-avoidance filter, not a correctness guard (publish-time candidate

@@ -872,6 +872,9 @@ impl<S> LifecycleCacheRuntime<S> {
     ) -> LifecycleResult<LifecycleBranchForkOutcome> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
+        self.branch_catalog
+            .require_destination_available(destination, destination_generation)?;
+        self.flush_fork_source(source)?;
         let outcome = self.branch_catalog.fork_at_retained_version(
             source,
             destination,
@@ -909,6 +912,44 @@ impl<S> LifecycleCacheRuntime<S> {
         )?;
         self.republish_all_branch_snapshots(); // BS2.3: publish the forked child's snapshot.
         Ok(outcome)
+    }
+
+    /// #3475: seal every unsealed row of `source` into an in-memory table, so
+    /// the fork's child references the source's tables instead of copying its
+    /// rows, as the durable fork does. A flush seals one frozen table: drain
+    /// the pool, then seal the active table the same way. A flush that defers
+    /// or a rotation the budget refuses fails the fork with its typed error.
+    fn flush_fork_source(&mut self, source: BranchId) -> Result<(), LifecycleError> {
+        let frozen = self
+            .branch_catalog
+            .branch_state(source)?
+            .frozen_table_count();
+        for _ in 0..frozen {
+            self.flush_fork_source_frozen(source)?;
+        }
+        if self.branch_catalog.branch_state(source)?.active_row_count() > 0 {
+            self.rotate_active_for_flush(source)?;
+            self.flush_fork_source_frozen(source)?;
+        }
+        Ok(())
+    }
+
+    /// One flush of `source`'s frozen tables for [`Self::flush_fork_source`].
+    fn flush_fork_source_frozen(&mut self, source: BranchId) -> Result<(), LifecycleError> {
+        let frozen = self
+            .branch_catalog
+            .branch_state(source)?
+            .frozen_table_count();
+        let version = self.visible.visible_version().as_u64();
+        let request = cache_inline_flush_request(source, version, frozen)?;
+        let outcome = self.flush_frozen(&request)?;
+        if outcome.completed() {
+            Ok(())
+        } else {
+            Err(LifecycleError::MaintenanceTaskFailed {
+                reason: "a fork's source flush did not complete",
+            })
+        }
     }
 
     pub(crate) fn delete_branch(

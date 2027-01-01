@@ -469,6 +469,9 @@ pub(super) struct WholeDbFacts {
     forks_into_staged_id: usize,
     /// Fork rollback-and-retry sequences that completed.
     fork_retries: usize,
+    /// Deletes of a fork source while a child it forked still lives (#3475:
+    /// legal, because the child references the source's tables).
+    fork_sources_deleted_under_live_children: usize,
 }
 
 /// One Audit-tier footprint reading (space-reclamation contract §3.5), a
@@ -645,6 +648,9 @@ struct WholeDbSim {
     tripwire: adoption_tripwire::Armed,
     /// The open runtime holds a table-object sweep between its phases.
     sweep_held: bool,
+    /// Every fork that landed: (child, child generation, source, source
+    /// generation).
+    fork_lineage: Vec<(BranchId, u64, BranchId, u64)>,
 }
 
 impl WholeDbSim {
@@ -686,6 +692,7 @@ impl WholeDbSim {
             planted_orphan: None,
             tripwire: adoption_tripwire::arm(),
             sweep_held: false,
+            fork_lineage: Vec::new(),
         }
     }
 
@@ -1538,6 +1545,10 @@ impl WholeDbSim {
         self.model.forget_branch(target);
         self.seed_fork_model(source, target, watermark);
         let exact = self.book(source).is_some_and(|book| book.model_exact);
+        if let Some(source_generation) = self.book(source).map(|book| book.generation) {
+            self.fork_lineage
+                .push((target, generation, source, source_generation));
+        }
         self.upsert_book(
             target,
             BranchBook::born(generation, origin, self.epoch, exact),
@@ -1561,6 +1572,9 @@ impl WholeDbSim {
             Some(BranchGeneration::new(generation)),
         )) {
             Ok(_) => {
+                if self.has_live_fork_child(target, generation) {
+                    self.facts.fork_sources_deleted_under_live_children += 1;
+                }
                 let book = self.book_mut(target).expect("book exists");
                 book.alive = false;
                 book.delete_acked = true;
@@ -1586,6 +1600,20 @@ impl WholeDbSim {
             Err(err) => return Err(self.error(step, format!("delete: {err:?}"))),
         }
         Ok(())
+    }
+
+    /// Whether a fork of `source` at `generation` still lives as the
+    /// generation it was forked into.
+    fn has_live_fork_child(&self, source: BranchId, generation: u64) -> bool {
+        self.fork_lineage.iter().any(
+            |&(child, child_generation, fork_source, source_generation)| {
+                fork_source == source
+                    && source_generation == generation
+                    && self
+                        .book(child)
+                        .is_some_and(|book| book.alive && book.generation == child_generation)
+            },
+        )
     }
 
     /// Starts a sweep and holds it after its mark, unless one is held.
@@ -2085,7 +2113,15 @@ mod tests {
     fn held_sweeps_reach_a_fork_into_a_staged_id() {
         let profile = super::SimProfile::CLASSIC.with_held_sweeps();
         let mut totals = [0usize; 5];
-        for seed in 0..24u64 {
+        // Re-ranged for #3475 (0..24 to 0..26): a fork child references its
+        // source's tables and owns none, so a delete leaves a held sweep fewer
+        // names to stage and no seed below 24 folds a held sweep back; seeds
+        // 24 and 25 do.
+        // Re-ranged for #3913's lazy chains (0..26 to 0..33): a chain child no
+        // longer copies its inherited layers into tables of its own, so a
+        // deleted child leaves fewer names to stage, and no seed below 32 forks
+        // onto an id a held sweep staged; seed 32 does.
+        for seed in 0..33u64 {
             let dir = tempfile::tempdir().expect("tmp");
             let facts = super::run_whole_db_sim_with(dir.path(), seed, 3, 24, profile)
                 .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
@@ -2110,24 +2146,26 @@ mod tests {
         );
     }
 
-    /// Promoted from the #2820 gate-7 pin (DUR-008): a trajectory where the
-    /// durable delete REFUSED a recovery-dependent fork source completes
-    /// cleanly, with legal deletes still working on the same run — the
-    /// refusal fired (count pinned) and every reopen succeeded.
+    /// Was the #2820 DUR-008 refusal: a durable delete refused a fork source
+    /// that a layer-less child's recovery depended on. A fork now flushes its
+    /// source and its child references the source's tables (#3475), so no
+    /// child depends on its source's recovery: seed 258's once-refused delete
+    /// of a fork source lands while the child lives, and every reopen after
+    /// it recovers the child from its own chain (COW-009).
     #[test]
-    fn fork_source_deletion_is_refused_and_recovery_survives() {
+    fn fork_source_deletion_is_legal_and_recovery_survives() {
         let dir = tempfile::tempdir().expect("tmp");
-        // Re-pinned for #3913 (seed 6 to 258): a fork of a fork now references
-        // its source's chain, so seed 6 no longer makes the layer-less child it
-        // refused on. Seed 258 still makes a layer-less child whose recovery
-        // depends on its source.
         let facts = run_whole_db_sim(dir.path(), 258, 3, 24)
-            .expect("a refusal-bearing trajectory completes cleanly");
+            .expect("a trajectory deleting fork sources completes cleanly");
         assert_eq!(
-            facts.deletes_refused, 1,
-            "the DUR-008 refusal never fired on the pinned trajectory: {facts:?}"
+            (
+                facts.deletes,
+                facts.deletes_refused,
+                facts.fork_sources_deleted_under_live_children,
+            ),
+            (4, 0, 2),
+            "(deletes, deletes_refused, fork_sources_deleted_under_live_children): {facts:?}"
         );
-        assert_eq!(facts.deletes, 3, "legal deletes must still work: {facts:?}");
     }
 
     /// Promoted from the #2823 gate-7 pin: the trajectory that once refused
@@ -2524,7 +2562,11 @@ mod tests {
         // Re-pinned for #3834: a deleted branch's tables are now reclaimed
         // (its manifest no longer keeps them live), so the sweeps that free
         // them add reclaim passes (every other fact unchanged).
-        assert_eq!(facts.reclaim_passes(), 21, "{facts:?}");
+        // Re-pinned for #3475: the seed deletes two fork children (`pool-b0`,
+        // `pool-b3`), which now reference their source's tables and own none,
+        // so three fewer reclaim passes run (the action trace and every other
+        // fact unchanged).
+        assert_eq!(facts.reclaim_passes(), 18, "{facts:?}");
     }
 
     /// Pool ids and branch labels are stable identifiers.

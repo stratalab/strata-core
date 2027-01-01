@@ -216,12 +216,6 @@ impl LifecycleDurableTableCatalog {
             .collect()
     }
 
-    /// #3835: whether a manifest of the branch has been durably confirmed, in
-    /// this session or by the recovery that opened it.
-    pub(crate) fn has_confirmed_manifest(&self, branch_id: BranchId) -> bool {
-        self.confirmed_frontiers.contains_key(branch_id.as_bytes())
-    }
-
     /// #3837: whether a publication of the branch is still pending: neither a
     /// confirmed publish has superseded it nor the branch's delete dropped it.
     /// The delete drops it (`clear_branch_frontier`) only once its tombstone

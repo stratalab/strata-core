@@ -295,6 +295,105 @@ fn a_grandfork_listed_before_its_parent_resolves_pre_fork_as_of_after_a_crash() 
     );
 }
 
+/// Gate-7 pin (#3818). The parent link names a branch id, not a generation,
+/// and recovery's timeline fence refuses only a parent generation created
+/// after the child. `middle` forks from `default`, `default` commits, and
+/// `middle` commits too, so the version between them is a gap in `middle`'s
+/// timeline. `child` forks from `middle` at that gap. `middle` is then deleted
+/// and re-created as a fork of `default` with no commit in between, so its new
+/// generation has the child's creation point, and its timeline holds
+/// `default`'s commit at the gap. The child's inherited layers serve nothing
+/// newer than the commit before the gap, which the new generation's timeline
+/// reaches, so the coverage check passes too. Before the crash, a read of the
+/// child at the gap refuses. After it, the child's timeline is seeded from the
+/// new generation's, and the read answers. The fix, the source generation
+/// recorded in the link, flips this pin. It replaces two simulator pins whose
+/// trajectories #3475 moved off the gap (seeds 104 and 1782 of
+/// `pruning+held`): a fork now flushes its source, so a child forked at a
+/// version its source committed at inherits that commit in a layer, which a
+/// new generation's timeline cannot cover.
+#[test]
+fn pin_3818_a_recreated_parent_lends_its_history_to_a_fork_child() {
+    use crate::api::StorageMaintenanceSchedulingPolicy;
+    let root = temp_dir_for_api_test("recreated-parent-lends-history");
+    let backend: &'static StorageBackend =
+        crate::testkit::leak_static(StorageBackend::local_fs(root));
+    let open = || {
+        StorageRuntime::open_with_backend(
+            StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+                .with_maintenance_scheduling_policy(
+                    StorageMaintenanceSchedulingPolicy::DeterministicInline,
+                ),
+            backend,
+        )
+        .map(StorageOpenOutcome::into_runtime)
+    };
+    let read_child_at = |runtime: &StorageRuntime<'static>, child, version| {
+        runtime.read_point(&PointReadRequest::new(
+            child,
+            engine_space(),
+            api_key(b"city"),
+            ReadBound::AtVersion(version),
+        ))
+    };
+    let middle = fork_branch_id(0xD1);
+    let child = fork_branch_id(0xD2);
+    let gap = {
+        let mut runtime = open().expect("durable open");
+        put(&mut runtime, default_branch(), b"paris", 10);
+        fork_current(&mut runtime, middle, default_branch());
+        put(&mut runtime, default_branch(), b"london", 20);
+        let gap = runtime.visible_version_for_test();
+        put(&mut runtime, middle, b"tokyo", 30);
+        runtime
+            .branch(&BranchRequest::new(
+                child,
+                BranchAction::ForkAtVersion {
+                    source: middle,
+                    version: gap,
+                },
+                Some(BranchGeneration::new(1)),
+            ))
+            .expect("fork the child inside a gap of its source's timeline");
+        runtime
+            .branch(&BranchRequest::new(
+                middle,
+                BranchAction::Delete,
+                Some(BranchGeneration::new(1)),
+            ))
+            .expect("delete the child's source");
+        runtime
+            .branch(&BranchRequest::new(
+                middle,
+                BranchAction::ForkCurrent {
+                    source: default_branch(),
+                },
+                Some(BranchGeneration::new(2)),
+            ))
+            .expect("re-create the source at the child's creation point");
+        put(&mut runtime, child, b"rome", 40);
+        let error =
+            read_child_at(&runtime, child, gap).expect_err("the child never committed at the gap");
+        assert!(
+            matches!(
+                error,
+                StorageApiError::RetainedHistoryUnavailable { .. }
+                    | StorageApiError::TimestampHistoryUnavailable { .. }
+                    | StorageApiError::OutsideCommitTimeline { .. }
+            ),
+            "before the crash the read refuses: {error:?}"
+        );
+        gap
+        // Dropped without a close: a crash, and no checkpoint ever ran.
+    };
+
+    let runtime = reopen_after_drop(open).expect("reopen");
+    assert!(
+        read_child_at(&runtime, child, gap).is_ok(),
+        "#3818: the re-created source lends its history to the child"
+    );
+}
+
 /// #2521 (engine fallback removal): forking a branch with NO commit history
 /// is the legitimate empty-fork case — storage forks at version zero and the
 /// child keeps its parent linkage instead of degrading to an unparented

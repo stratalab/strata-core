@@ -1260,6 +1260,25 @@ fn open_pruning(
         .map(crate::api::StorageOpenOutcome::into_runtime)
 }
 
+/// [`open_pruning`] with maintenance run inline. For a test that forces a
+/// compaction and reads the floor it left: no background worker can hold the
+/// branch's publish slot (the compaction defers) or claim the queued
+/// compaction (the forced run finds no task) between the test's steps.
+#[cfg(feature = "localfs")]
+fn open_pruning_inline(
+    backend: &'static StorageBackend,
+) -> StorageApiResult<StorageRuntime<'static>> {
+    StorageRuntime::open_with_backend(
+        StorageOpenOptions::durable_local(StorageDurabilityPolicy::Always)
+            .with_version_retention_window(Some(1))
+            .with_maintenance_scheduling_policy(
+                crate::api::StorageMaintenanceSchedulingPolicy::DeterministicInline,
+            ),
+        backend,
+    )
+    .map(crate::api::StorageOpenOutcome::into_runtime)
+}
+
 #[cfg(feature = "localfs")]
 fn flush_branch(runtime: &mut StorageRuntime<'static>, branch_id: BranchId) {
     runtime
@@ -1361,7 +1380,7 @@ fn test_every_fork_in_a_chain_takes_its_sources_floor() {
 }
 
 #[cfg(feature = "localfs")]
-fn chain_depth(runtime: &StorageRuntime<'static>, branch_id: BranchId) -> usize {
+pub(super) fn chain_depth(runtime: &StorageRuntime<'static>, branch_id: BranchId) -> usize {
     runtime
         .branch_source_layout_for_test(branch_id)
         .expect("branch layout")
@@ -1372,7 +1391,7 @@ fn chain_depth(runtime: &StorageRuntime<'static>, branch_id: BranchId) -> usize 
 /// each fork owning one flushed table, and returns the deepest; a fork of it
 /// would pass the limit. The forks take the ids from `first_byte` on.
 #[cfg(feature = "localfs")]
-fn grow_chain_to_depth_limit(
+pub(super) fn grow_chain_to_depth_limit(
     runtime: &mut StorageRuntime<'static>,
     root: BranchId,
     first_byte: u8,
@@ -1393,17 +1412,57 @@ fn grow_chain_to_depth_limit(
     source
 }
 
+/// How long [`materialize_all_layers`] waits out deferrals. Generous: a
+/// background publish on a loaded CI runner can hold a slot for a while, and
+/// the wait ends as soon as the chain is gone.
+#[cfg(feature = "localfs")]
+const MATERIALIZE_ALL_LAYERS_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Materializes every inherited layer of `branch_id` with explicit
+/// `Materialize` tasks, the only way a chain materializes (COW-009). Each
+/// retires one layer, or defers while a background manifest publish holds the
+/// branch's slot. That publish frees the slot only once it takes the runtime
+/// lock, which a retry would re-take at once, so a deferral waits for the
+/// background workers to go idle before the retry. Any other outcome fails the
+/// test.
+#[cfg(feature = "localfs")]
+pub(super) fn materialize_all_layers(runtime: &mut StorageRuntime<'static>, branch_id: BranchId) {
+    let deadline = std::time::Instant::now() + MATERIALIZE_ALL_LAYERS_BUDGET;
+    while chain_depth(runtime, branch_id) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} layers left after {MATERIALIZE_ALL_LAYERS_BUDGET:?}",
+            chain_depth(runtime, branch_id)
+        );
+        let outcome = runtime
+            .maintenance(&MaintenanceRequest::new(
+                MaintenanceTask::Materialize,
+                MaintenanceScope::Branch(branch_id),
+            ))
+            .expect("materialize");
+        match outcome.status() {
+            MaintenanceSummaryStatus::Completed => {}
+            MaintenanceSummaryStatus::Deferred => {
+                runtime.wait_background_idle_for_test();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            status => panic!("a materialization ended {status:?}: {outcome:?}"),
+        }
+    }
+}
+
 /// #3822/#3913: a fork child rebuilt from its source takes the source's
 /// retained-history floor. Its copy holds only the versions the source kept,
 /// so without the floor it answered a read below it with nothing (MVCC-009).
 /// Here the source prunes and a chain of copy-on-write forks grows to the
 /// depth limit, each fork owning one flushed table. The next fork would pass
 /// the limit, so it copies (an eager child), and over the generated-artifact
-/// budget the copy stays in memory with no manifest. A volatile fork of that
-/// child, whose id sorts first, gets only its source's own commit in the
-/// rebuild's first pass and its copy in the second. The process crashes; the
-/// open rebuilds both from their sources, and both take the floor. They keep it
-/// after the rebuilt child flushes and the process crashes once more.
+/// budget the copy stays in memory with no manifest. A fork of that child is
+/// a volatile copy too. Its id sorts first, so the rebuild's first pass, before
+/// its source is rebuilt, gives it nothing, and the second gives it its copy.
+/// The process crashes; the open rebuilds both from their sources, and both
+/// take the floor. They keep it after the rebuilt child flushes and the process
+/// crashes once more.
 #[cfg(feature = "localfs")]
 #[test]
 fn test_a_rebuilt_fork_child_takes_its_sources_floor() {
@@ -1439,9 +1498,9 @@ fn test_a_rebuilt_fork_child_takes_its_sources_floor() {
             "an eager fork over budget publishes no manifest"
         );
         assert_floor_holds(&runtime, rebuilt, floor, versions[0], "at the fork");
-        runtime
-            .commit(&put_batch_for(rebuilt, b"own", b"o"))
-            .expect("commit on the rebuilt child");
+        // Its only table is the volatile copy, so this fork is eager too. It
+        // flushes its source first (#3475), which this budget refuses for any
+        // row, so the child's own row comes after it.
         fork(
             &runtime,
             grandchild,
@@ -1451,6 +1510,9 @@ fn test_a_rebuilt_fork_child_takes_its_sources_floor() {
             !table_manifest_file(&root, grandchild).exists(),
             "an eager fork over budget publishes no manifest"
         );
+        runtime
+            .commit(&put_batch_for(rebuilt, b"own", b"o"))
+            .expect("commit on the rebuilt child");
         // Dropped without a close: a crash.
     }
     {
@@ -1475,13 +1537,15 @@ fn test_a_rebuilt_fork_child_takes_its_sources_floor() {
     assert_floor_holds(&runtime, grandchild, floor, versions[0], "grandchild again");
 }
 
-/// #3822, direction control: a durable fork child that pruned keeps its own
+/// #3822, direction control: an eager fork child that pruned keeps its own
 /// floor even when the rebuild adds rows to it. The child overwrites `stable`
 /// and prunes, dropping the version it copied at the fork; its source never
 /// touches `stable` and prunes later, to a higher floor, keeping that version.
 /// The open's rebuild re-adds it to the child (#3824). The child's own floor
 /// already covers what it lacks, so it must not take the source's and refuse
-/// the versions between the two floors, which it holds.
+/// the versions between the two floors, which it holds. A fork flushes its
+/// source (#3475), so the child is eager because its source's chain is at the
+/// depth limit; it is durable, with a manifest from the fork.
 #[cfg(feature = "localfs")]
 #[test]
 fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
@@ -1489,16 +1553,17 @@ fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
     let durable = branch_with(0xDC);
     let child_floor = {
-        let mut runtime = open_pruning(backend, false).expect("open");
-        runtime.commit(&put_batch(b"k", b"forked")).expect("commit");
-        runtime.commit(&put_batch(b"stable", b"s")).expect("commit");
-        // Unflushed rows and no tables: the fork copies them, an eager child,
-        // here a durable one.
-        fork(
-            &runtime,
-            durable,
-            BranchAction::ForkCurrent { source: branch() },
-        );
+        let mut runtime = open_pruning_inline(backend).expect("open");
+        runtime.commit(&put_batch(b"root", b"r")).expect("commit");
+        let source = grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
+        runtime
+            .commit(&put_batch_for(source, b"k", b"forked"))
+            .expect("commit");
+        runtime
+            .commit(&put_batch_for(source, b"stable", b"s"))
+            .expect("commit");
+        fork(&runtime, durable, BranchAction::ForkCurrent { source });
+        assert_eq!(chain_depth(&runtime, durable), 0, "past the limit: eager");
         assert!(
             table_manifest_file(&root, durable).exists(),
             "a durable eager child publishes its manifest at the fork"
@@ -1514,13 +1579,16 @@ fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
             .retained_history_floor_for_test(durable)
             .expect("child floor")
             .expect("the child pruned");
-        commit_flushed_versions(&mut runtime, branch(), 6);
+        // A branch with inherited layers never prunes; materialized, the
+        // source can.
+        materialize_all_layers(&mut runtime, source);
+        commit_flushed_versions(&mut runtime, source, 6);
         runtime
-            .force_branch_compaction_for_test(branch())
+            .force_branch_compaction_for_test(source)
             .expect("force the source's pruning compaction");
         assert!(
             runtime
-                .retained_history_floor_for_test(branch())
+                .retained_history_floor_for_test(source)
                 .expect("source floor")
                 .is_some_and(|floor| floor > child_floor),
             "the source pruned to a higher floor than the child"
@@ -1528,7 +1596,7 @@ fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
         child_floor
         // Dropped without a close: a crash.
     };
-    let runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+    let runtime = reopen_after_drop(|| open_pruning_inline(backend)).expect("reopen");
     assert_eq!(
         runtime
             .retained_history_floor_for_test(durable)
@@ -1546,51 +1614,63 @@ fn test_a_durable_fork_child_that_pruned_keeps_its_own_floor() {
         .expect("the child answers a version at its own floor");
 }
 
-/// #3822, direction control: a fork child whose copy was durable from the fork
-/// keeps the versions it holds after its source prunes them. The open's
-/// rebuild finds every source row the child needs already held (`stable`
-/// survives the prune; `k`'s forked version does not), adds nothing, and so
-/// the child keeps its own floor (none: its source had not pruned at the fork)
-/// rather than taking the source's.
+/// #3822, direction control: an eager fork child whose copy was durable from
+/// the fork keeps the versions it holds after its source prunes them. The
+/// open's rebuild finds every source row the child needs already held
+/// (`stable` survives the prune; `k`'s forked version does not), adds nothing,
+/// and so the child keeps its own floor (none: its source had not pruned at
+/// the fork) rather than taking the source's. The child is eager because its
+/// source's chain is at the depth limit (#3475).
 #[cfg(feature = "localfs")]
 #[test]
 fn test_a_durable_fork_child_keeps_versions_its_source_prunes_later() {
     let root = temp_dir_for_api_test("durable-fork-keeps-history");
     let backend = crate::testkit::leak_static(StorageBackend::local_fs(root.clone()));
     let durable = branch_with(0xDA);
-    let forked = {
-        let mut runtime = open_pruning(backend, false).expect("open");
+    let (source, forked) = {
+        let mut runtime = open_pruning_inline(backend).expect("open");
+        runtime.commit(&put_batch(b"root", b"r")).expect("commit");
+        let source = grow_chain_to_depth_limit(&mut runtime, branch(), 0xA1);
         let forked = runtime
-            .commit(&put_batch(b"k", b"forked"))
+            .commit(&put_batch_for(source, b"k", b"forked"))
             .expect("commit")
             .commit_version();
-        runtime.commit(&put_batch(b"stable", b"s")).expect("commit");
-        // Unflushed rows and no tables: the fork copies them, an eager child,
-        // here a durable one.
-        fork(
-            &runtime,
-            durable,
-            BranchAction::ForkCurrent { source: branch() },
-        );
+        runtime
+            .commit(&put_batch_for(source, b"stable", b"s"))
+            .expect("commit");
+        fork(&runtime, durable, BranchAction::ForkCurrent { source });
+        assert_eq!(chain_depth(&runtime, durable), 0, "past the limit: eager");
         assert!(
             table_manifest_file(&root, durable).exists(),
             "a durable eager child publishes its manifest at the fork"
         );
-        commit_flushed_versions(&mut runtime, branch(), 6);
+        // A branch with inherited layers never prunes; materialized, the
+        // source can.
+        materialize_all_layers(&mut runtime, source);
+        commit_flushed_versions(&mut runtime, source, 6);
+        // A background publish holding the source's slot would defer the
+        // compaction, which then prunes nothing.
         runtime
-            .force_branch_compaction_for_test(branch())
+            .force_branch_compaction_for_test(source)
             .expect("force pruning compaction");
         assert!(
             runtime
-                .retained_history_floor_for_test(branch())
+                .retained_history_floor_for_test(source)
                 .expect("source floor")
                 .is_some_and(|floor| floor > forked),
             "the source pruned the version the child forked with"
         );
-        forked
+        (source, forked)
         // Dropped without a close: a crash.
     };
-    let runtime = reopen_after_drop(|| open_pruning(backend, false)).expect("reopen");
+    let runtime = reopen_after_drop(|| open_pruning_inline(backend)).expect("reopen");
+    assert!(
+        runtime
+            .retained_history_floor_for_test(source)
+            .expect("source floor")
+            .is_some(),
+        "the source keeps its floor"
+    );
     assert_eq!(
         runtime
             .retained_history_floor_for_test(durable)
@@ -2247,6 +2327,11 @@ fn api_repair_branch_scope_round_trips_through_drain() {
         .commit(&put_batch(b"repair-parent", b"value"))
         .expect("seed parent history");
     fork_branch(&mut runtime, child);
+    // #3475: the fork flushed its parent, so the WAL prefix is reclaimable and
+    // a WAL-growth task is queued; drain it so the repair drains alone.
+    runtime
+        .drain_maintenance()
+        .expect("drain the fork's follow-up maintenance");
     let orphan =
         crate::layout::ObjectLayout::quarantine_object(&child.to_string(), "api-branch-orphan")
             .expect("orphan quarantine object");

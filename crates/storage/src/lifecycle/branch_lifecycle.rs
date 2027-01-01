@@ -120,6 +120,15 @@ struct LifecycleBranchEntry {
     state: Option<BranchLocalState>,
 }
 
+/// #3475: the catalog's record of a fork destination before the fork, so a
+/// fork whose durable publish fails can be undone exactly
+/// ([`LifecycleBranchCatalog::undo_fork`]).
+#[derive(Debug)]
+pub(crate) struct LifecycleForkDestinationRecord {
+    entry: Option<LifecycleBranchEntry>,
+    registry: Option<crate::commit::CommitBranchDescriptor>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LifecyclePinnedBranchReachabilityRecord {
     pin_id: u64,
@@ -1300,7 +1309,42 @@ impl LifecycleBranchCatalog {
         Ok(())
     }
 
-    fn require_destination_available(
+    /// #3475: what a fork into `destination` would replace, for
+    /// [`Self::undo_fork`]: the dead generation's record, or nothing.
+    pub(crate) fn fork_destination_record(
+        &self,
+        destination: BranchId,
+    ) -> LifecycleForkDestinationRecord {
+        LifecycleForkDestinationRecord {
+            entry: self
+                .find_entry_index(destination)
+                .map(|index| self.entries[index].clone()),
+            registry: self.registry.lookup(destination).ok(),
+        }
+    }
+
+    /// #3475: undo a fork whose durable publish failed, restoring `previous`
+    /// (from [`Self::fork_destination_record`], taken before the fork). The
+    /// catalog then names the destination exactly as it did before, so the
+    /// retry forks at the same generation.
+    pub(crate) fn undo_fork(
+        &mut self,
+        destination: BranchId,
+        previous: LifecycleForkDestinationRecord,
+    ) {
+        // The fork installed the destination, so its entry is there.
+        if let Some(index) = self.find_entry_index(destination) {
+            match previous.entry {
+                Some(entry) => self.entries[index] = entry,
+                None => {
+                    self.entries.remove(index);
+                }
+            }
+        }
+        self.registry.reinstate(destination, previous.registry);
+    }
+
+    pub(crate) fn require_destination_available(
         &self,
         destination_branch_id: BranchId,
         destination_generation: CommitBranchGeneration,

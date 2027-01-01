@@ -20,6 +20,7 @@ mod durable;
 mod flush;
 mod flush_watermark;
 mod footprint;
+mod fork_flush;
 mod maintenance;
 mod quarantine;
 mod reclaim_wake;

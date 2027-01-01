@@ -1739,7 +1739,10 @@ pub(crate) fn checkpoint_durable_branch_with_budget(
                 .collect();
             let mut collection =
                 CheckpointCollection::new(rows, has_durable_rows, flush_boundary, timeline_plans);
-            collection.record_durable_base(branch.branch_id(), has_durable_rows);
+            collection.record_durable_base(
+                branch.branch_id(),
+                branch_has_durable_base(branch, has_durable_rows),
+            );
             Ok(collection)
         },
     )
@@ -1785,9 +1788,9 @@ impl CheckpointCollection {
     }
 
     /// Record one branch's membership in the durable-base set. Membership is
-    /// the branch's `has_durable_rows` fact from `branch_checkpoint_collection`:
-    /// a durably catalogued owned table, NOT merely an owned table (a volatile
-    /// snapshot-install L0 has its rows captured into the delta instead).
+    /// [`branch_has_durable_base`]: a durably catalogued owned table (NOT
+    /// merely an owned table: a volatile snapshot-install L0 has its rows
+    /// captured into the delta instead), or an inherited layer (#3475).
     pub(crate) fn record_durable_base(&mut self, branch_id: BranchId, has_durable_base: bool) {
         if has_durable_base {
             self.durable_base_branches.push(branch_id);
@@ -1801,6 +1804,18 @@ impl CheckpointCollection {
         members.sort_unstable_by_key(|branch| *branch.as_bytes());
         members
     }
+}
+
+/// #3475 (R2): whether a checkpoint records `branch` as holding a durable
+/// base, a manifest the next open must find. A durably catalogued owned table
+/// is one (`has_durable_rows`, #2863). So is an inherited layer: the fork
+/// publishes the child's manifest before it returns, so a layered branch
+/// always has one. A recorded branch whose manifest is then lost is an
+/// orphaned delta, reported as a missing base; an unrecorded one is
+/// reattached to its source's tables, which a fork since the checkpoint may
+/// have changed.
+pub(crate) fn branch_has_durable_base(branch: &BranchLocalState, has_durable_rows: bool) -> bool {
+    has_durable_rows || !branch.inherited_layers().is_empty()
 }
 
 /// #2863: one branch's checkpoint collection — the snapshot rows, whether the
@@ -2117,7 +2132,10 @@ pub(crate) fn checkpoint_durable_runtime_with_budget(
                 let (mut rows, branch_has_durable, branch_boundary) =
                     branch_checkpoint_collection(branch, visible_version, table_is_durable)?;
                 collection.has_durable_rows |= branch_has_durable;
-                collection.record_durable_base(descriptor.branch_id(), branch_has_durable);
+                collection.record_durable_base(
+                    descriptor.branch_id(),
+                    branch_has_durable_base(branch, branch_has_durable),
+                );
                 if let Some(boundary) = branch_boundary {
                     collection.flush_boundary = Some(
                         collection

@@ -347,9 +347,9 @@ databases deleted before the fix.
 
 A live branch names whatever it shares with a deleted one in its own manifest's inherited
 layers (COW-005, DUR-008's layered exemption), and within a session the in-memory pins cover a
-reference not yet published. A copy-on-write child whose fork-time manifest publish failed
-has no such record until its source's delete publishes it (#3835, DUR-008), and the delete
-fails rather than proceed without it.
+reference not yet published. No live copy-on-write child lacks that record: its fork
+publishes the child's manifest or fails and undoes itself (#3475, DUR-008), which replaced
+the source delete's publish of it (#3835).
 
 **Audit**: Find `LifecycleTableObjectRetentionOutcome::new`
 (`lifecycle/table_reachability.rs`) and the all-branch pin collection
@@ -448,18 +448,35 @@ memtable, unlogged and fenced out of checkpoints, and a manifest published befor
 omits them, so the rebuild must not be skipped for a child that has one. A Deleted source is skipped
 by the rebuild — sound ONLY because DUR-008 refuses deleting a source while a layer-less
 child depends on it (this is a hard invariant pair, not a warning-with-data-loss), and
-because the delete first records the manifest of a layered child whose fork-time manifest
-publish failed, which would otherwise recover layer-less (#3835).
+because a layered child's manifest is published before its fork returns (#3475). A child
+the branch catalog names with no manifest (a crash between the fork's catalog and child
+manifest publishes) is reattached after WAL replay and before the rebuild
+(`reattach_fork_children`): its layers are rebuilt from its parent link over the source's
+recovered tables, and no row is copied. The verdict rests on the branch catalog as recovery
+read it, which is visible but not known durable (#3671's class), and a manifest over a
+catalog that then reverts names a branch the catalog does not, which every later open
+refuses. So once the runtime is assembled, the open re-publishes the catalog durably and
+only then the child's manifest (`publish_reattached_fork_manifests`); a failed publish of
+either fails the open, and the next open reattaches the child again.
+Reattach declines when the source holds rows at or below the fork version outside its
+tables, or when its chain at the fork version is empty, names a table that is not durably
+cataloged, or does not attach (the depth limit included); the rebuild then takes the child.
+It declines for a Deleted source too, which the rebuild also skips, so such a child recovers
+empty. No crash reaches that: the fork publishes the child's manifest before it returns, and
+a source delete publishes a catalog that no longer names a child the session undid.
 
 A checkpoint covers a layered child like any other branch (#3916), which rests on three
-facts. A fork writes nothing to the WAL: its durable record is the branch catalog, the
-child's manifest and any fork table, so a WAL truncation never releases fork state. A
+facts. A fork writes nothing to the WAL: its durable record is its source's flushed tables
+and manifest (#3475), the branch catalog, the child's manifest and any fork table, so a WAL
+truncation never releases fork state. A
 layered child holds no row at or below its `created_at` outside a table its manifest
 lists, so the install fence that drops a branch's checkpoint rows at or below `created_at`
 drops none of a layered child's own rows. And the non-seeded checkpoint install appends
-to the manifest-recovered state, layers included; the snapshot's durable-base record
-(which counts owned durable tables only, so a child holding only layers is recorded as
-having none) decides orphan detection, never whether the layers are kept.
+to the manifest-recovered state, layers included; the snapshot's durable-base record decides
+orphan detection, never whether the layers are kept. It counts owned durable tables and,
+since #3475, inherited layers (`branch_has_durable_base`, R2): a layered child always has a
+manifest, so one lost after the checkpoint is an orphaned delta, reported as a missing
+base, rather than a child to reattach to a source that may have changed since.
 
 **Audit**: Find `recover_per_branch_table_manifests` and the rebuild loop
 (`lifecycle/durable/bootstrap.rs`). Verify manifest recovery completes before any rebuild,
@@ -469,8 +486,20 @@ delete refusal. For the checkpoint facts: WAL records carry commit rows only
 clones the manifest-recovered branch state before appending;
 `test_a_fork_recovers_from_a_checkpoint_and_its_wal_tail_after_a_crash`
 (api/tests/fork_reopen.rs) pins both durable-base records, and
-`durable_fork_child_manifest_crash_window_recovers_via_rebuild` (api/tests/branch.rs) a
-lost child manifest after a close-time checkpoint.
+`test_a_checkpointed_fork_child_whose_manifest_is_lost_refuses_a_strict_open`
+(api/tests/branch.rs) and
+`test_a_layered_child_whose_manifest_is_lost_after_a_checkpoint_is_a_missing_base`
+(lifecycle/tests/fork_flush.rs) a lost child manifest after a checkpoint. For reattach:
+`reattach_fork_children` runs between `replay_wal_into_catalog` and
+`rebuild_fork_snapshot_rows`, and `publish_reattached_fork_manifests` runs in
+`complete_recovery` before any maintenance is queued;
+`test_a_fork_child_left_without_its_manifest_reattaches_to_its_sources_tables` and
+`test_a_grandchild_left_without_its_manifest_reattaches_to_its_whole_chain`
+(api/tests/fork_flush.rs) pin it,
+`test_an_open_publishes_a_reattached_childs_manifest_only_over_a_durable_catalog` and
+`test_an_open_whose_reattached_manifest_fails_to_publish_fails` the publish order, and
+`test_a_child_whose_source_holds_unflushed_rows_is_rebuilt_not_reattached`
+(lifecycle/tests/fork_flush.rs) the fallback.
 
 ### COW-006: Post-recovery reachability is recomputed, never trusted
 
@@ -557,6 +586,22 @@ table it names is cataloged; the fork attaches the chain that check built. A sou
 unsealed rows at or below the fork version also needs the builder to write their table, or the
 fork is eager.
 
+A product fork first flushes its source (#3475): `flush_fork_source`
+(`lifecycle/durable/fork.rs`) seals every frozen table and the active one and publishes the
+source's manifest, and the cache runtime flushes the same way. The source then holds no
+unsealed rows, so the chain names only sealed, cataloged tables and the builder has nothing
+to write; a fork copies only past the depth limit, when the chain breaks a shape rule, or
+when it names a table that is not durably cataloged. The flush claims the source's publish
+slot and holds it until the fork returns. A background flush of the source building off the
+lock, a background publish holding its slot, or a sweep deleting the flush's output refuses
+the fork with `BranchBusyOffLock`, which the storage API waits out for up to five seconds
+(`retry_while_branch_busy_off_lock`); a flush or publish that fails otherwise, a rotation the
+storage budget refuses included, fails the fork before the catalog names a child. A source
+holding a table the catalog does not record (a volatile eager copy, #3795) is not flushed: no
+manifest of its branch can publish until a reopen rebuilds the copy, and a chain naming that
+table is not durable, so the fork copies and references none of the source's tables
+(`test_a_fork_of_a_volatile_copy_with_rows_of_its_own_copies_it`, lifecycle/tests/durable.rs).
+
 Chains stay lazy. Maintenance never materializes a child's inherited layers on its own: no
 pressure, score or resubmit queues a materialization, and only an explicit `Materialize` task
 runs one. What bounds read amplification is the depth limit, `DEFAULT_MAX_INHERITED_LAYERS`
@@ -584,6 +629,13 @@ source guard `automatic_maintenance_never_enqueues_a_materialization`
 `a_fork_past_the_depth_limit_does_not_attach`,
 `inherited_layers_stay_lazy_across_maintenance_rounds`
 (`lifecycle/tests/compaction/mod.rs`),
+`test_a_durable_fork_flushes_its_source_and_shares_every_row`,
+`test_a_fork_flushes_every_frozen_memtable_of_its_source`,
+`test_a_durable_fork_of_a_fork_with_unflushed_rows_shares_both_sources`,
+`test_a_cache_fork_flushes_its_source_and_shares_every_row`,
+`test_a_fork_waits_out_its_sources_manifest_publish_in_flight` and
+`test_a_fork_waits_out_its_sources_flush_building_off_the_lock` (api/tests/fork_flush.rs) pin
+the flush at fork;
 `test_a_fork_of_a_fork_references_its_sources_chain`,
 `test_a_fork_below_the_sources_fork_point_caps_the_inherited_layer` and
 `test_a_name_recreated_as_a_fork_of_its_descendant_references_the_chain`
@@ -796,7 +848,7 @@ The floor is durable only inside the manifest's retained-history extension, whic
 only with `CompleteSince` coverage (`build_manifest_with_sequence`,
 `lifecycle/table_manifest.rs`); a child that took the floor alone lost it at the next reopen
 and answered reads of pruned versions (#3794). A copy-on-write child publishes its manifest at
-the fork, and so does an eagerly copied child (#3795): its copied rows are written as durable
+the fork, where a failed publish fails the fork (#3475), and so does an eagerly copied child (#3795): its copied rows are written as durable
 tables at the fork (`durable_eager_fork_child`), so the manifest can name them and carries the
 floor. An eager fork whose tables could not be written keeps its rows in memory, publishes no
 manifest, and is rebuilt from its source as before; so are children forked before #3795 (#3822).
@@ -1251,9 +1303,11 @@ Recovery follows one fixed sequence (stated per step in
 3. Catalog replay, pending releases, then the non-seeded branches' manifests, orphans,
    checkpoint rows, COMBINE and timeline groups.
 4. WAL replay, ending with recovered-clock restoration.
-5. Fork-child re-materialization, then timeline completion: parentless branches from their
+5. Fork-child reattach (a child the branch catalog names with no manifest, #3475), then
+   fork-child re-materialization, then timeline completion: parentless branches from their
    own rows, then fork children from their parents (DUR-020).
 6. Timestamp-coverage re-establishment, then format upgrade.
+7. The reattach publish: the branch catalog, then each reattached child's manifest (COW-005).
 
 Each step's output MUST NOT depend on a later step's output. Clock restoration precedes the
 fork rebuild safely: a rebuilt row copies a live source's row, which the clocks already
@@ -2205,21 +2259,34 @@ inherited-layer manifests) and empty forks keep their parent deletable. Cache mo
 recovery) and WAL replay (history re-application) are exempt. The recovery rebuild skips
 Deleted sources — sound only because of this refusal.
 
-A layered child's layers are durable only once a manifest records them (#3835). A
-copy-on-write child whose fork-time manifest publish failed holds its layers in memory only,
-recovers through the rebuild, and so depends on its source like a layer-less child, although
-its in-memory state looks layered. Before the durable delete, every live child of the source
-that has inherited layers but no durably confirmed manifest (`has_confirmed_manifest`, the table
-catalog's confirmed frontier, set by a confirmed publish or by recovery) gets its manifest
-published, holding the child's publish slot (`record_unrecorded_child_layers`).
-- A busy slot (a publish of the child in flight) refuses the delete as a transient state
-  (`BranchNotWritable`).
-- A failed publish fails the delete with its own error.
+A layered child's layers are durable only once a manifest records them (#3835). The fork
+publishes the child's manifest before it returns, and a failed publish fails the fork and
+undoes it (`undo_failed_fork`, #3475), so no live child the production fork made holds
+layers that no manifest records. (The test-only lifecycle entry points `fork_current` and
+`fork_at_retained_timestamp` keep the old order until #3918 deletes them.) Before #3475 that
+publish was best-effort: a child whose publish failed held its layers in memory only,
+recovered through the rebuild, and so depended on its source, and the durable delete
+published its manifest first.
 
-Neither is the permanent DAG constraint `BranchHasRecoveryDependentChildren` names: a retry
-may succeed. The signal is exact only for the id's current generation, so a fork that removes
-a dead generation's manifest also forgets that generation's confirmed entry
-(`forget_confirmed_manifest`). Otherwise a delete that could not finish would leave an entry
+A failed publish can still have landed: a rename whose directory sync failed reports
+`VisibleDurabilityUnconfirmed` with the bytes in place, and `VisibilityUnknown` may have
+landed. So the undo treats every failed fork publish as possibly landed and removes what the
+fork may have written, newest first: the child's manifest (after a failed child-manifest
+publish), then the child's catalog entry, by republishing the catalog without it (after
+either failure). A manifest left behind would name a branch the catalog does not, which
+every later open refuses (`recover_per_branch_table_manifests`); a catalog entry left behind
+would bring back a child the caller saw fail. Two legs keep what the disk may hold:
+- The manifest removal fails. The fork keeps the child, in memory and in the catalog, and
+  records health debt; the next open recovers it from its manifest or reattaches it.
+- The catalog republish fails. The durable catalog names the child until the next catalog
+  publish (a clean close is not one), and the undo records health debt; an open before then
+  reattaches it (COW-005).
+
+A child the durable catalog names without a manifest is reattached at the next open
+(COW-005): a crash between the fork's catalog and child manifest publishes, or the second leg
+above. The table catalog's confirmed frontier is exact only for the id's current generation,
+so a fork that removes a dead generation's manifest also forgets that generation's confirmed
+entry (`forget_confirmed_manifest`). Otherwise a delete that could not finish would leave an entry
 that makes the re-forked child look recorded.
 
 The layered exemption's premise — a layered child IS durably manifest-covered — is
@@ -2229,14 +2296,14 @@ in-fork sealed table to be durably cataloged (`ForkSealedTableDurability`), so a
 layer never references a volatile table (whose manifest publish is guaranteed to fail
 best-effort, leaving a child that LOOKS layered without durable coverage). Volatile
 sources take the eager path, whose layer-less child this refusal protects.
-- **At the source's delete (#3835, above)**, for the manifest: the fork-time manifest publish
-  is itself best-effort.
+- **At the fork (#3475, above)**, for the manifest: the child's manifest publish is required,
+  and a fork whose publish fails is undone.
 
 #3795 (D1): an eager child is durable from the fork. Its copied rows are written as cataloged
 tables and its manifest is published after the catalog names it. Every fork first removes any
 stale manifest a deleted predecessor of its branch id left (#2833), so a crash between the
-catalog publish and the child's manifest publish recovers no manifest and rebuilds the child
-from its source. Fork table identities name their whole content (every row's key, stamps, kind
+catalog publish and the child's manifest publish recovers no manifest: the open reattaches a
+copy-on-write child and rebuilds an eager one from its source. Fork table identities name their whole content (every row's key, stamps, kind
 and value), so a retried fork adopts an existing object only when it holds exactly these rows.
 Such a child no longer depends on its source, but this refusal still applies to it: the branch
 catalog cannot tell it from one that kept its rows in memory. Narrowing the refusal, and
@@ -2263,11 +2330,14 @@ rows are durable, so it is narrower than the delete refusal, which cannot see ta
 durability: a durable eager child leaves its source free to prune.
 
 A copy-on-write child's inherited layers are not this rule's to check. While the source holds
-the shared tables, the shared-table gate refuses the prune. A child whose layers no confirmed
-manifest records (#3835) recorded health debt when its fork-time publish failed, and health
-debt stops all pruning for the session (ARCH-005); the next open rebuilds the child into its
-memtable, which this rule sees. That leg rests on the debt: a change that stops recording it
-must add the leg here.
+the shared tables, the shared-table gate refuses the prune. No live child holds layers that no
+manifest records: a fork whose catalog or child manifest publish fails is undone (#3475).
+What is left is the disk naming a child the session does not: an undo whose catalog republish
+failed, after either publish failed. The durable catalog names the child until the next
+catalog publish, and the undo records health debt, which stops all pruning for the session
+(ARCH-005), so the source keeps the tables the next open reattaches the child to. That leg
+rests on the debt: a change that stops recording it must add the leg here. Reattach does not
+check the source's floor against the fork version, so it rests on the same debt.
 
 A child that never flushes its copy keeps its source from pruning, which costs disk, not data
 (#3872). That is the steady state for an idle child whose rebuilt rows total under
@@ -2299,20 +2369,27 @@ owned table decodes a data block at most once. One probe per row decoded a block
 open for a 90k-row eager child (#3906).
 
 **Audit**: `require_no_recovery_dependent_children` (branch catalog) called from the
-durable delete only; `branch_delete_refused_while_layerless_fork_children_live`,
+durable delete only; `test_deleting_the_source_of_an_eager_fork_child_refuses`,
 `branch_delete_of_layered_fork_source_stays_allowed`,
 `fork_parent_deletion_cannot_brick_recovery` (api tests) pin all three directions;
-`record_unrecorded_child_layers` (called from the durable delete) and
-`forget_confirmed_manifest` (the fork's stale-manifest removal) implement #3835, pinned by
-`test_deleting_a_source_first_publishes_a_child_manifest_its_fork_could_not`,
-`test_a_source_delete_fails_while_a_child_manifest_still_cannot_publish`,
-`test_a_source_delete_waits_out_a_child_manifest_publish_in_flight`,
+the required child manifest publish (`publish_fork_child_table_manifest`, undone by
+`undo_failed_fork` in `lifecycle/durable/fork.rs`) and `forget_confirmed_manifest` (the
+fork's stale-manifest removal, which runs only once the fork validates in memory) implement
+#3835, pinned by
+`test_a_fork_whose_child_manifest_fails_to_publish_fails_and_leaves_no_child`,
+`test_a_fork_whose_catalog_fails_to_publish_fails_and_leaves_no_child`, the landed-publish
+tests `test_a_fork_whose_child_manifest_lands_but_fails_leaves_no_manifest_behind`,
+`test_a_fork_whose_landed_child_manifest_cannot_be_removed_keeps_the_child`,
+`test_a_fork_whose_catalog_lands_but_fails_leaves_no_child_after_a_reopen` and
+`test_a_fork_whose_landed_catalog_cannot_be_republished_records_debt`, and
+`test_a_fork_refused_in_memory_leaves_a_dead_generations_manifest`
+(lifecycle/tests/fork_flush.rs),
 `test_a_refork_over_an_unfinished_delete_does_not_look_recorded` and the control
 `test_a_child_with_a_durable_manifest_never_blocks_its_source_delete` (api tests);
 `branch_dag_model` (engine, cache) pins the cache exemption. The durability gate:
 `cow_fork_chain` (`lifecycle/branch_lifecycle.rs`, called from
 `fork_at_retained_version_with_unsealed_builder`) with the table-catalog predicate passed by
-both durable fork wrappers (`bootstrap.rs`);
+the durable fork (`fork_at_retained_version`, `lifecycle/durable/fork.rs`);
 `cow_fork_over_a_volatile_source_keeps_inheritance_across_reopen` and
 `refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest` (api tests)
 pin the two failure legs, the layered-delete test above pins the durable-COW keep
@@ -2669,7 +2746,8 @@ drifted derives a DISTINCT id instead of adopting a stale orphan. Proof freshnes
 row, and keeping them out preserves retry dedupe.
 
 Fork tables (the hybrid fork's unsealed-rows table, #2527, and an eager child's chunks,
-#3795) are also published under content-derived ids and adopted on a retry. The id names
+#3795) are also published under content-derived ids and adopted on a retry, and so is the
+flush a fork runs on its source (#3475), like any flush. The id names
 the child's GENERATION as well as its rows (#3845): `fork-{child}-g{generation}-…`.
 Without it, a fork into a re-created branch id derived its dead predecessor's id and
 adopted that object while the sweep reclaimed it, because since #3834 a deleted branch's
@@ -2685,10 +2763,11 @@ that lock and keeps them until it folds back, so a name that is not staged canno
 staged, or deleted, before the child holds it. That rests on one ordering: the fold-back
 releases the stage's names in the same lock hold as `forget_swept_table_objects`, so no
 fork can pass the check between them. The refusal is a transient state rather than the
-deferred race, because a fork is a foreground call: the hybrid fork refuses with
-`BranchNotWritable` and leaves nothing on disk, and the caller's retry after the fold-back
-publishes fresh bytes. An eager fork keeps its rows in memory instead, as it does for any
-chunk it cannot write (#3795).
+deferred race, because a fork is a foreground call, and it leaves nothing on disk. The
+fork's source flush refuses with `BranchBusyOffLock`, which the storage API waits out
+(#3475); the hybrid fork refuses with `BranchNotWritable`, and the caller's retry after the
+fold-back publishes fresh bytes. An eager fork keeps its rows in memory instead, as it does
+for any chunk it cannot write (#3795).
 
 **Audit**: Flush — `adopted_output_swept` (`lifecycle/flush.rs`) guards the reader-open,
 warm, and row-verify arms of both prepare paths, and `publish_or_load_existing` returns
@@ -2731,10 +2810,12 @@ checks the deferral does not resubmit itself); the truth tables
 `retried_rewrite_with_changed_codec_publishes_distinct_output_instead_of_failing`, and
 the dedupe direction `durable_compaction_output_identities_are_retry_stable`. Fork —
 `require_fork_table_not_swept` (`lifecycle/durable/bootstrap.rs`) runs before every fork
-table build and publish in `build_and_publish_fork_table`; the fold-back ordering is the
+table build and publish in `build_and_publish_fork_table`, and `verify_output_objects_not_swept`
+before the source flush's install in `flush_fork_source_frozen`
+(`lifecycle/durable/fork.rs`); the fold-back ordering is the
 `finish_quarantine_sweep` then `forget_swept_table_objects` pair in
 `api/runtime/maintenance.rs` and `lifecycle/durable/maintenance.rs`. Tests:
-`test_a_retried_fork_waits_out_a_sweep_deleting_its_table` and
+`test_a_retried_fork_waits_out_a_sweep_deleting_its_source_flush_output` and
 `test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`.
 
 **The fresh-output pin is an ORDERING (#3720).** Builds reserve an output name before
@@ -3066,8 +3147,13 @@ can land under it, or the persist over it.
   would then serve the dead generation's tables as the child's, because fork children
   are exempt from the #2830 fence. While the slot is held, the fork refuses as a
   transient state (`BranchNotWritable`).
-- A delete holds the slot for its manifest removal (#3834), and a source delete holds
-  each child's slot for that child's publish (#3835).
+- A fork also claims its source's slot before it flushes the source, and holds it until it
+  returns (`flush_fork_source`, #3475), so no background publish of the source lands between
+  the source's manifest and the child's. A held source slot refuses the fork with
+  `BranchBusyOffLock`, which the storage API waits out.
+- A delete holds the slot for its manifest removal (#3834). A source delete no longer
+  publishes its children's manifests (#3835's fix, removed by #3475, whose fork publishes
+  the child's manifest or fails).
 - The close drain's flush claims its branch's slot before it changes anything, and
   defers while the slot is busy, as a foreground flush does (#3848). The close has
   joined every worker before its drain runs, so the slot is free then (DUR-022).
@@ -3076,12 +3162,10 @@ can land under it, or the persist over it.
     construction: the open builds a fresh slot set before any worker exists.
   - The testkit-only rewrite hooks (`compact_branch_tables`, `materialize_inherited_layer`)
     publish without it.
-  - The slot-holding test seam (`hold_branch_publish_slot_for_test`) returns its guard
-    out of the lock hold.
 
 Audit every `try_acquire_branch_publish_guard` call site
 (`lifecycle/durable/maintenance.rs`, `lifecycle/durable/close.rs`,
-`lifecycle/durable/bootstrap.rs`), and the close drain's `BranchPublishSlots::try_acquire`
+`lifecycle/durable/bootstrap.rs`, `lifecycle/durable/fork.rs`), and the close drain's `BranchPublishSlots::try_acquire`
 (`lifecycle/durable/close.rs`): each must run on the locked runtime, and its guard
 must drop before the lock is released, save the one span from `begin_off_lock_publish`
 to `finish_publish_phase`. Check that no table-manifest write or remove happens without
@@ -3520,7 +3604,7 @@ each, find one of these:
 
 Tests: `background_build_sweep_race_defers_instead_of_recording_failure`,
 `adopted_flush_output_vanishing_mid_build_is_a_sweep_race_not_a_failure`,
-`test_a_retried_fork_waits_out_a_sweep_deleting_its_table` and
+`test_a_retried_fork_waits_out_a_sweep_deleting_its_source_flush_output` and
 `test_an_eager_fork_keeps_its_rows_in_memory_while_a_sweep_deletes_its_chunk`. The simulator's
 held-sweep grammar checks it across trajectories (`held_sweeps_reach_a_fork_into_a_staged_id`).
 

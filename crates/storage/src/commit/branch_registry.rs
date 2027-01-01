@@ -244,6 +244,30 @@ impl CommitBranchRegistry {
         }
     }
 
+    /// #3475: put back `previous`, the branch's descriptor before a fork
+    /// registered it, or forget the branch when it had none. A failed fork is
+    /// undone exactly, so its retry registers the same generation.
+    pub(crate) fn reinstate(
+        &mut self,
+        branch_id: BranchId,
+        previous: Option<CommitBranchDescriptor>,
+    ) {
+        match previous {
+            Some(descriptor) => {
+                if let Some(current) = self
+                    .descriptors
+                    .iter_mut()
+                    .find(|entry| entry.branch_id() == branch_id)
+                {
+                    *current = descriptor;
+                }
+            }
+            None => self
+                .descriptors
+                .retain(|entry| entry.branch_id() != branch_id),
+        }
+    }
+
     pub(crate) fn validate_target(
         &self,
         branch_id: BranchId,
