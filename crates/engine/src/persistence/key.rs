@@ -739,8 +739,7 @@ fn decode_event_sequence(
     decode_event_type_index_key(space, encoded).map(|(_, sequence)| sequence)
 }
 
-#[cfg(test)]
-fn decode_event_type_index_key(
+pub(crate) fn decode_event_type_index_key(
     space: &ProductSpace,
     encoded: &[u8],
 ) -> Result<(EventType, EventSequence), EngineError> {

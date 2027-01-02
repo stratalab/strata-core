@@ -12,9 +12,10 @@ use crate::control::ControlPlane;
 use crate::data::kv::ProductSpace;
 use crate::diagnostics::EngineError;
 use crate::persistence::{
-    decode_event_key_sequence, encode_event_key, encode_event_meta_key, encode_event_space_prefix,
-    encode_event_type_index_key, encode_event_type_index_space_prefix, BranchWriter, CommitPlan,
-    OrderedTextScan, PersistenceReadRow, ReadSelector, RowAddress, RowClass, RowMutation, RowReads,
+    decode_event_key_sequence, decode_event_type_index_key, encode_event_key,
+    encode_event_meta_key, encode_event_space_prefix, encode_event_type_index_key,
+    encode_event_type_index_space_prefix, BranchWriter, CommitPlan, OrderedTextScan,
+    PersistenceReadRow, ReadSelector, RowAddress, RowClass, RowMutation, RowReads,
     StoragePersistence,
 };
 
@@ -307,7 +308,10 @@ impl<'a> EventService<'a> {
         after_sequence: Option<EventSequence>,
         limit: Option<usize>,
     ) -> Result<Vec<EventVersionedRecord>, EngineError> {
-        self.get_by_type_with_selector(event_type, after_sequence, limit, ReadSelector::Latest)
+        Ok(self
+            .list_page(Some(event_type), after_sequence, limit, None)?
+            .events()
+            .to_vec())
     }
 
     /// Reads events filtered by type, visible at a commit timestamp.
@@ -318,12 +322,10 @@ impl<'a> EventService<'a> {
         after_sequence: Option<EventSequence>,
         limit: Option<usize>,
     ) -> Result<Vec<EventVersionedRecord>, EngineError> {
-        self.get_by_type_with_selector(
-            event_type,
-            after_sequence,
-            limit,
-            ReadSelector::AtTimestamp(timestamp),
-        )
+        Ok(self
+            .list_page(Some(event_type), after_sequence, limit, Some(timestamp))?
+            .events()
+            .to_vec())
     }
 
     /// Reads a sequence range.
@@ -373,40 +375,20 @@ impl<'a> EventService<'a> {
     ) -> Result<EventRangePage, EngineError> {
         let record = self.branch_record()?;
         let latest_len = self.latest_event_count(&record)?;
+        let start = start_seq.as_u64();
+        let end = end_seq
+            .map_or(latest_len, EventSequence::as_u64)
+            .min(latest_len);
+        // A page reads its own rows and one lookahead, not the window (#3736).
+        let want = lookahead(limit);
         let events = match direction {
             EventRangeDirection::Forward => {
-                let upper = end_seq
-                    .map_or(latest_len, EventSequence::as_u64)
-                    .min(latest_len);
-                if start_seq.as_u64() >= upper {
-                    return Ok(EventRangePage::new(Vec::new(), false, None));
-                }
-                self.scan_sequence_window(
-                    &record,
-                    start_seq.as_u64(),
-                    upper,
-                    ReadSelector::Latest,
-                    event_type,
-                )?
+                self.events_in(&record, start, end, event_type, ReadSelector::Latest, want)?
             }
+            // Same `[start_seq, end_seq)` window as forward, yielded
+            // descending: reverse(window) == reversed(forward(window)).
             EventRangeDirection::Reverse => {
-                // Same `[start_seq, end_seq)` window as forward, yielded
-                // descending: reverse(window) == reversed(forward(window)).
-                let upper = end_seq
-                    .map_or(latest_len, EventSequence::as_u64)
-                    .min(latest_len);
-                if start_seq.as_u64() >= upper {
-                    return Ok(EventRangePage::new(Vec::new(), false, None));
-                }
-                let mut events = self.scan_sequence_window(
-                    &record,
-                    start_seq.as_u64(),
-                    upper,
-                    ReadSelector::Latest,
-                    event_type,
-                )?;
-                events.reverse();
-                events
+                self.newest_events_in(&record, start, end, event_type, want)?
             }
         };
         Ok(page_from_events(events, limit))
@@ -499,14 +481,23 @@ impl<'a> EventService<'a> {
         if limit == Some(0) {
             return Ok(EventRangePage::new(Vec::new(), false, None));
         }
-        let record = self.branch_record()?;
         let selector = as_of.map_or(ReadSelector::Latest, ReadSelector::AtTimestamp);
-        let mut events = self.event_rows(&record, selector, None)?;
-        events.retain(|event| {
-            event_type.is_none_or(|expected| event.event_type() == expected)
-                && after_sequence.is_none_or(|after| event.sequence() > after)
-        });
-        Ok(page_from_events(events, limit))
+        // The page seeks from its cursor and reads its own rows and one
+        // lookahead (#3736). The log's length bounds it, read from the same
+        // snapshot (#3782): a forced space delete restarts the sequence
+        // counter, and the old log's tombstones lie above the new log's end.
+        self.in_one_view(|reader| {
+            let record = reader.branch_record()?;
+            let end = reader.read_metadata(&record, selector)?.next_sequence();
+            let Some(start) = after_sequence.map_or(Some(0), |after| after.as_u64().checked_add(1))
+            else {
+                // Nothing follows the largest sequence.
+                return Ok(EventRangePage::new(Vec::new(), false, None));
+            };
+            let events =
+                reader.events_in(&record, start, end, event_type, selector, lookahead(limit))?;
+            Ok(page_from_events(events, limit))
+        })
     }
 
     /// Verifies visible event density and hash linkage.
@@ -550,28 +541,6 @@ impl<'a> EventService<'a> {
         event_from_row(&self.space, &row).map(Some)
     }
 
-    fn get_by_type_with_selector(
-        &mut self,
-        event_type: &EventType,
-        after_sequence: Option<EventSequence>,
-        limit: Option<usize>,
-        selector: ReadSelector,
-    ) -> Result<Vec<EventVersionedRecord>, EngineError> {
-        if limit == Some(0) {
-            return Ok(Vec::new());
-        }
-        let record = self.branch_record()?;
-        let mut events = self.event_rows(&record, selector, None)?;
-        events.retain(|event| {
-            event.event_type() == event_type
-                && after_sequence.is_none_or(|after| event.sequence() > after)
-        });
-        if let Some(limit) = limit {
-            events.truncate(limit);
-        }
-        Ok(events)
-    }
-
     fn event_rows(
         &mut self,
         record: &BranchCatalogRecord,
@@ -600,42 +569,191 @@ impl<'a> EventService<'a> {
         )
     }
 
-    fn scan_sequence_window(
-        &mut self,
+    /// The events with sequences in `[start, end)` — only those of
+    /// `event_type` when it is given — in sequence order, at most `want` of
+    /// them. An untyped read seeks the log to `start`; a typed read seeks the
+    /// type index and reads each event it names. Either reads the rows it
+    /// returns and no others.
+    fn events_in(
+        &self,
         record: &BranchCatalogRecord,
         start: u64,
         end: u64,
-        selector: ReadSelector,
         event_type: Option<&EventType>,
+        selector: ReadSelector,
+        want: Option<usize>,
     ) -> Result<Vec<EventVersionedRecord>, EngineError> {
-        let mut current = encode_event_key(&self.space, EventSequence::new(start));
-        let upper = encode_event_key(&self.space, EventSequence::new(end));
+        let Some(event_type) = event_type else {
+            return self
+                .live_rows(record, RowClass::Event, start, end, None, selector, want)?
+                .iter()
+                .map(|row| event_from_row(&self.space, row))
+                .collect();
+        };
+        // An index row can name an event that is gone (see
+        // `indexed_event_from_row`), so a typed page reads index rows until
+        // it holds `want` events, not `want` index rows.
         let mut events = Vec::new();
-        while current < upper {
-            let rows = self.reads.scan_range(
-                record.storage_branch_id(),
-                RowClass::Event,
-                Some(current.clone()),
-                Some(upper.clone()),
-                selector,
-                Some(EVENT_RANGE_RAW_PAGE_MAX),
-            )?;
-            if rows.is_empty() {
+        let mut from = start;
+        loop {
+            let remaining = want.map(|want| want.saturating_sub(events.len()));
+            if remaining == Some(0) {
                 break;
             }
-            for row in &rows {
-                if row.is_tombstone() {
-                    continue;
-                }
-                let event = event_from_row(&self.space, row)?;
-                if event_type.is_none_or(|expected| event.event_type() == expected) {
-                    events.push(event);
-                }
+            let sequences =
+                self.indexed_sequences(record, event_type, from, end, selector, remaining)?;
+            // Fewer rows than asked for: the index holds no more in range.
+            let exhausted = remaining.is_none_or(|remaining| sequences.len() < remaining);
+            let Some(last) = sequences.last() else {
+                break;
+            };
+            from = last.as_u64().saturating_add(1);
+            for sequence in sequences {
+                events.extend(self.indexed_event(record, event_type, sequence, selector)?);
             }
-            let last_key = rows.last().expect("non-empty raw page").key();
-            current = exclusive_after_key(last_key);
+            if exhausted {
+                break;
+            }
         }
         Ok(events)
+    }
+
+    /// The last `want` events of `[start, end)` — of `event_type` when given
+    /// — newest first; every one of them when `want` is `None`. Reads the
+    /// windows [`newest_first`] picks, and decodes or reads only the events
+    /// it returns.
+    fn newest_events_in(
+        &self,
+        record: &BranchCatalogRecord,
+        start: u64,
+        end: u64,
+        event_type: Option<&EventType>,
+        want: Option<usize>,
+    ) -> Result<Vec<EventVersionedRecord>, EngineError> {
+        let selector = ReadSelector::Latest;
+        newest_first(start, end, want, |low, high, needed| {
+            let needed = needed.unwrap_or(usize::MAX);
+            let Some(event_type) = event_type else {
+                return self
+                    .live_rows(record, RowClass::Event, low, high, None, selector, None)?
+                    .iter()
+                    .rev()
+                    .take(needed)
+                    .map(|row| event_from_row(&self.space, row))
+                    .collect();
+            };
+            let mut events = Vec::new();
+            for sequence in self
+                .indexed_sequences(record, event_type, low, high, selector, None)?
+                .into_iter()
+                .rev()
+            {
+                if events.len() == needed {
+                    break;
+                }
+                events.extend(self.indexed_event(record, event_type, sequence, selector)?);
+            }
+            Ok(events)
+        })
+    }
+
+    /// The sequences the type index names for `event_type` in `[start,
+    /// end)`, in sequence order, at most `want` of them.
+    fn indexed_sequences(
+        &self,
+        record: &BranchCatalogRecord,
+        event_type: &EventType,
+        start: u64,
+        end: u64,
+        selector: ReadSelector,
+        want: Option<usize>,
+    ) -> Result<Vec<EventSequence>, EngineError> {
+        self.live_rows(
+            record,
+            RowClass::EventIndex,
+            start,
+            end,
+            Some(event_type),
+            selector,
+            want,
+        )?
+        .iter()
+        .map(|row| {
+            decode_event_type_index_key(&self.space, row.key()).map(|(_, sequence)| sequence)
+        })
+        .collect()
+    }
+
+    /// The event the type index names at `sequence`, if it is still there
+    /// (see `indexed_event_from_row`).
+    fn indexed_event(
+        &self,
+        record: &BranchCatalogRecord,
+        event_type: &EventType,
+        sequence: EventSequence,
+        selector: ReadSelector,
+    ) -> Result<Option<EventVersionedRecord>, EngineError> {
+        let row = self
+            .reads
+            .read_row(self.event_address(record, sequence), selector)?;
+        indexed_event_from_row(&self.space, event_type, row.as_ref())
+    }
+
+    /// Up to `want` live rows — every one when `want` is `None` — of the
+    /// event log (`event_type: None`) or of one type's index, with sequences
+    /// in `[start, end)`, in key order. Reads raw pages of at most what is
+    /// still wanted, so a page costs its rows plus the tombstones among them.
+    #[allow(clippy::too_many_arguments)]
+    fn live_rows(
+        &self,
+        record: &BranchCatalogRecord,
+        class: RowClass,
+        start: u64,
+        end: u64,
+        event_type: Option<&EventType>,
+        selector: ReadSelector,
+        want: Option<usize>,
+    ) -> Result<Vec<PersistenceReadRow>, EngineError> {
+        let mut rows = Vec::new();
+        if start >= end {
+            return Ok(rows);
+        }
+        let key = |sequence: u64| match event_type {
+            None => encode_event_key(&self.space, EventSequence::new(sequence)),
+            Some(event_type) => {
+                encode_event_type_index_key(&self.space, event_type, EventSequence::new(sequence))
+            }
+        };
+        let mut current = key(start);
+        let upper = key(end);
+        loop {
+            let remaining = want.map(|want| want.saturating_sub(rows.len()));
+            if remaining == Some(0) {
+                break;
+            }
+            let page = remaining.map_or(EVENT_RANGE_RAW_PAGE_MAX, |remaining| {
+                remaining.min(EVENT_RANGE_RAW_PAGE_MAX)
+            });
+            let raw = self.reads.scan_range(
+                record.storage_branch_id(),
+                class,
+                Some(current),
+                Some(upper.clone()),
+                selector,
+                Some(page),
+            )?;
+            let Some(last) = raw.last() else {
+                break;
+            };
+            current = exclusive_after_key(last.key());
+            // A short raw page is the range's last.
+            let last_page = raw.len() < page;
+            rows.extend(raw.into_iter().filter(|row| !row.is_tombstone()));
+            if last_page {
+                break;
+            }
+        }
+        Ok(rows)
     }
 
     fn latest_event_count(&mut self, record: &BranchCatalogRecord) -> Result<u64, EngineError> {
@@ -878,6 +996,64 @@ fn verify_chain_rows(
     EventChainVerification::valid(metadata.next_sequence())
 }
 
+/// The rows a page of `limit` events reads: the page and the one event past
+/// it that decides `has_more`; every event when there is no limit.
+fn lookahead(limit: Option<usize>) -> Option<usize> {
+    limit.map(|limit| limit.saturating_add(1))
+}
+
+/// The last `want` items of the sequence window `[start, end)` — every one
+/// when `want` is `None` — newest first. `window(low, high, needed)` returns
+/// at most `needed` items of `[low, high)` (all of them when `None`), newest
+/// first. Storage scans only forward, so the windows run back from `end`, the
+/// first `want` sequences wide and each twice the last: a page of a dense log
+/// costs one window, and a page of a sparse type a number of windows
+/// logarithmic in how far back it reaches.
+fn newest_first<T>(
+    start: u64,
+    end: u64,
+    want: Option<usize>,
+    mut window: impl FnMut(u64, u64, Option<usize>) -> Result<Vec<T>, EngineError>,
+) -> Result<Vec<T>, EngineError> {
+    let Some(want) = want else {
+        return window(start, end, None);
+    };
+    let mut items = Vec::new();
+    let mut high = end;
+    let mut width = u64::try_from(want).unwrap_or(u64::MAX);
+    while high > start && items.len() < want {
+        let low = high.saturating_sub(width).max(start);
+        items.extend(window(low, high, Some(want - items.len()))?);
+        high = low;
+        width = width.saturating_mul(2);
+    }
+    Ok(items)
+}
+
+/// The event an index row names, from the event's own row — the authority.
+/// A space delete tombstones a log's events before its index rows, in
+/// commits of its own (`DELETE_CHUNK_ROWS`), so a delete part-way through its
+/// sweep leaves index rows naming events that are gone (ARCH-017): those are
+/// absent, as the events are. An index row naming an event of another type is
+/// a damaged log.
+fn indexed_event_from_row(
+    space: &ProductSpace,
+    event_type: &EventType,
+    row: Option<&PersistenceReadRow>,
+) -> Result<Option<EventVersionedRecord>, EngineError> {
+    let Some(row) = row.filter(|row| !row.is_tombstone()) else {
+        return Ok(None);
+    };
+    let event = event_from_row(space, row)?;
+    if event.event_type() != event_type {
+        return Err(EngineError::corruption(
+            "data_loss.engine.event_index_key",
+            "the event type index names an event of another type",
+        ));
+    }
+    Ok(Some(event))
+}
+
 fn page_from_events(mut events: Vec<EventVersionedRecord>, limit: Option<usize>) -> EventRangePage {
     let Some(limit) = limit else {
         return EventRangePage::new(events, false, None);
@@ -957,9 +1133,11 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        normalized_event_timestamp, verify_chain_rows, EventLogMetadata, EventRecordEnvelope,
+        indexed_event_from_row, newest_first, normalized_event_timestamp, verify_chain_rows,
+        EventLogMetadata, EventRecordEnvelope,
     };
     use crate::data::event::{compute_event_hash, EventPayload, EventSequence, EventType};
+    use crate::diagnostics::EngineError;
     use crate::persistence::{encode_event_key, PersistenceReadRow};
     use strata_core::Timestamp;
 
@@ -1241,5 +1419,132 @@ mod tests {
             .map(|event_type| event_type.as_str().to_owned())
             .collect();
         assert_eq!(listed, names);
+    }
+
+    /// A window `newest_first` read: `[low, high)` and the count it asked for.
+    type Window = (u64, u64, Option<usize>);
+
+    /// `newest_first` over a log whose matching items sit at `matches`:
+    /// the items it returns and the windows it read.
+    fn newest_first_reads(
+        matches: &[u64],
+        start: u64,
+        end: u64,
+        want: Option<usize>,
+    ) -> (Vec<u64>, Vec<Window>) {
+        let mut windows = Vec::new();
+        let items = newest_first(start, end, want, |low, high, needed| {
+            windows.push((low, high, needed));
+            Ok::<_, EngineError>(
+                matches
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|sequence| (low..high).contains(sequence))
+                    .take(needed.unwrap_or(usize::MAX))
+                    .collect(),
+            )
+        })
+        .expect("the windows read");
+        (items, windows)
+    }
+
+    #[test]
+    fn newest_first_reads_windows_back_from_the_end_each_twice_the_last() {
+        let dense = (0..100).collect::<Vec<_>>();
+        // A dense log: the first window holds the page.
+        assert_eq!(
+            newest_first_reads(&dense, 0, 100, Some(3)),
+            (vec![99, 98, 97], vec![(97, 100, Some(3))])
+        );
+        // A sparse one: windows of 3, 6 and 12 sequences back from 100, each
+        // asked for what is still wanted.
+        let sevens = (0..100)
+            .filter(|sequence| sequence % 7 == 0)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            newest_first_reads(&sevens, 0, 100, Some(3)),
+            (
+                vec![98, 91, 84],
+                vec![(97, 100, Some(3)), (91, 97, Some(2)), (79, 91, Some(1))]
+            )
+        );
+        // A window never reaches below `start`, and the walk stops there
+        // with what it found.
+        assert_eq!(
+            newest_first_reads(&sevens, 80, 100, Some(5)),
+            (
+                vec![98, 91, 84],
+                vec![(95, 100, Some(5)), (85, 95, Some(4)), (80, 85, Some(3))]
+            )
+        );
+        // A window holding more than the page still needs is asked for only
+        // that many.
+        let clustered = (10..=20).chain([99]).collect::<Vec<_>>();
+        assert_eq!(
+            newest_first_reads(&clustered, 0, 100, Some(3)),
+            (
+                vec![99, 20, 19],
+                vec![
+                    (97, 100, Some(3)),
+                    (91, 97, Some(2)),
+                    (79, 91, Some(2)),
+                    (55, 79, Some(2)),
+                    (7, 55, Some(2))
+                ]
+            )
+        );
+        // No limit: one window, the whole range.
+        assert_eq!(
+            newest_first_reads(&sevens, 80, 100, None),
+            (vec![98, 91, 84], vec![(80, 100, None)])
+        );
+        // An empty range reads nothing.
+        assert_eq!(newest_first_reads(&dense, 5, 5, Some(3)), (vec![], vec![]));
+    }
+
+    #[test]
+    fn an_indexed_event_is_read_from_its_own_row() {
+        let space = crate::data::kv::ProductSpace::new("default").expect("valid space");
+        let event_type = EventType::new("light").expect("valid type");
+        let payload = EventPayload::new(json!({})).expect("valid payload");
+        let timestamp = Timestamp::from_micros(10);
+        let hash = compute_event_hash(0, &event_type, &payload, timestamp.as_micros(), &[0; 32])
+            .expect("hash");
+        let event = EventRecordEnvelope::new(
+            EventSequence::new(0),
+            event_type.clone(),
+            payload,
+            timestamp,
+            [0; 32],
+            hash,
+        );
+        let row = |tombstone: bool| {
+            PersistenceReadRow::for_test(
+                encode_event_key(&space, EventSequence::new(0)),
+                Some(super::encode_event_record(&event).expect("encoded event")),
+                tombstone,
+            )
+        };
+        let read = indexed_event_from_row(&space, &event_type, Some(&row(false)))
+            .expect("the event the index names")
+            .expect("a live event");
+        assert_eq!(read.sequence(), EventSequence::new(0));
+        assert_eq!(read.event_type(), &event_type);
+
+        // An event a space delete's sweep already reached is gone, as its
+        // index row soon will be.
+        for row in [None, Some(row(true))] {
+            assert!(indexed_event_from_row(&space, &event_type, row.as_ref())
+                .expect("an event the sweep reached is absent, not damage")
+                .is_none());
+        }
+        let other = EventType::new("temp").expect("valid type");
+        assert_eq!(
+            indexed_event_from_row(&space, &other, Some(&row(false)))
+                .expect_err("an index row naming an event of another type")
+                .code(),
+            "data_loss.engine.event_index_key"
+        );
     }
 }
