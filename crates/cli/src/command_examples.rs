@@ -581,8 +581,16 @@ mod tests {
                 };
                 match crate::command_to_executor(parsed.command, &scope) {
                     Ok(command) => {
-                        let produced = serde_json::to_value(&command).expect("command serializes");
-                        if produced != step.documented_request {
+                        // Compared as requests, not as JSON text: one request
+                        // has more than one spelling (a filter value is plain
+                        // or tagged, #3121), and `Command` refuses unknown
+                        // fields, so this is no looser about what is sent.
+                        let documented = serde_json::from_value::<strata_executor::Command>(
+                            step.documented_request.clone(),
+                        );
+                        if documented.as_ref().ok() != Some(&command) {
+                            let produced =
+                                serde_json::to_value(&command).expect("command serializes");
                             broken.push(format!(
                                 "{}: `{}`\n     runs: {produced}\n  documents: {}",
                                 run.command_id, step.cli_input, step.documented_request

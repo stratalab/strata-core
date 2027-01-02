@@ -64,8 +64,24 @@
       "type": "object"
     },
     "VectorScalar": {
-      "description": "Scalar value used by vector metadata filters.",
+      "description": "Scalar value used by vector metadata filters: a plain JSON scalar, or the tagged form `{\"type\": \"string\", \"value\": \"en\"}`.",
       "oneOf": [
+        {
+          "description": "String scalar.",
+          "type": "string"
+        },
+        {
+          "description": "Numeric scalar.",
+          "type": "number"
+        },
+        {
+          "description": "Boolean scalar.",
+          "type": "boolean"
+        },
+        {
+          "description": "JSON null.",
+          "type": "null"
+        },
         {
           "description": "JSON null.",
           "properties": {
@@ -179,7 +195,7 @@
             "type": "null"
           }
         ],
-        "description": "Optional metadata filter."
+        "description": "Optional metadata filter: every condition must hold, e.g.\n`{\"conditions\":[{\"field\":\"lang\",\"op\":\"eq\",\"value\":\"en\"}]}`."
       },
       "k": {
         "description": "Maximum number of matches.",

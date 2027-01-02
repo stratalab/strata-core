@@ -11,7 +11,7 @@ steps:
       collection: docs
       filter:
         conditions:
-          - { field: tag, op: eq, value: { type: string, value: drop } }
+          - { field: tag, op: eq, value: drop }
   - call: vector.count
     args: { collection: docs }
     returns: 1

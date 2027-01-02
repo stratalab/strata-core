@@ -1162,7 +1162,10 @@ pub(crate) enum VectorCommand {
     DeleteByFilter {
         /// Collection name.
         collection: String,
-        /// Serialized `VectorMetadataFilter` JSON.
+        /// Metadata filter JSON: every condition must hold, e.g.
+        /// `{"conditions":[{"field":"lang","op":"eq","value":"en"}]}`. `eq`
+        /// is the only operator; a value is a JSON string, number, boolean or
+        /// null.
         #[arg(long, conflicts_with = "filter_file")]
         filter: Option<String>,
         /// Read filter JSON from a file.
@@ -1188,7 +1191,10 @@ pub(crate) enum VectorCommand {
         /// Maximum number of matches.
         #[arg(short = 'k', long, default_value_t = 10)]
         k: u64,
-        /// Serialized `VectorMetadataFilter` JSON.
+        /// Metadata filter JSON: every condition must hold, e.g.
+        /// `{"conditions":[{"field":"lang","op":"eq","value":"en"}]}`. `eq`
+        /// is the only operator; a value is a JSON string, number, boolean or
+        /// null.
         #[arg(long, conflicts_with = "filter_file")]
         filter: Option<String>,
         /// Read filter JSON from a file.

@@ -22,7 +22,7 @@ $ strata vector upsert docs a '[1.0,0.0,0.0]' --metadata '{"tag":"keep"}'
 created a in docs
 $ strata vector upsert docs b '[0.0,1.0,0.0]' --metadata '{"tag":"drop"}'
 created b in docs
-$ strata vector delete-by-filter docs --filter '{"conditions":[{"field":"tag","op":"eq","value":{"type":"string","value":"drop"}}]}'
+$ strata vector delete-by-filter docs --filter '{"conditions":[{"field":"tag","op":"eq","value":"drop"}]}'
 deleted 1 vector from docs
 $ strata vector count docs
 1
@@ -34,7 +34,7 @@ $ strata vector count docs
 {"collection":"docs","dimension":3,"metric":"cosine","type":"vector_create_collection"}
 {"collection":"docs","key":"a","metadata":{"tag":"keep"},"type":"vector_upsert","vector":[1.0,0.0,0.0]}
 {"collection":"docs","key":"b","metadata":{"tag":"drop"},"type":"vector_upsert","vector":[0.0,1.0,0.0]}
-{"collection":"docs","filter":{"conditions":[{"field":"tag","op":"eq","value":{"type":"string","value":"drop"}}]},"type":"vector_delete_by_filter"}
+{"collection":"docs","filter":{"conditions":[{"field":"tag","op":"eq","value":"drop"}]},"type":"vector_delete_by_filter"}
 {"collection":"docs","type":"vector_count"}
 ```
 
@@ -43,7 +43,7 @@ $ strata vector count docs
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `collection` | `string` | yes | Collection name. |
-| `filter` | `VectorMetadataFilter` | yes | Metadata filter. |
+| `filter` | `VectorMetadataFilter` | yes | Metadata filter: every condition must hold, e.g. `{"conditions":[{"field":"tag","op":"eq","value":"drop"}]}`. |
 
 Plus the optional scope: `branch` and `space` (default to the session branch and the `"default"` space).
 
