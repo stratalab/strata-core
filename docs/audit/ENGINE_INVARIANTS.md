@@ -11,7 +11,7 @@
 > **Maintenance**: Update when the *architecture* changes, not when code is refactored.
 > If a new compaction strategy is added, add invariants for it. If a function is renamed, do nothing.
 >
-> **Categories**: LSM (9), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (18, one retired), SCALE (13), DUR (22), NAME (6) = 103 entries, 102 active
+> **Categories**: LSM (9), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (19, one retired), SCALE (13), DUR (22), NAME (6) = 104 entries, 103 active
 >
 > **2026-08-19 V1 refresh**: a four-way audit of every entry against the post-promotion codebase
 > re-anchored the pre-V1 families (LSM/CMP/COW/MVCC/ACID/ARCH/SCALE) to V1 mechanisms, retired
@@ -335,6 +335,10 @@ a Deleted branch's manifest, and a re-created parentless branch's predecessor's 
   delete drops the persist's pending publication only after its tombstone is durable. A delete
   whose tombstone publish failed is deleted in memory only, and the branch recovers active from
   the manifest.
+- **Not at a failed fork's delete.** A fork that cannot remove its child's landed manifest
+  deletes the child while it holds the child's publish slot (DUR-008, #3951), so the delete
+  leaves the manifest, which only keeps the source's tables, for the next open or the next fork
+  of the id to remove.
 - **At every open.** Manifest recovery collects the dead manifests
   (`recover_per_branch_table_manifests`). The open removes them only after a durable re-publish
   of the branch catalog, because both verdicts rest on the catalog, and a visible catalog may
@@ -1875,6 +1879,42 @@ no test asserts the pairing structurally (forward-identity set == reverse-identi
 after a mixed workload), and no test plants a lone forward or reverse row to pin the
 divergence behavior above — the coverage is per write site and behavioral only.
 
+### ARCH-019: A branch name's next generation is past every generation the engine or storage holds for it
+
+The engine and storage each keep a branch catalog with generations, and storage's is the
+stricter: the storage branch id comes from the name alone (`storage_branch_id_for_name`), and
+storage re-creates a deleted branch only at a generation strictly above its tombstone's
+(`require_destination_available`, `recreate_deleted_branch`). Storage can hold a generation
+the engine never recorded: a failed fork deletes a child it could not undo (DUR-008, #3951),
+reopen recovery rolls back an unpublished create or fork (#3954), and a fork whose undo could
+not finish leaves a live child the engine does not know (#3946). So the engine derives a
+name's next generation from both catalogs: one past its own record or one past storage's,
+whichever is higher (`next_generation_for_name`). Derived from the engine's catalog alone, it
+poisoned the name for good: every later create or fork asked for a spent generation, and
+storage refused it (`conflict.engine.branch_generation`).
+
+Reopen recovery follows the same rule from the other side. An interrupted create or fork left
+its pending marker at the generation it asked for, which is past storage's. The name is
+unpublished, so recovery rolls back the live storage branch the name holds at the generation
+storage holds it (`live_branch_generation`), whether the pending operation created it or an
+older failed fork left it (#3946). Deleting at the marker's generation refused a branch at an
+older one, and every open failed. A live storage branch the engine does not know still refuses
+the name (`already_exists`) until a reopen finds a pending marker for it (#3946).
+
+**Audit**: every engine create or fork takes its generation from `next_generation_for_name`
+(`branch/service.rs`: `create`, `fork_current` and the fork-at-version path); grep
+`create_branch(` and `fork_branch_` in engine `src` outside tests for another source.
+`next_generation_for_name` reads storage through `StoragePersistence::branch_generation`,
+which, like `branch_exists`, reads past the test fault seam so fault schedules count only
+operations. `recover_one_pending_branch_operation`'s unpublished leg deletes at
+`live_branch_generation`. Tests: `next_generation_is_one_past_the_engines_record_or_storages`,
+`interrupted_create_over_an_older_unrecorded_storage_branch_rolls_it_back` and
+`interrupted_create_rolls_back_an_orphaned_storage_branch` (engine `control/bootstrap.rs`,
+cache mode), `interrupted_create_rolled_back_at_reopen_leaves_the_name_reusable` and
+`interrupted_fork_rolled_back_at_reopen_leaves_the_name_reusable`
+(`tests/control_plane_lifecycle.rs`, durable). Origin: U12 (`roll_back_forked_branch`); #3951;
+#3954; #3946.
+
 ---
 
 ## SCALE — Scale-Span Invariants (Pi Zero to Billion-Key Server)
@@ -2304,11 +2344,27 @@ publish), then the child's catalog entry, by republishing the catalog without it
 either failure). A manifest left behind would name a branch the catalog does not, which
 every later open refuses (`recover_per_branch_table_manifests`); a catalog entry left behind
 would bring back a child the caller saw fail. Two legs keep what the disk may hold:
-- The manifest removal fails. The fork keeps the child, in memory and in the catalog, and
-  records health debt; the next open recovers it from its manifest or, while it holds
-  nothing, reattaches it. A kept child that commits and then loses its manifest to a power
-  loss before its next manifest publish opens with only its own commits: reattach skips a
-  child that holds rows, and nothing rebuilds it from its source since #3918 (#3951).
+- The manifest removal fails. The catalog cannot drop the branch the manifest names, and the
+  child cannot stay live: it would be a layered branch whose manifest may not be durable, and
+  every other subsystem assumes a live layered child's manifest is. A child that committed, or
+  that a checkpoint recorded as a durable base, would lose its inherited rows to a crash that
+  drops the manifest (#3951). So the fork deletes the child at the generation it forked
+  (`tombstone_branch`, the delete's own path, at the child's `created_at`, which keeps an
+  earlier generation's WAL tail replayable under the deleted-branch guard). No engine path
+  commits to a deleted branch (a storage-API commit to one panics, #3955), no checkpoint
+  records it, and its manifest is dead, which the next open removes
+  (`remove_dead_table_manifests`, #3834; COW-001); until then the manifest only keeps the
+  source's tables. The generation is spent: a retry forks at the next one, which the engine
+  derives past storage's tombstone (ARCH-019).
+
+  A delete whose catalog publish fails (a third fault) records health debt, and the durable
+  catalog still names the child live. The session committed nothing to it, and the engine
+  holds no record of it. The next open recovers it from the manifest that stayed, or, if the
+  manifest did not survive, reattaches it, as the next leg. Two residuals remain there
+  (#3946): the engine cannot reach or reuse the name while that live child stands, and a child
+  recovered from a manifest that was never made durable becomes a base the next checkpoint
+  records, so a power loss before that manifest syncs fails a strict open. One failing disk
+  correlates the three faults rather than making them independent.
 - The catalog republish fails. The durable catalog names the child until the next catalog
   publish (a clean close is not one), and the undo records health debt; an open before then
   reattaches it (COW-005).
@@ -2329,12 +2385,13 @@ over an eager child's volatile copy; #3918 deleted both.)
 
 A prune never takes rows a child reads. A copy-on-write child's inherited layers are its
 source's tables, and while the source holds them the shared-table gate refuses the prune. A
-fork whose catalog or child manifest publish fails is undone (#3475), except the kept child
-above, whose manifest may not be durable. What is left is the disk naming a child the session
-does not: an undo whose catalog republish
-failed, after either publish failed. The durable catalog names the child until the next
-catalog publish, and the undo records health debt, which stops all pruning for the session
-(ARCH-005), so the source keeps the tables the next open reattaches the child to. That leg
+fork whose catalog or child manifest publish fails is undone (#3475), or its child deleted
+(#3951). What is left is the disk naming a child the session does not: an undo whose catalog
+republish failed, after either publish failed, or a child's delete whose publish failed,
+after the child manifest failed. The durable catalog names the child until the next catalog
+publish, and the fork records health debt, which stops all pruning for the session
+(ARCH-005), so the source keeps the tables the next open recovers or reattaches the child
+over. That leg
 rests on the debt: a change that stops recording it must add the leg here. Reattach does not
 check the source's floor against the fork version, so it rests on the same debt. (#3822's
 gate, which held a source's prune while a child held a volatile copy of its rows, went with
@@ -2361,7 +2418,10 @@ which runs only once the fork validates in memory) implement #3835, pinned by
 `test_a_fork_whose_child_manifest_fails_to_publish_fails_and_leaves_no_child`,
 `test_a_fork_whose_catalog_fails_to_publish_fails_and_leaves_no_child`, the landed-publish
 tests `test_a_fork_whose_child_manifest_lands_but_fails_leaves_no_manifest_behind`,
-`test_a_fork_whose_landed_child_manifest_cannot_be_removed_keeps_the_child`,
+`test_a_fork_whose_landed_child_manifest_cannot_be_removed_deletes_the_child`,
+`test_a_failed_forks_child_is_not_a_checkpointed_base_when_its_manifest_is_lost`,
+`test_a_failed_reforks_deleted_child_keeps_its_earlier_generations_wal_replayable` and the
+debt leg `test_a_failed_fork_whose_child_cannot_be_durably_deleted_records_debt` (#3951),
 `test_a_fork_whose_catalog_lands_but_fails_leaves_no_child_after_a_reopen` and
 `test_a_fork_whose_landed_catalog_cannot_be_republished_records_debt`, and
 `test_a_fork_refused_in_memory_leaves_a_dead_generations_manifest`
@@ -2370,7 +2430,8 @@ tests `test_a_fork_whose_child_manifest_lands_but_fails_leaves_no_manifest_behin
 `test_a_child_with_a_durable_manifest_never_blocks_its_source_delete` (api tests).
 `a_fork_of_a_fork_keeps_inheritance_across_its_sources_delete_and_a_reopen` and
 `refork_over_a_deleted_name_does_not_adopt_the_dead_generations_manifest` (api tests) keep
-#2855's two oracles. Origin: #2820 (the refusal, retired by #3918); #2855; #3475; #3835.
+#2855's two oracles. The retry's generation past the failed fork's tombstone is ARCH-019's.
+Origin: #2820 (the refusal, retired by #3918); #2855; #3475; #3835; #3951.
 
 ### DUR-009: Enqueue mirrors execution
 

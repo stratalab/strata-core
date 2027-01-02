@@ -329,6 +329,11 @@ pub(crate) fn derive_branch_id(name: &BranchName) -> BranchId {
     derive_branch_id_text(name.as_str())
 }
 
+/// The storage branch every generation of `name` lives on.
+pub(crate) fn storage_branch_id_for_name(name: &BranchName) -> BranchId {
+    storage_branch_id_for_product_branch_id(derive_branch_id(name))
+}
+
 const fn storage_branch_id_for_product_branch_id(branch_id: BranchId) -> BranchId {
     if same_branch_id(branch_id, DEFAULT_BRANCH_ID) {
         DEFAULT_STORAGE_BRANCH_ID
