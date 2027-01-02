@@ -9,7 +9,7 @@ and built-in time travel. One binary, one directory, zero infrastructure.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.91%2B-orange.svg)](https://www.rust-lang.org)
-[![Version](https://img.shields.io/badge/version-1.2.8-brightgreen.svg)](https://stratadb.org/changelog)
+[![Version](https://img.shields.io/badge/version-1.2.9-brightgreen.svg)](https://stratadb.org/changelog)
 
 [Website](https://stratadb.org) · [Documentation](https://stratadb.org/docs) · [Playground](https://stratadb.org/playground) · [Agent skills](https://github.com/stratalab/strata-agent-skills)
 
@@ -193,7 +193,7 @@ namespaced by the capability it belongs to — `stratadb::json`, `stratadb::even
 
 ```bash
 curl -fsSL https://stratadb.org/install.sh | sh
-strata --cache ping                 # pong 1.2.8
+strata --cache ping                 # pong 1.2.9
 ```
 
 **Homebrew:** `brew install stratalab/tap/strata`, or `stratalab/tap/strata-local` for the build with local model execution
@@ -224,11 +224,11 @@ Deeper internals live in [`docs/architecture/`](docs/architecture/).
 
 ## Status
 
-Strata 1.2.8 is released. The on-disk format, error codes, and CLI surface documented here are stable contracts. The four distributions are not on one release train:
+Strata 1.2.9 is released. The on-disk format, error codes, and CLI surface documented here are stable contracts. The four distributions are not on one release train:
 
 | Surface | How you get it | Where it is |
 |---|---|---|
-| CLI (`strata`) | `curl … \| sh`, `brew install stratalab/tap/strata` | 1.2.8, released |
+| CLI (`strata`) | `curl … \| sh`, `brew install stratalab/tap/strata` | 1.2.9, released |
 | Python (`stratadb`) | `pip install stratadb` | on PyPI, its own train |
 | Rust (`stratadb`) | path dependency on this repo | **name claimed, API not yet published** — see below |
 | Node / TypeScript | — | not shipped |

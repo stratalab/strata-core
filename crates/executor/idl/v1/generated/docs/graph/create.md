@@ -1,7 +1,7 @@
 ---
 title: "Create graph"
 description: "Create a named graph."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: graph
 ---
 

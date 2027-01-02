@@ -1,7 +1,7 @@
 ---
 title: "Batch put KV values"
 description: "Store multiple KV values in one itemwise batch."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: kv
 ---
 

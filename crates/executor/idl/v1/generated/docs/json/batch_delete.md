@@ -1,7 +1,7 @@
 ---
 title: "Batch delete JSON values"
 description: "Delete multiple JSON documents or paths in one itemwise batch."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: json
 ---
 

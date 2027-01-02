@@ -1,7 +1,7 @@
 ---
 title: "Count branch differences"
 description: "Count how many entities differ between two branches, per primitive and space."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: branch
 ---
 
