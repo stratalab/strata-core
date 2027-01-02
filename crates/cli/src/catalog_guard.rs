@@ -160,3 +160,120 @@ fn no_command_index_entry_advertises_an_unresolvable_cli_path() {
         "expected at least one verb command in the index",
     );
 }
+
+/// A window-bound claim an argument's description makes.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BoundClaim {
+    Inclusive,
+    Exclusive,
+    LowerBound,
+    UpperBound,
+}
+
+/// The bound claims `text` makes. "Mutually exclusive" is about flags, not a
+/// bound, so it claims nothing.
+fn bound_claims(text: &str) -> BTreeSet<BoundClaim> {
+    let text = text.to_lowercase().replace("mutually exclusive", "");
+    [
+        ("inclusive", BoundClaim::Inclusive),
+        ("exclusive", BoundClaim::Exclusive),
+        ("lower bound", BoundClaim::LowerBound),
+        ("upper bound", BoundClaim::UpperBound),
+    ]
+    .into_iter()
+    .filter(|(word, _)| text.contains(word))
+    .map(|(_, claim)| claim)
+    .collect()
+}
+
+/// Collects each visible leaf verb's clap command, keyed by its path.
+fn clap_leaf_commands(
+    command: &clap::Command,
+    prefix: &[String],
+    out: &mut std::collections::BTreeMap<String, clap::Command>,
+) {
+    let mut subcommands = command
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+        .peekable();
+    if subcommands.peek().is_none() {
+        if !prefix.is_empty() {
+            out.insert(prefix.join(" "), command.clone());
+        }
+        return;
+    }
+    for sub in subcommands {
+        let mut path = prefix.to_vec();
+        path.push(sub.get_name().to_owned());
+        clap_leaf_commands(sub, &path, out);
+    }
+}
+
+/// #3119: the clap help and the catalog describe the same argument in two
+/// places, and 1.2.0 updated only the catalog's window bounds, so `event range
+/// --help` described the pre-1.2.0 window. Wording may differ (the CLI
+/// documents `@path` inputs and local dates), but when the catalog states
+/// whether a bound is inclusive or exclusive, lower or upper, the help must
+/// state the same.
+#[test]
+fn clap_help_states_the_window_bounds_the_catalog_states() {
+    let catalog = strata_executor::cli_metadata::CliCommandCatalog::embedded()
+        .expect("embedded catalog parses");
+    let mut leaves = std::collections::BTreeMap::new();
+    clap_leaf_commands(&Cli::command(), &[], &mut leaves);
+    let mut checked = 0;
+    let mut disagree = Vec::new();
+    for (path, command) in &leaves {
+        let Some(entry) = catalog.command_by_path_display(path) else {
+            continue;
+        };
+        let schema_path = idl_root().join(format!("generated/schemas/{}.json", entry.id));
+        let schema: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&schema_path).expect("command schema exists"),
+        )
+        .expect("command schema parses");
+        for arg in command.get_arguments() {
+            if arg.is_global_set() || arg.get_id() == "help" {
+                continue;
+            }
+            let Some(description) =
+                schema["request"]["properties"][arg.get_id().as_str()]["description"].as_str()
+            else {
+                continue;
+            };
+            let stated = bound_claims(description);
+            if stated.is_empty() {
+                continue;
+            }
+            checked += 1;
+            let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+            if bound_claims(&help) != stated {
+                disagree.push(format!(
+                    "{path} {}:\n    help:    {help}\n    catalog: {description}",
+                    arg.get_id()
+                ));
+            }
+        }
+    }
+    assert!(checked > 0, "some catalog argument states a bound");
+    assert!(
+        disagree.is_empty(),
+        "clap help and the catalog disagree on a window bound; the catalog \
+         (the executor's doc comment) is the contract:\n  {}",
+        disagree.join("\n  ")
+    );
+}
+
+#[test]
+fn a_bound_claim_is_read_from_the_words_and_mutually_exclusive_is_none() {
+    assert_eq!(
+        bound_claims("Inclusive lower bound of the sequence window."),
+        BTreeSet::from([BoundClaim::Inclusive, BoundClaim::LowerBound])
+    );
+    assert_eq!(
+        bound_claims("Optional exclusive upper bound."),
+        BTreeSet::from([BoundClaim::Exclusive, BoundClaim::UpperBound])
+    );
+    assert!(bound_claims("Mutually exclusive with `as_of`.").is_empty());
+    assert!(bound_claims("Optional item limit.").is_empty());
+}
