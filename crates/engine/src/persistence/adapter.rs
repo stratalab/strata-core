@@ -243,6 +243,11 @@ pub(crate) struct StoragePersistence {
     /// #3473, #3489).
     #[cfg(any(test, feature = "testkit"))]
     scanned_rows: std::sync::atomic::AtomicU64,
+    /// The most rows one scan verb call has handed the engine since the last
+    /// reset — what a read holds per page, so a test can assert a read that
+    /// walks a whole prefix does it a page at a time (#3904).
+    #[cfg(any(test, feature = "testkit"))]
+    largest_scan: std::sync::atomic::AtomicU64,
     /// Writes that found their branch's writer held and had to wait for it,
     /// so the concurrency conformance harness can tell a write queued behind
     /// a paused one from a write still running.
@@ -717,6 +722,8 @@ impl StoragePersistence {
                 #[cfg(any(test, feature = "testkit"))]
                 scanned_rows: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(any(test, feature = "testkit"))]
+                largest_scan: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(any(test, feature = "testkit"))]
                 writer_waits: std::sync::atomic::AtomicU64::new(0),
             },
             PersistenceOpenSummary {
@@ -782,10 +789,11 @@ impl StoragePersistence {
     /// Counts rows a scan verb handed to the engine (see `scanned_rows`).
     #[cfg(any(test, feature = "testkit"))]
     fn record_scanned_rows(&self, rows: usize) {
-        self.scanned_rows.fetch_add(
-            u64::try_from(rows).unwrap_or(u64::MAX),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let rows = u64::try_from(rows).unwrap_or(u64::MAX);
+        self.scanned_rows
+            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        self.largest_scan
+            .fetch_max(rows, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Production builds keep no scan counter, so this is a no-op — the call
@@ -800,10 +808,19 @@ impl StoragePersistence {
         self.scanned_rows.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Zeroes the scanned-row counter so a test can measure one operation.
+    /// The most rows one scan verb call handed the engine since the last
+    /// reset.
+    #[cfg(test)]
+    pub(crate) fn largest_scan_for_test(&self) -> u64 {
+        self.largest_scan.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Zeroes the scanned-row counters so a test can measure one operation.
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn reset_scanned_rows_for_test(&self) {
         self.scanned_rows
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.largest_scan
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 

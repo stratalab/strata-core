@@ -518,7 +518,14 @@ impl Database {
         self.persistence.scanned_rows_for_test()
     }
 
-    /// Zeroes the scanned-row counter so a test can measure one operation.
+    /// The most rows one persistence scan handed the engine since the last
+    /// reset — what a read holds per page (#3904).
+    #[cfg(test)]
+    pub(crate) fn largest_scan_for_test(&self) -> u64 {
+        self.persistence.largest_scan_for_test()
+    }
+
+    /// Zeroes the scanned-row counters so a test can measure one operation.
     #[cfg(any(test, feature = "testkit"))]
     pub fn reset_scanned_rows_for_test(&self) {
         self.persistence.reset_scanned_rows_for_test();
