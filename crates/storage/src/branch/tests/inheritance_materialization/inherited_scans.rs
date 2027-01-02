@@ -392,7 +392,7 @@ fn branch_borrowed_latest_scan_matches_read_view_with_inherited_sources() {
         .scan_prefix_including_tombstones(&bounds, BranchReadBound::latest(), None)
         .expect("read-view scan");
     let borrowed_rows = child_state
-        .scan_including_tombstones_borrowed(&bounds, BranchReadBound::latest(), Some(2), None)
+        .scan_including_tombstones_borrowed(&bounds, BranchReadBound::latest(), Some(3), None)
         .expect("borrowed scan");
 
     assert_eq!(
@@ -405,7 +405,7 @@ fn branch_borrowed_latest_scan_matches_read_view_with_inherited_sources() {
             .take(3)
             .map(BranchHistoryRow::row)
             .collect::<Vec<_>>(),
-        "borrowed scan keeps the same visible ordering and includes tombstones before the visible limit"
+        "borrowed scan keeps the read view's ordering, and a tombstone fills a slot of the limit"
     );
     assert_eq!(
         borrowed_rows

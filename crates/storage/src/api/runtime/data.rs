@@ -1218,7 +1218,7 @@ mod tests {
         classify_version_miss, row_is_expired_at_selected_frontier, CommitVersion, PhysicalKey,
         StorageRow, Timestamp, VersionMiss,
     };
-    use crate::branch::read::row_counts_toward_visible_limit;
+    use crate::branch::read::row_counts_toward_scan_limit;
     use crate::row::StorageSpaceId as RowStorageSpaceId;
 
     fn key() -> PhysicalKey {
@@ -1275,13 +1275,14 @@ mod tests {
         }
     }
 
-    /// #3560 truth table for the branch scan's limit count (see `row_counts_toward_visible_limit`).
+    /// #3560 / #3974 truth table for the branch scan's limit count (see
+    /// `row_counts_toward_scan_limit`).
     #[test]
-    fn row_counts_toward_visible_limit_truth_table() {
+    fn row_counts_toward_scan_limit_truth_table() {
         let at = |micros| Some(Timestamp::from_micros(micros));
         let cases: [(&str, StorageRow, Option<Timestamp>, bool); 7] = [
-            ("tombstone, no frontier", tombstone(), None, false),
-            ("tombstone, frontier", tombstone(), at(50), false),
+            ("tombstone, no frontier", tombstone(), None, true),
+            ("tombstone, frontier", tombstone(), at(50), true),
             ("live, no frontier, expired-looking", put(20), None, true),
             ("live, no expiry, frontier", put(0), at(50), true),
             ("live, expires after frontier", put(51), at(50), true),
@@ -1290,28 +1291,28 @@ mod tests {
         ];
         for (name, row, frontier, counts) in cases {
             assert_eq!(
-                row_counts_toward_visible_limit(&row, frontier),
+                row_counts_toward_scan_limit(&row, frontier),
                 counts,
                 "{name}"
             );
         }
     }
 
-    /// The coupling the limited historical scan relies on: every row the branch scan counts toward
-    /// the limit is one `map_scan_rows` keeps at the same frontier. Were it not, the scan could
-    /// stop on rows the mapping then drops and return a short page.
+    /// The coupling the limited scan relies on: the branch scan counts toward the limit exactly
+    /// the rows `map_scan_rows` keeps at the same frontier. Were a counted row dropped, the scan
+    /// could stop on it and return a short page; were a kept row not counted, the walk would read
+    /// on past the page the mapping returns (#3974).
     #[test]
-    fn a_counted_row_is_never_dropped_by_the_scan_mapping() {
+    fn a_row_counts_toward_the_scan_limit_exactly_when_the_scan_mapping_keeps_it() {
         let frontiers = [None, Some(Timestamp::from_micros(50))];
         let rows = [tombstone(), put(0), put(20), put(50), put(51)];
         for frontier in frontiers {
             for row in &rows {
-                if row_counts_toward_visible_limit(row, frontier) {
-                    assert!(
-                        !row_is_expired_at_selected_frontier(row, frontier),
-                        "counted row {row:?} dropped at {frontier:?}"
-                    );
-                }
+                assert_eq!(
+                    row_counts_toward_scan_limit(row, frontier),
+                    !row_is_expired_at_selected_frontier(row, frontier),
+                    "row {row:?} at {frontier:?}"
+                );
             }
         }
     }

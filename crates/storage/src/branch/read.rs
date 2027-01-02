@@ -1682,16 +1682,16 @@ impl BranchReadView {
         )
     }
 
-    /// Resolved-bound (`as_of` / `after_version`) scan including tombstones with a visible-row
-    /// limit, for the off-lock `scan_prefix`/`scan_range` historical arms (#3560).
+    /// Resolved-bound (`as_of` / `after_version`) scan including tombstones with a row limit,
+    /// for the off-lock `scan_prefix`/`scan_range` historical arms (#3560).
     ///
     /// The merge resolves each key to its newest version at or below `bound` (and above
     /// `after_version`) before the limit is consulted, so the limit counts per-key *resolved*
-    /// rows — never raw versions — and a tombstone or a row TTL-expired at
-    /// `visible_limit_timestamp` never counts (see [`row_counts_toward_visible_limit`]). The
-    /// merge stops at the `visible_limit`-th counted row instead of walking the whole range.
+    /// rows — never raw versions. A row TTL-expired at `visible_limit_timestamp` never counts; a
+    /// tombstone does (see [`row_counts_toward_scan_limit`]). The merge stops at the
+    /// `visible_limit`-th counted row instead of walking the whole range.
     /// `visible_limit_timestamp` must be the TTL frontier the caller filters the returned rows
-    /// with, so every counted row is one the caller keeps.
+    /// with, so the counted rows are exactly the ones the caller keeps.
     pub(crate) fn scan_including_tombstones_limited(
         &self,
         bounds: &BranchScanBounds,
@@ -3677,8 +3677,7 @@ fn scan_heap_sources_including_tombstones(
         perf_trace::record_branch_scan_select_elapsed(select_timer);
         if let Some(row) = selected {
             let emit_timer = perf_trace::start_timer();
-            let counts_for_limit =
-                row_counts_toward_visible_limit(row.row(), visible_limit_timestamp);
+            let counts_for_limit = row_counts_toward_scan_limit(row.row(), visible_limit_timestamp);
             rows.push(row);
             if counts_for_limit {
                 visible_rows = visible_rows.saturating_add(1);
@@ -3735,8 +3734,7 @@ fn scan_single_source_including_tombstones(
         perf_trace::record_branch_scan_select_elapsed(select_timer);
         if let Some(row) = selected {
             let emit_timer = perf_trace::start_timer();
-            let counts_for_limit =
-                row_counts_toward_visible_limit(row.row(), visible_limit_timestamp);
+            let counts_for_limit = row_counts_toward_scan_limit(row.row(), visible_limit_timestamp);
             rows.push(row);
             if counts_for_limit {
                 visible_rows = visible_rows.saturating_add(1);
@@ -4304,22 +4302,25 @@ fn select_visible_row_or_tombstone(
 
 /// Does a merge-selected scan row count toward a scan's `visible_limit`?
 ///
-/// Only a live row that is not TTL-expired at `visible_limit_timestamp` counts: a tombstone is
-/// emitted (callers need the delete fact) but never fills a page slot, and an expired row is one
-/// the caller drops. Truth table (`expired` = non-EPOCH expiry `<=` the timestamp):
+/// Every row the caller keeps counts, and only those: a tombstone (callers need the delete fact)
+/// and a live row not TTL-expired at `visible_limit_timestamp`. An expired row is one the caller
+/// drops. The API returns at most `limit` rows, tombstones included (`map_scan_rows`), so a walk
+/// that read on past the `limit`-th kept row read rows no caller receives — and a caller paging
+/// a run of tombstones re-read the rest of the run on every page (#3974). Truth table
+/// (`expired` = non-EPOCH expiry `<=` the timestamp):
 ///
 /// | tombstone | timestamp | expired at timestamp  | counts |
 /// |-----------|-----------|-----------------------|--------|
-/// | yes       | any       | n/a                   | no     |
+/// | yes       | any       | n/a                   | yes    |
 /// | no        | `None`    | n/a (TTL not applied) | yes    |
 /// | no        | `Some`    | no                    | yes    |
 /// | no        | `Some`    | yes                   | no     |
 #[inline]
-pub(crate) fn row_counts_toward_visible_limit(
+pub(crate) fn row_counts_toward_scan_limit(
     row: &StorageRow,
     visible_limit_timestamp: Option<Timestamp>,
 ) -> bool {
-    !row.is_tombstone() && !row_is_expired_at(row, visible_limit_timestamp)
+    !row_is_expired_at(row, visible_limit_timestamp)
 }
 
 fn row_is_expired_at(row: &StorageRow, read_timestamp: Option<Timestamp>) -> bool {

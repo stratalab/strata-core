@@ -316,24 +316,19 @@ fn branch_scans_apply_fork_caps_tombstones_ttl_and_visible_limits() {
             Some(Timestamp::from_micros(30)),
         )
         .expect("limited borrowed scan");
+    // The tombstone fills a slot and the row expired at the frontier does not (#3974).
     assert_eq!(
         history_user_keys(&limited),
         vec![
             b"rule-deleted".to_vec(),
             b"rule-expired".to_vec(),
             b"rule-fork".to_vec(),
-            b"rule-visible-a".to_vec(),
         ]
     );
     assert!(limited[0].row().is_tombstone());
     assert_eq!(
         history_values(&limited),
-        vec![
-            Vec::<u8>::new(),
-            b"expired".to_vec(),
-            b"at-fork".to_vec(),
-            b"visible-a".to_vec(),
-        ]
+        vec![Vec::<u8>::new(), b"expired".to_vec(), b"at-fork".to_vec()]
     );
 }
 
@@ -412,4 +407,78 @@ fn branch_nonzero_scan_bounds_cover_empty_single_first_last_and_prefix_edges() {
         .scan_range(&empty_range(branch, "edge-002"), BranchReadBound::latest())
         .expect("empty range");
     assert!(empty.is_empty());
+}
+
+/// A limited scan's walk stops at the `limit`-th row it returns, a tombstone
+/// included. The API returns only that many rows (`map_scan_rows` truncates
+/// there), so a walk on to the `limit`-th live row read rows no caller
+/// receives, and a caller paging a run of tombstones re-read the rest of the
+/// run on every page: quadratic in the run. A row TTL-expired at the
+/// caller's frontier is one the caller drops, so it fills no slot.
+#[test]
+fn a_limited_scan_stops_at_its_limit_th_row_tombstones_included() {
+    let branch = branch_id(53);
+    let mut state = BranchLocalState::empty(branch);
+    let mut version = 0;
+    let mut next = || {
+        version += 1;
+        version
+    };
+    for index in 0..6 {
+        let at = next();
+        state
+            .append_committed_row(tombstone_row(
+                branch,
+                format!("run-{index}").into_bytes(),
+                at,
+                at * 10,
+            ))
+            .expect("append tombstone");
+    }
+    let at = next();
+    state
+        .append_committed_row(storage_row_with(
+            branch,
+            b"run-6".to_vec(),
+            at,
+            at * 10,
+            Timestamp::from_micros(5),
+            b"expired".to_vec(),
+        ))
+        .expect("append expired row");
+    for index in 7..10 {
+        let at = next();
+        state
+            .append_committed_row(scan_put(branch, &format!("run-{index}"), at, "live"))
+            .expect("append live row");
+    }
+    let bounds = BranchScanBounds::prefix(&physical_key(branch, b"run-".to_vec()));
+    let limited = |limit, frontier| {
+        history_user_keys(
+            &state
+                .scan_including_tombstones_borrowed(
+                    &bounds,
+                    BranchReadBound::latest(),
+                    Some(limit),
+                    frontier,
+                )
+                .expect("limited scan"),
+        )
+    };
+    let keys = |range: std::ops::Range<usize>| {
+        range
+            .map(|index| format!("run-{index}").into_bytes())
+            .collect::<Vec<_>>()
+    };
+
+    // Inside the run: the walk returns the first three tombstones and stops.
+    assert_eq!(limited(3, None), keys(0..3));
+    // Past it: every tombstone counts, and so does the expired row when no
+    // frontier is applied.
+    assert_eq!(limited(8, None), keys(0..8));
+    // At a frontier the expired row is dropped by the caller, so it fills no
+    // slot: the walk reads on to the next live row.
+    let frontier = Some(Timestamp::from_micros(1_000));
+    assert_eq!(limited(6, frontier), keys(0..6));
+    assert_eq!(limited(7, frontier), keys(0..8));
 }
