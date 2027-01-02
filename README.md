@@ -159,6 +159,9 @@ strata inference models pull miniLM      # models live in ~/.strata/models,
 strata inference embed miniLM "..."      # shared by every database
 ```
 
+On Homebrew, install the local-capable build as its own formula instead:
+`brew install stratalab/tap/strata-local`.
+
 ## Use it as a library
 
 The same engine, embedded in your Rust process. The crate is not on crates.io
@@ -193,7 +196,7 @@ curl -fsSL https://stratadb.org/install.sh | sh
 strata --cache ping                 # pong 1.2.8
 ```
 
-**Homebrew:** `brew install stratalab/tap/strata`
+**Homebrew:** `brew install stratalab/tap/strata`, or `stratalab/tap/strata-local` for the build with local model execution
 
 **Python:** `pip install stratadb`
 

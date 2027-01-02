@@ -335,9 +335,15 @@ jobs:
         id: sha
         run: |
           cd artifacts
-          echo "arm64=$(sha256sum strata-v${{ steps.version.outputs.version }}-aarch64-apple-darwin.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "linux_x86_64=$(sha256sum strata-v${{ steps.version.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "linux_arm64=$(sha256sum strata-v${{ steps.version.outputs.version }}-aarch64-unknown-linux-gnu.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          v="${{ steps.version.outputs.version }}"
+          # `strata-local` (#3224) installs the `-local` build of the same three
+          # targets, so each variant gets its own three digests.
+          for variant in "" "-local"; do
+            key="${variant:+local_}"
+            echo "${key}arm64=$(sha256sum "strata-v${v}-aarch64-apple-darwin${variant}.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+            echo "${key}linux_x86_64=$(sha256sum "strata-v${v}-x86_64-unknown-linux-gnu${variant}.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+            echo "${key}linux_arm64=$(sha256sum "strata-v${v}-aarch64-unknown-linux-gnu${variant}.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          done
 
       - name: Checkout Homebrew tap
         uses: actions/checkout@v4
@@ -346,34 +352,45 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
 
-      - name: Update formula
+      - name: Update formulas
         env:
           VERSION: ${{ steps.version.outputs.version }}
           SHA_ARM64: ${{ steps.sha.outputs.arm64 }}
           SHA_LINUX_X86_64: ${{ steps.sha.outputs.linux_x86_64 }}
           SHA_LINUX_ARM64: ${{ steps.sha.outputs.linux_arm64 }}
+          LOCAL_SHA_ARM64: ${{ steps.sha.outputs.local_arm64 }}
+          LOCAL_SHA_LINUX_X86_64: ${{ steps.sha.outputs.local_linux_x86_64 }}
+          LOCAL_SHA_LINUX_ARM64: ${{ steps.sha.outputs.local_linux_arm64 }}
         run: |
-          cat > homebrew-tap/Formula/strata.rb <<'FORMULA'
-          class Strata < Formula
-            desc "Embedded database for the agent era: branch, time-travel, search"
+          # One template, two formulas (#3224): `strata` installs the default
+          # build and `strata-local` the `-local` build (local model execution).
+          # Both install a `strata` binary, so each conflicts with the other.
+          render() {
+            local file="$1" class="$2" suffix="$3" desc="$4" other="$5"
+            local arm64="$6" linux_x86_64="$7" linux_arm64="$8"
+            cat > "$file" <<'FORMULA'
+          class CLASS_PLACEHOLDER < Formula
+            desc "DESC_PLACEHOLDER"
             homepage "https://stratadb.org"
             version "VERSION_PLACEHOLDER"
             license "Apache-2.0"
 
+            conflicts_with "OTHER_PLACEHOLDER", because: "both install a `strata` binary"
+
             on_macos do
               on_arm do
-                url "https://github.com/stratalab/strata-core/releases/download/vVERSION_PLACEHOLDER/strata-vVERSION_PLACEHOLDER-aarch64-apple-darwin.tar.gz"
+                url "https://github.com/stratalab/strata-core/releases/download/vVERSION_PLACEHOLDER/strata-vVERSION_PLACEHOLDER-aarch64-apple-darwinSUFFIX_PLACEHOLDER.tar.gz"
                 sha256 "SHA_ARM64_PLACEHOLDER"
               end
             end
 
             on_linux do
               on_arm do
-                url "https://github.com/stratalab/strata-core/releases/download/vVERSION_PLACEHOLDER/strata-vVERSION_PLACEHOLDER-aarch64-unknown-linux-gnu.tar.gz"
+                url "https://github.com/stratalab/strata-core/releases/download/vVERSION_PLACEHOLDER/strata-vVERSION_PLACEHOLDER-aarch64-unknown-linux-gnuSUFFIX_PLACEHOLDER.tar.gz"
                 sha256 "SHA_LINUX_ARM64_PLACEHOLDER"
               end
               on_intel do
-                url "https://github.com/stratalab/strata-core/releases/download/vVERSION_PLACEHOLDER/strata-vVERSION_PLACEHOLDER-x86_64-unknown-linux-gnu.tar.gz"
+                url "https://github.com/stratalab/strata-core/releases/download/vVERSION_PLACEHOLDER/strata-vVERSION_PLACEHOLDER-x86_64-unknown-linux-gnuSUFFIX_PLACEHOLDER.tar.gz"
                 sha256 "SHA_LINUX_X86_64_PLACEHOLDER"
               end
             end
@@ -388,28 +405,40 @@ jobs:
           end
           FORMULA
 
-          # Strip YAML indentation from the generated formula
-          sed -i'' -e 's/^          //' homebrew-tap/Formula/strata.rb
+            # Strip YAML indentation from the generated formula
+            sed -i'' -e 's/^          //' "$file"
 
-          # Replace placeholders with actual values
-          sed -i "s/VERSION_PLACEHOLDER/${VERSION}/g" homebrew-tap/Formula/strata.rb
-          sed -i "s/SHA_ARM64_PLACEHOLDER/${SHA_ARM64}/g" homebrew-tap/Formula/strata.rb
-          sed -i "s/SHA_LINUX_X86_64_PLACEHOLDER/${SHA_LINUX_X86_64}/g" homebrew-tap/Formula/strata.rb
-          sed -i "s/SHA_LINUX_ARM64_PLACEHOLDER/${SHA_LINUX_ARM64}/g" homebrew-tap/Formula/strata.rb
-          # A placeholder that survives substitution ships a formula whose
-          # sha256 is the literal word — `brew install` then fails for everyone
-          # on that platform. Cheap to assert, and nothing did (#3011).
-          if grep -q 'PLACEHOLDER' homebrew-tap/Formula/strata.rb; then
-            echo "::error::formula still contains a placeholder after substitution"
-            grep -n 'PLACEHOLDER' homebrew-tap/Formula/strata.rb
-            exit 1
-          fi
+            # Replace placeholders with actual values
+            sed -i "s/CLASS_PLACEHOLDER/${class}/g" "$file"
+            sed -i "s/DESC_PLACEHOLDER/${desc}/g" "$file"
+            sed -i "s/OTHER_PLACEHOLDER/${other}/g" "$file"
+            sed -i "s/SUFFIX_PLACEHOLDER/${suffix}/g" "$file"
+            sed -i "s/VERSION_PLACEHOLDER/${VERSION}/g" "$file"
+            sed -i "s/SHA_ARM64_PLACEHOLDER/${arm64}/g" "$file"
+            sed -i "s/SHA_LINUX_X86_64_PLACEHOLDER/${linux_x86_64}/g" "$file"
+            sed -i "s/SHA_LINUX_ARM64_PLACEHOLDER/${linux_arm64}/g" "$file"
+            # A placeholder that survives substitution ships a formula whose
+            # sha256 is the literal word — `brew install` then fails for everyone
+            # on that platform. Cheap to assert, and nothing did (#3011).
+            if grep -q 'PLACEHOLDER' "$file"; then
+              echo "::error::$file still contains a placeholder after substitution"
+              grep -n 'PLACEHOLDER' "$file"
+              exit 1
+            fi
+          }
+
+          render homebrew-tap/Formula/strata.rb Strata "" \
+            "Embedded database for the agent era: branch, time-travel, search" strata-local \
+            "$SHA_ARM64" "$SHA_LINUX_X86_64" "$SHA_LINUX_ARM64"
+          render homebrew-tap/Formula/strata-local.rb StrataLocal "-local" \
+            "Embedded database for the agent era, with local model execution" strata \
+            "$LOCAL_SHA_ARM64" "$LOCAL_SHA_LINUX_X86_64" "$LOCAL_SHA_LINUX_ARM64"
 
       - name: Commit and push formula update
         run: |
           cd homebrew-tap
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Formula/strata.rb
-          git commit -m "Update strata to v${{ steps.version.outputs.version }}"
+          git add Formula/strata.rb Formula/strata-local.rb
+          git commit -m "Update strata and strata-local to v${{ steps.version.outputs.version }}"
           git push
