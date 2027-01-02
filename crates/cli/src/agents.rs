@@ -59,10 +59,11 @@ pub(crate) fn guide_markdown() -> Result<String, CliError> {
 # Strata {version} — agent usage guide
 
 Strata is an embedded multi-model database: one binary, one file-backed
-database, no server. Six primitives share one storage substrate with
+database, no server. Five data primitives share one storage substrate with
 branches and time travel: key-value, JSON documents, vectors, an event log,
-graphs, and product spaces. This guide is generated from the installed
-binary's own metadata, so it cannot drift from what `strata {version}` does.
+and graphs. Branches and product spaces organize all five. This guide is
+generated from the installed binary's own metadata, so it cannot drift from
+what `strata {version}` does.
 
 ## Targeting a database
 
@@ -90,7 +91,9 @@ strata ./my-db kv get city                       # unchanged on default
 ```
 
 Time travel: every write receipt carries a commit `timestamp`; pass it back
-with `--as-of` on reads (kv/json/vector/event/graph alike):
+with `--as-of` on point-in-time reads (the `get` and `list` reads of kv, json,
+vector and event, `vector query`, and the graph reads; `event range` and the
+`history` commands read the latest state):
 
 ```
 strata --json ./my-db kv put k v1        # note data.commit.timestamp
@@ -120,9 +123,9 @@ text. Full registry: `strata agents errors --json`.
 
 ## Diagnostics
 
-`strata doctor [--json] [path]` checks the installation and (optionally) a
-database, reporting coded issues with hints; it exits non-zero when
-anything needs attention.
+`strata doctor [--json]` checks the installation; `strata <path> doctor`
+(or `--db` / `STRATA_DB`) checks that database too. It reports coded issues
+with hints and exits non-zero when anything needs attention.
 
 ## MCP
 
@@ -138,23 +141,7 @@ Client config: {{\"command\":\"strata\",\"args\":[\"<db-path>\",\"mcp\",\"serve\
 
     push_host_commands(&mut guide)?;
 
-    guide.push_str("## Command catalog\n\n");
-    let _ = writeln!(
-        guide,
-        "{} commands carry full metadata today (catalog JSON: `strata agents \
-commands --json`); every command documents itself via `--help`.\n",
-        catalog.commands().len()
-    );
-    for family in catalog.families() {
-        let _ = writeln!(guide, "### {}", family.id);
-        guide.push('\n');
-        for id in &family.commands {
-            if let Some(entry) = catalog.command_by_id(id) {
-                let _ = writeln!(guide, "- `{}` — {}", entry.path_display, entry.summary);
-            }
-        }
-        guide.push('\n');
-    }
+    push_command_catalog(&mut guide, catalog);
 
     guide.push_str(
         "## Repo onboarding\n\n`strata agents init` writes `.strata/AGENTS.md` into the current \
@@ -171,6 +158,53 @@ command registers this MCP server with every agent surface in a workspace.\n",
     );
 
     Ok(guide)
+}
+
+/// The guide's command catalog: each family's CLI verbs, then its wire-only
+/// commands by wire name (#2570).
+fn push_command_catalog(
+    guide: &mut String,
+    catalog: &strata_executor::cli_metadata::CliCommandCatalog,
+) {
+    guide.push_str("## Command catalog\n\n");
+    let wire_only = catalog
+        .commands()
+        .iter()
+        .filter(|entry| entry.surface != "verb")
+        .count();
+    let _ = writeln!(
+        guide,
+        "{} commands carry full metadata today (catalog JSON: `strata agents \
+commands --json`). {} are CLI verbs, and each documents itself via `--help`. The \
+other {wire_only} have no CLI verb: send them as wire JSON with `strata <db> command \
+run --command-json '{{\"type\":\"<wire>\",...}}'`, through MCP's `strata_command`, or \
+from an SDK. Each family lists them after its verbs, by wire name.\n",
+        catalog.commands().len(),
+        catalog.commands().len() - wire_only,
+    );
+    for family in catalog.families() {
+        let _ = writeln!(guide, "### {}", family.id);
+        guide.push('\n');
+        let entries = family
+            .commands
+            .iter()
+            .filter_map(|id| catalog.command_by_id(id))
+            .collect::<Vec<_>>();
+        for entry in entries.iter().filter(|entry| entry.surface == "verb") {
+            let _ = writeln!(guide, "- `{}` — {}", entry.path_display, entry.summary);
+        }
+        let wire = entries
+            .iter()
+            .filter(|entry| entry.surface != "verb")
+            .collect::<Vec<_>>();
+        if !wire.is_empty() {
+            guide.push_str("\nWire only (`command run`, MCP, SDKs):\n\n");
+            for entry in wire {
+                let _ = writeln!(guide, "- `{}` — {}", entry.wire, entry.summary);
+            }
+        }
+        guide.push('\n');
+    }
 }
 
 /// The guide's host-command section, derived from [`host_commands`].
@@ -660,5 +694,76 @@ mod surface_guard {
                 "`{name}` is a database command and must not be listed as a host command"
             );
         }
+    }
+
+    /// #2570: the catalog section lists the wire-only commands (batch verbs,
+    /// `fork-at-*`, `vector index query`) apart from the verbs, by wire name:
+    /// presented as `kv batch-put`, an agent ran a subcommand that does not
+    /// exist. So every command the guide lists as a verb parses against
+    /// clap, and every wire-only command appears by its wire name and not
+    /// its path.
+    #[test]
+    fn the_guide_lists_only_real_verbs_as_verbs_and_wire_commands_by_wire_name() {
+        use clap::Parser as _;
+
+        let guide = guide_markdown().expect("the guide builds");
+        let catalog = crate::catalog::embedded().expect("catalog");
+        let mut wire_only = 0;
+        for entry in catalog.commands() {
+            let as_verb = format!("- `{}` — ", entry.path_display);
+            if entry.surface == "verb" {
+                assert!(
+                    guide.contains(&as_verb),
+                    "verb `{}` is not listed",
+                    entry.path_display
+                );
+                let mut argv = vec!["strata", "--cache"];
+                argv.extend(entry.path.iter().map(String::as_str));
+                argv.push("--help");
+                let parsed = crate::options::Cli::try_parse_from(&argv);
+                assert!(
+                    parsed.as_ref().err().map(clap::Error::kind)
+                        == Some(clap::error::ErrorKind::DisplayHelp),
+                    "the guide lists `{}` as a verb, and clap does not know it: {parsed:?}",
+                    entry.path_display
+                );
+            } else {
+                wire_only += 1;
+                assert!(
+                    !guide.contains(&as_verb),
+                    "wire-only `{}` is listed as a CLI verb",
+                    entry.path_display
+                );
+                assert!(
+                    guide.contains(&format!("- `{}` — ", entry.wire)),
+                    "wire-only `{}` is not listed by its wire name",
+                    entry.wire
+                );
+            }
+        }
+        assert!(
+            wire_only > 0,
+            "the catalog has wire-only commands to hold apart"
+        );
+    }
+
+    /// #2570: doctor takes its database as the global target, so the guide's
+    /// forms parse and the old `strata doctor <path>` does not.
+    #[test]
+    fn the_guides_doctor_forms_parse() {
+        use clap::Parser as _;
+
+        let guide = guide_markdown().expect("the guide builds");
+        assert!(guide.contains("`strata <path> doctor`"));
+        for argv in [
+            &["strata", "doctor", "--json"][..],
+            &["strata", "./db", "doctor"][..],
+        ] {
+            assert!(
+                crate::options::Cli::try_parse_from(argv).is_ok(),
+                "{argv:?}"
+            );
+        }
+        assert!(crate::options::Cli::try_parse_from(["strata", "doctor", "./db"]).is_err());
     }
 }
