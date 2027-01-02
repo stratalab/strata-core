@@ -1,0 +1,16 @@
+{
+  "data": {
+    "branch_a": "default",
+    "branch_b": "feature",
+    "spaces": [
+      {
+        "added": 0,
+        "capability": "kv",
+        "modified": 0,
+        "removed": 1,
+        "space": "default"
+      }
+    ]
+  },
+  "type": "branch_comparison_summary"
+}

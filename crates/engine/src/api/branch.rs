@@ -450,6 +450,115 @@ impl SpaceComparison {
     }
 }
 
+/// How many entities differ for one capability within one space: the counts of
+/// a [`SpaceComparison`], without the entities. Directional from branch A to
+/// branch B, as a comparison is.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceComparisonSummary {
+    space: ProductSpace,
+    capability: ComparedCapability,
+    added: u64,
+    removed: u64,
+    modified: u64,
+}
+
+impl SpaceComparisonSummary {
+    pub(crate) fn new(
+        space: ProductSpace,
+        capability: ComparedCapability,
+        added: u64,
+        removed: u64,
+        modified: u64,
+    ) -> Self {
+        Self {
+            space,
+            capability,
+            added,
+            removed,
+            modified,
+        }
+    }
+
+    #[must_use]
+    /// Returns the space this summary covers.
+    pub fn space(&self) -> &ProductSpace {
+        &self.space
+    }
+
+    #[must_use]
+    /// Returns the capability this summary covers.
+    pub const fn capability(&self) -> ComparedCapability {
+        self.capability
+    }
+
+    #[must_use]
+    /// How many entities are present on branch B but not branch A.
+    pub const fn added(&self) -> u64 {
+        self.added
+    }
+
+    #[must_use]
+    /// How many entities are present on branch A but not branch B.
+    pub const fn removed(&self) -> u64 {
+        self.removed
+    }
+
+    #[must_use]
+    /// How many entities are present on both branches with differing values.
+    pub const fn modified(&self) -> u64 {
+        self.modified
+    }
+}
+
+/// How far two branches have drifted: the counts a [`BranchComparison`] would
+/// report, per capability and space, without its entities. Derived rows are
+/// omitted, as in a comparison.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchComparisonSummary {
+    branch_a: BranchName,
+    branch_b: BranchName,
+    spaces: Vec<SpaceComparisonSummary>,
+}
+
+impl BranchComparisonSummary {
+    pub(crate) fn new(
+        branch_a: BranchName,
+        branch_b: BranchName,
+        spaces: Vec<SpaceComparisonSummary>,
+    ) -> Self {
+        Self {
+            branch_a,
+            branch_b,
+            spaces,
+        }
+    }
+
+    #[must_use]
+    /// The first branch of the comparison (the `A` side).
+    pub fn branch_a(&self) -> &BranchName {
+        &self.branch_a
+    }
+
+    #[must_use]
+    /// The second branch of the comparison (the `B` side).
+    pub fn branch_b(&self) -> &BranchName {
+        &self.branch_b
+    }
+
+    #[must_use]
+    /// The per-capability, per-space summaries that count at least one
+    /// difference.
+    pub fn comparisons(&self) -> &[SpaceComparisonSummary] {
+        &self.spaces
+    }
+
+    #[must_use]
+    /// Whether the two branches have no differing authored entities.
+    pub fn is_empty(&self) -> bool {
+        self.spaces.is_empty()
+    }
+}
+
 /// The result of comparing two branches: the entities that differ, grouped by
 /// capability and space. Derived rows are omitted by default.
 #[derive(Clone, Debug, Eq, PartialEq)]

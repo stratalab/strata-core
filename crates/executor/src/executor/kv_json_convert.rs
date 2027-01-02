@@ -1,20 +1,22 @@
 use super::{
     output_json_index_type, BatchExistsItemResult, BatchGetItemResult, BatchItem, BatchItemResult,
-    BranchCleanupItem, BranchCleanupSummary, BranchComparisonItem, BranchItem, BranchMergeItem,
-    BranchParentItem, BranchPreviewItem, BranchStatus, BranchSummary, Bytes, CommitDurability,
-    CommitOutcome, CommitReceipt, CommitVersion, ComparedCapability, ComparedEntityItem,
-    ConflictKind, ConflictStrategyResult, DerivedStateDisposition, DerivedStateReportItem,
-    EngineBranchComparison, EngineBranchPreview, EngineBranchStatus, EngineComparedCapability,
-    EngineComparedEntity, EngineConflictKind, EngineConflictStrategyResult,
-    EngineDerivedStateDisposition, EngineDerivedStateReport, EngineJsonIndexDefinition,
-    EngineJsonSample, EngineJsonVersionedValue, EnginePreviewConflict, EnginePromotedEntity,
-    EnginePromotionOutcome, EnginePromotionStrategy, EngineSpaceComparison, ExecutorError,
+    BranchCleanupItem, BranchCleanupSummary, BranchComparisonItem, BranchComparisonSummaryItem,
+    BranchItem, BranchMergeItem, BranchParentItem, BranchPreviewItem, BranchStatus, BranchSummary,
+    Bytes, CommitDurability, CommitOutcome, CommitReceipt, CommitVersion, ComparedCapability,
+    ComparedEntityItem, ConflictKind, ConflictStrategyResult, DerivedStateDisposition,
+    DerivedStateReportItem, EngineBranchComparison, EngineBranchComparisonSummary,
+    EngineBranchPreview, EngineBranchStatus, EngineComparedCapability, EngineComparedEntity,
+    EngineConflictKind, EngineConflictStrategyResult, EngineDerivedStateDisposition,
+    EngineDerivedStateReport, EngineJsonIndexDefinition, EngineJsonSample,
+    EngineJsonVersionedValue, EnginePreviewConflict, EnginePromotedEntity, EnginePromotionOutcome,
+    EnginePromotionStrategy, EngineSpaceComparison, EngineSpaceComparisonSummary, ExecutorError,
     HistoryItem, HistoryResult, JsonBatchGetItemResult, JsonBatchItemResult, JsonHistory,
     JsonHistoryItem, JsonHistoryRow, JsonIndexDefinition, JsonListPage, JsonSampleItem,
     JsonSampleRow, KvHistory, KvHistoryRow, KvKey, KvSample, KvScanRow, KvVersionedValue,
     MutationEffect, MutationEffectKind, Output, OutputJsonVersionedValue, PageInfo,
     PreviewConflictItem, ProductSpace, PromotedEntityItem, PromotionOutcomeItem, PromotionStrategy,
-    SampleItem, ScanItem, SpaceComparisonItem, Timestamp, VersionedValue,
+    SampleItem, ScanItem, SpaceComparisonItem, SpaceComparisonSummaryItem, Timestamp,
+    VersionedValue,
 };
 
 pub(super) fn bytes_from_key(key: &KvKey) -> Bytes {
@@ -446,6 +448,29 @@ pub(super) fn branch_comparison(comparison: &EngineBranchComparison) -> BranchCo
     BranchComparisonItem::new(
         comparison.branch_a().as_str().to_owned(),
         comparison.branch_b().as_str().to_owned(),
+        spaces,
+    )
+}
+
+pub(super) fn branch_comparison_summary(
+    summary: &EngineBranchComparisonSummary,
+) -> BranchComparisonSummaryItem {
+    let spaces = summary
+        .comparisons()
+        .iter()
+        .map(|space: &EngineSpaceComparisonSummary| {
+            SpaceComparisonSummaryItem::new(
+                space.space().as_str().to_owned(),
+                compared_capability(space.capability()),
+                space.added(),
+                space.removed(),
+                space.modified(),
+            )
+        })
+        .collect();
+    BranchComparisonSummaryItem::new(
+        summary.branch_a().as_str().to_owned(),
+        summary.branch_b().as_str().to_owned(),
         spaces,
     )
 }

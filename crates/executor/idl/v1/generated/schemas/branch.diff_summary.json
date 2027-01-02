@@ -1,0 +1,166 @@
+{
+  "$defs": {
+    "BranchComparisonSummaryItem": {
+      "additionalProperties": false,
+      "description": "How far two branches have drifted, exposed through the command boundary:\na [`BranchComparisonItem`]'s counts without its entities.",
+      "properties": {
+        "branch_a": {
+          "type": "string"
+        },
+        "branch_b": {
+          "type": "string"
+        },
+        "spaces": {
+          "items": {
+            "$ref": "#/$defs/SpaceComparisonSummaryItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "branch_a",
+        "branch_b",
+        "spaces"
+      ],
+      "type": "object"
+    },
+    "ComparedCapability": {
+      "description": "The data capability a branch comparison entry belongs to.",
+      "oneOf": [
+        {
+          "const": "kv",
+          "description": "The key-value capability.",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "The JSON document capability.",
+          "type": "string"
+        },
+        {
+          "const": "vector",
+          "description": "The vector capability.",
+          "type": "string"
+        },
+        {
+          "const": "vector_collection",
+          "description": "The vector collection configuration capability (comparison only).",
+          "type": "string"
+        },
+        {
+          "const": "event",
+          "description": "The event capability (comparison only).",
+          "type": "string"
+        },
+        {
+          "const": "graph_metadata",
+          "description": "The graph metadata capability (comparison only).",
+          "type": "string"
+        },
+        {
+          "const": "graph_node",
+          "description": "The graph node capability (comparison only).",
+          "type": "string"
+        },
+        {
+          "const": "graph_edge",
+          "description": "The graph edge capability (comparison only).",
+          "type": "string"
+        },
+        {
+          "const": "graph_ontology",
+          "description": "The graph ontology capability (comparison only).",
+          "type": "string"
+        }
+      ]
+    },
+    "SpaceComparisonSummaryItem": {
+      "additionalProperties": false,
+      "description": "How many entities differ for one capability within one space: the counts\nof a [`SpaceComparisonItem`], without the entities.",
+      "properties": {
+        "added": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "capability": {
+          "$ref": "#/$defs/ComparedCapability"
+        },
+        "modified": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "removed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "space": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "space",
+        "capability",
+        "added",
+        "removed",
+        "modified"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://stratadb.org/idl/v1/schemas/branch.diff_summary.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "command": "branch.diff_summary",
+  "request": {
+    "additionalProperties": false,
+    "description": "Counts what differs between two branches, per capability and space.",
+    "properties": {
+      "at_timestamp": {
+        "description": "Optional read-as-of commit timestamp: compare each branch as of the\n`timestamp` from `history` output (a commit-timeline position, not\nthe `version`).",
+        "format": "uint64",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "branch_a": {
+        "description": "The first branch (the `A` side).",
+        "type": "string"
+      },
+      "branch_b": {
+        "description": "The second branch (the `B` side).",
+        "type": "string"
+      },
+      "type": {
+        "const": "branch_diff_summary",
+        "type": "string"
+      }
+    },
+    "required": [
+      "type",
+      "branch_a",
+      "branch_b"
+    ],
+    "type": "object"
+  },
+  "response": {
+    "description": "Branch comparison counts.",
+    "properties": {
+      "data": {
+        "$ref": "#/$defs/BranchComparisonSummaryItem"
+      },
+      "type": {
+        "const": "branch_comparison_summary",
+        "type": "string"
+      }
+    },
+    "required": [
+      "type",
+      "data"
+    ],
+    "type": "object"
+  }
+}

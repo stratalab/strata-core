@@ -1,10 +1,10 @@
 use super::{
-    branch_cleanup_item, branch_comparison, branch_item, branch_name, branch_preview,
-    branch_promotion, delete_effect, engine_promotion_strategy, output_admin_config,
-    output_admin_describe, output_admin_health, output_admin_info, output_admin_metrics,
-    output_admin_storage, output_space_create, output_space_delete, product_space,
-    BranchStateSelector, CommitVersion, EngineFootprintDetail, Executor, ExecutorError, Output,
-    PageInfo, PromotionStrategy, Timestamp, DEFAULT_BRANCH,
+    branch_cleanup_item, branch_comparison, branch_comparison_summary, branch_item, branch_name,
+    branch_preview, branch_promotion, delete_effect, engine_promotion_strategy,
+    output_admin_config, output_admin_describe, output_admin_health, output_admin_info,
+    output_admin_metrics, output_admin_storage, output_space_create, output_space_delete,
+    product_space, BranchStateSelector, CommitVersion, EngineFootprintDetail, Executor,
+    ExecutorError, Output, PageInfo, PromotionStrategy, Timestamp, DEFAULT_BRANCH,
 };
 
 impl Executor {
@@ -229,15 +229,30 @@ impl Executor {
     ) -> Result<Output, ExecutorError> {
         let branch_a = branch_name(Some(branch_a), DEFAULT_BRANCH)?;
         let branch_b = branch_name(Some(branch_b), DEFAULT_BRANCH)?;
-        let selector = match at_timestamp {
-            None => BranchStateSelector::Current,
-            Some(micros) => BranchStateSelector::AtTimestamp(Timestamp::from_micros(micros)),
-        };
-        let comparison = self
-            .database
-            .branches()?
-            .compare(&branch_a, &branch_b, selector)?;
+        let comparison = self.database.branches()?.compare(
+            &branch_a,
+            &branch_b,
+            compared_state(at_timestamp),
+        )?;
         Ok(Output::BranchComparison(branch_comparison(&comparison)))
+    }
+
+    pub(super) fn execute_branch_diff_summary(
+        &mut self,
+        branch_a: &str,
+        branch_b: &str,
+        at_timestamp: Option<u64>,
+    ) -> Result<Output, ExecutorError> {
+        let branch_a = branch_name(Some(branch_a), DEFAULT_BRANCH)?;
+        let branch_b = branch_name(Some(branch_b), DEFAULT_BRANCH)?;
+        let summary = self.database.branches()?.compare_summary(
+            &branch_a,
+            &branch_b,
+            compared_state(at_timestamp),
+        )?;
+        Ok(Output::BranchComparisonSummary(branch_comparison_summary(
+            &summary,
+        )))
     }
 
     pub(super) fn execute_branch_merge(
@@ -332,5 +347,14 @@ impl Executor {
             generation_after: outcome.generation_after(),
             cleanup: outcome.cleanup().map(branch_cleanup_item),
         })
+    }
+}
+
+/// The state a comparison reads each branch at: the latest, or as of a commit
+/// timestamp.
+const fn compared_state(at_timestamp: Option<u64>) -> BranchStateSelector {
+    match at_timestamp {
+        None => BranchStateSelector::Current,
+        Some(micros) => BranchStateSelector::AtTimestamp(Timestamp::from_micros(micros)),
     }
 }

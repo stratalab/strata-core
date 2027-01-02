@@ -73,11 +73,15 @@
 //!
 //! ```text
 //! list, get, create, fork_current, fork_at_version, fork_at_timestamp,
-//! compare, preview, promote, delete
+//! compare, compare_summary, preview, promote, delete
 //! ```
 //!
 //! `create` makes an empty branch; the `fork_*` verbs branch from an existing
 //! one, at its head or at a given point.
+//!
+//! `compare` lists every entity that differs between two branches;
+//! `compare_summary` counts them, per capability and space, without listing
+//! them, in memory that does not grow with the difference.
 //!
 //! `fork_at_version` takes a [`CommitVersion`] and `fork_at_timestamp` a
 //! commit [`Timestamp`] — both come off the commit a write acknowledged.
@@ -237,11 +241,11 @@ pub mod graph {
 /// Fork, compare, preview, and promote whole databases.
 pub mod branch {
     pub use strata_engine::{
-        BranchCleanupSummary, BranchComparison, BranchCreateOutcome, BranchDeleteOutcome,
-        BranchMergeSummary, BranchParentSummary, BranchPreview, BranchService, BranchStateSelector,
-        BranchStatus, BranchSummary, ComparedCapability, ComparedEntity, ConflictKind,
-        ConflictStrategyResult, DerivedStateDisposition, DerivedStateReport, PreviewConflict,
-        PromotedEntity, PromotionOutcome, PromotionStrategy,
+        BranchCleanupSummary, BranchComparison, BranchComparisonSummary, BranchCreateOutcome,
+        BranchDeleteOutcome, BranchMergeSummary, BranchParentSummary, BranchPreview, BranchService,
+        BranchStateSelector, BranchStatus, BranchSummary, ComparedCapability, ComparedEntity,
+        ConflictKind, ConflictStrategyResult, DerivedStateDisposition, DerivedStateReport,
+        PreviewConflict, PromotedEntity, PromotionOutcome, PromotionStrategy,
     };
 }
 
@@ -250,8 +254,8 @@ pub mod branch {
 /// Named namespaces within a branch.
 pub mod space {
     pub use strata_engine::{
-        SpaceCatalogDiagnostics, SpaceComparison, SpaceCreateOutcome, SpaceDeleteOutcome,
-        SpaceService, SpaceUsageSummary,
+        SpaceCatalogDiagnostics, SpaceComparison, SpaceComparisonSummary, SpaceCreateOutcome,
+        SpaceDeleteOutcome, SpaceService, SpaceUsageSummary,
     };
 }
 

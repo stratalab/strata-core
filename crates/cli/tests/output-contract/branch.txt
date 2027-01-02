@@ -34,6 +34,18 @@ default  kv          removed  a               3
 ### branch.diff · responses/v1/branches/diff.json · raw
 default	kv	removed	a	3
 ∎
+### branch.diff_summary · responses/v1/branches/diff_summary.json · human
+branch_a  default
+branch_b  feature
+spaces
+  ADDED  CAPABILITY  MODIFIED  REMOVED  SPACE
+      0  kv                 0        1  default
+∎
+### branch.diff_summary · responses/v1/branches/diff_summary.json · raw
+branch_a	default
+branch_b	feature
+spaces	[{"added":0,"capability":"kv","modified":0,"removed":1,"space":"default"}]
+∎
 ### branch.fork · responses/v1/branches/fork.json · human
 forked feature-fork from default
 ∎

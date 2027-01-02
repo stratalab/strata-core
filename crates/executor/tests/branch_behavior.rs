@@ -7,8 +7,9 @@
 //! convenience facade against the explicit commands.
 
 use strata_executor::{
-    BranchComparisonItem, Bytes, Command, ComparedCapability, Executor, ExecutorErrorClass, Output,
-    SpaceComparisonItem, VectorDistanceMetric, DEFAULT_BRANCH,
+    BranchComparisonItem, BranchComparisonSummaryItem, Bytes, Command, ComparedCapability,
+    Executor, ExecutorErrorClass, Output, SpaceComparisonItem, VectorDistanceMetric,
+    DEFAULT_BRANCH,
 };
 
 fn bytes(value: &str) -> Bytes {
@@ -251,6 +252,133 @@ fn kv_space<'a>(comparison: &'a BranchComparisonItem, space: &str) -> &'a SpaceC
         .iter()
         .find(|entry| entry.capability() == ComparedCapability::Kv && entry.space() == space)
         .expect("a key-value diff for the space")
+}
+
+fn diff_summary(
+    executor: &mut Executor,
+    branch_a: &str,
+    branch_b: &str,
+    at_timestamp: Option<u64>,
+) -> BranchComparisonSummaryItem {
+    match executor
+        .execute(Command::BranchDiffSummary {
+            branch_a: branch_a.to_owned(),
+            branch_b: branch_b.to_owned(),
+            at_timestamp,
+        })
+        .expect("diff summary succeeds")
+    {
+        Output::BranchComparisonSummary(summary) => summary,
+        output => panic!("unexpected diff summary output: {output:?}"),
+    }
+}
+
+/// Each (space, capability)'s counts, as `branch diff` lists them and as
+/// `branch diff-summary` counts them.
+fn listed_counts(comparison: &BranchComparisonItem) -> Vec<(String, ComparedCapability, [u64; 3])> {
+    let count = |entities: &[strata_executor::ComparedEntityItem]| {
+        u64::try_from(entities.len()).expect("fits")
+    };
+    comparison
+        .spaces()
+        .iter()
+        .map(|entry| {
+            let counts = [
+                count(entry.added()),
+                count(entry.removed()),
+                count(entry.modified()),
+            ];
+            (entry.space().to_owned(), entry.capability(), counts)
+        })
+        .collect()
+}
+
+fn summarized_counts(
+    summary: &BranchComparisonSummaryItem,
+) -> Vec<(String, ComparedCapability, [u64; 3])> {
+    summary
+        .spaces()
+        .iter()
+        .map(|entry| {
+            let counts = [entry.added(), entry.removed(), entry.modified()];
+            (entry.space().to_owned(), entry.capability(), counts)
+        })
+        .collect()
+}
+
+#[test]
+fn branch_diff_summary_counts_what_branch_diff_lists_and_honors_as_of() {
+    let mut executor = Executor::open_cache().expect("cache executor opens");
+    // Every count differs from the others and from 0 and 1, so no getter or
+    // conversion can swap two of them, or stand in a constant, unseen.
+    for key in ["kept-a", "kept-b", "kept-c", "kept-d", "gone-a", "gone-b"] {
+        put(&mut executor, Some("default"), key, "1");
+    }
+    executor
+        .execute(Command::BranchForkCurrent {
+            source: "default".to_owned(),
+            branch: "feature".to_owned(),
+        })
+        .expect("fork succeeds");
+    let (_, first_feature_write) = put(&mut executor, Some("feature"), "new-a", "1");
+    put(&mut executor, Some("feature"), "new-b", "1");
+    for key in ["kept-a", "kept-b", "kept-c", "kept-d"] {
+        put(&mut executor, Some("feature"), key, "2");
+    }
+    for key in ["gone-a", "gone-b"] {
+        executor
+            .execute(Command::KvDelete {
+                branch: Some("feature".to_owned()),
+                space: None,
+                key: bytes(key),
+            })
+            .expect("delete succeeds");
+    }
+    put(&mut executor, Some("default"), "later", "1");
+
+    let summary = diff_summary(&mut executor, "default", "feature", None);
+    assert_eq!(summary.branch_a(), "default");
+    assert_eq!(summary.branch_b(), "feature");
+    assert_eq!(
+        summarized_counts(&summary),
+        [("default".to_owned(), ComparedCapability::Kv, [2, 3, 4])],
+        "the two `new-*` added; the two `gone-*` and `later` removed; the four `kept-*` modified"
+    );
+    assert_eq!(
+        summarized_counts(&summary),
+        listed_counts(&diff(&mut executor, "default", "feature", None))
+    );
+
+    let past = diff_summary(
+        &mut executor,
+        "default",
+        "feature",
+        Some(first_feature_write),
+    );
+    assert_eq!(
+        summarized_counts(&past),
+        [("default".to_owned(), ComparedCapability::Kv, [1, 0, 0])],
+        "as of the first feature write, only `new-a` differs"
+    );
+    assert_eq!(
+        summarized_counts(&past),
+        listed_counts(&diff(
+            &mut executor,
+            "default",
+            "feature",
+            Some(first_feature_write)
+        ))
+    );
+
+    let error = executor
+        .execute(Command::BranchDiffSummary {
+            branch_a: "default".to_owned(),
+            branch_b: "missing".to_owned(),
+            at_timestamp: None,
+        })
+        .expect_err("a missing branch has no summary");
+    assert_eq!(error.class(), ExecutorErrorClass::NotFound);
+    assert_eq!(error.code(), "not_found.engine.branch");
 }
 
 #[test]

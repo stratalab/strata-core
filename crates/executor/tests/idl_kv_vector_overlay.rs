@@ -40,6 +40,7 @@ const REQUIRED_BRANCH: &[&str] = &[
     "branch.list",
     "branch.get",
     "branch.diff",
+    "branch.diff_summary",
     "branch.merge",
     "branch.preview",
     "branch.create",

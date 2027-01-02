@@ -1366,6 +1366,16 @@ fn branch_command(command: BranchCommand) -> Result<Command, CliError> {
             branch_b,
             at_timestamp: as_of,
         },
+        // Reaches `at_timestamp` as `branch diff` does, for the same reason.
+        BranchCommand::DiffSummary {
+            branch_a,
+            branch_b,
+            as_of,
+        } => Command::BranchDiffSummary {
+            branch_a,
+            branch_b,
+            at_timestamp: as_of,
+        },
         BranchCommand::Merge {
             source,
             target,

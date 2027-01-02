@@ -334,7 +334,7 @@ pub(crate) fn next_rows<const N: usize>(
     if rows.iter().all(Option::is_none) {
         return Err(EngineError::new(
             "internal.engine.persistence",
-            "no side of a merge holds the row it reported next",
+            "no side of a paged walk holds the row it reported next",
         ));
     }
     Ok(Some(rows))

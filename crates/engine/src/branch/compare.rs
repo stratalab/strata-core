@@ -7,17 +7,21 @@
 //! feeds them to the adapters, which interpret them into comparable entities.
 //! Derived rows are omitted by default (only `Authored` capabilities compare).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use crate::api::{BranchComparison, BranchStateSelector, ComparedEntity, SpaceComparison};
+use crate::api::{
+    BranchComparison, BranchComparisonSummary, BranchStateSelector, ComparedCapability,
+    ComparedEntity, SpaceComparison, SpaceComparisonSummary,
+};
 use crate::branch::adapter::{CapabilityBranchAdapter, ComparableEntity, DerivedDisposition};
 use crate::branch::catalog::BranchCatalogRecord;
-use crate::branch::preview::capability_adapters;
+use crate::branch::preview::{capability_adapters, next_rows, PrefixCursor};
 use crate::control::space::{pending_deletion_at, registered_spaces_at};
 use crate::data::graph::{marked_graphs, GraphName};
 use crate::data::kv::ProductSpace;
 use crate::diagnostics::EngineError;
-use crate::persistence::{PersistenceReadRow, ReadSelector, StoragePersistence};
+use crate::persistence::{PersistenceReadRow, ReadSelector, RowReads, StoragePersistence};
+use strata_core::CommitVersion;
 
 /// Maps the public branch-state selector to the internal storage read selector.
 const fn read_selector(selector: BranchStateSelector) -> ReadSelector {
@@ -74,46 +78,107 @@ impl HiddenByDeletion {
     }
 }
 
-/// The present (non-tombstone) entities of one capability in one space at the
-/// selected branch state, keyed by identity for set difference.
-fn present_entities(
-    persistence: &mut StoragePersistence,
-    record: &BranchCatalogRecord,
+/// The entity a side holds at a key, if it is present there: the row exists,
+/// no deletion under way hides it, and it is not a tombstone.
+fn present_entity(
     adapter: &dyn CapabilityBranchAdapter,
     space: &ProductSpace,
-    selector: ReadSelector,
+    row: Option<PersistenceReadRow>,
     hidden: &HiddenByDeletion,
-) -> Result<BTreeMap<Vec<u8>, ComparableEntity>, EngineError> {
-    let rows = persistence.scan_prefix(
-        record.storage_branch_id(),
-        adapter.row_class(),
-        adapter.space_prefix(space),
-        selector,
-        None,
-    )?;
-    let mut present = BTreeMap::new();
-    for row in &rows {
-        if hidden.hides(adapter, space, row)? {
-            continue;
-        }
-        let entity = adapter.interpret_row(space, row)?;
-        if entity.is_tombstone() {
-            continue;
-        }
-        present.insert(entity.identity().to_vec(), entity);
+) -> Result<Option<ComparableEntity>, EngineError> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    if hidden.hides(adapter, space, &row)? {
+        return Ok(None);
     }
-    Ok(present)
+    let entity = adapter.interpret_row(space, &row)?;
+    Ok((!entity.is_tombstone()).then_some(entity))
 }
 
-/// Compare two resolved branches, grouped by capability and space. The caller
-/// resolves branch names to catalog records so the control-plane borrow is
-/// released before the persistence scans run.
-pub(crate) fn compare_records(
+/// How an entity differs, from branch A to branch B.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Change {
+    /// Present on B, not A.
+    Added,
+    /// Present on A, not B.
+    Removed,
+    /// Present on both, with differing values.
+    Modified,
+}
+
+/// What a comparison keeps of one capability's differences in one space.
+trait Tally: Default {
+    fn record(&mut self, change: Change, identity: &[u8], version: CommitVersion);
+    fn is_empty(&self) -> bool;
+}
+
+/// Every differing entity: what `compare` reports.
+#[derive(Default)]
+struct Entities {
+    added: Vec<ComparedEntity>,
+    removed: Vec<ComparedEntity>,
+    modified: Vec<ComparedEntity>,
+}
+
+impl Tally for Entities {
+    fn record(&mut self, change: Change, identity: &[u8], version: CommitVersion) {
+        let entity = ComparedEntity::new(identity.to_vec(), version);
+        match change {
+            Change::Added => self.added.push(entity),
+            Change::Removed => self.removed.push(entity),
+            Change::Modified => self.modified.push(entity),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.modified.is_empty()
+    }
+}
+
+/// How many entities differ: what `compare_summary` reports.
+#[derive(Default)]
+struct Counts {
+    added: u64,
+    removed: u64,
+    modified: u64,
+}
+
+impl Tally for Counts {
+    fn record(&mut self, change: Change, _identity: &[u8], _version: CommitVersion) {
+        let count = match change {
+            Change::Added => &mut self.added,
+            Change::Removed => &mut self.removed,
+            Change::Modified => &mut self.modified,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.added == 0 && self.removed == 0 && self.modified == 0
+    }
+}
+
+/// The differences between two resolved branches, per space and capability,
+/// each kept as `T` keeps it; a capability with none is left out.
+///
+/// Each side of each (space, capability) is read a page at a time, in key
+/// order, from one view of its branch (#3168). An identity is its row key
+/// less a constant space prefix for every capability, so the walk meets each
+/// identity once and reports it in identity order, as the identity-keyed maps
+/// the comparison used to build did. It holds a page of each side, never a
+/// space (SCALE-014).
+///
+/// Only the rows come from the views: the space list and the deletion marks
+/// are read through `persistence` directly. That is consistent because the
+/// caller holds the database exclusively (`Database::branches` takes
+/// `&mut self`), so no commit lands between those reads and the walk.
+fn differences<T: Tally>(
     persistence: &mut StoragePersistence,
     record_a: &BranchCatalogRecord,
     record_b: &BranchCatalogRecord,
     selector: BranchStateSelector,
-) -> Result<BranchComparison, EngineError> {
+) -> Result<Vec<(ProductSpace, ComparedCapability, T)>, EngineError> {
     let read = read_selector(selector);
     // Each branch's spaces at the compared state, not today's (#3589): a
     // space deleted since, on every branch compared, still diffs at an
@@ -126,8 +191,11 @@ pub(crate) fn compare_records(
     }
     spaces.sort();
 
+    let persistence = &*persistence;
+    let view_a = persistence.read_view(record_a.storage_branch_id())?;
+    let view_b = persistence.read_view(record_b.storage_branch_id())?;
     let adapters = capability_adapters();
-    let mut comparisons = Vec::new();
+    let mut differences = Vec::new();
     for space in &spaces {
         let hidden_a = HiddenByDeletion::read(persistence, record_a, space, read)?;
         let hidden_b = HiddenByDeletion::read(persistence, record_b, space, read)?;
@@ -135,55 +203,87 @@ pub(crate) fn compare_records(
             if adapter.derived_disposition() != DerivedDisposition::Authored {
                 continue;
             }
-            let side_a = present_entities(
-                persistence,
-                record_a,
-                adapter.as_ref(),
-                space,
-                read,
-                &hidden_a,
-            )?;
-            let side_b = present_entities(
-                persistence,
-                record_b,
-                adapter.as_ref(),
-                space,
-                read,
-                &hidden_b,
-            )?;
-
-            let mut added = Vec::new();
-            let mut modified = Vec::new();
-            for (identity, entity_b) in &side_b {
-                match side_a.get(identity) {
-                    None => added.push(ComparedEntity::new(identity.clone(), entity_b.version())),
-                    Some(entity_a) if entity_a.summary() != entity_b.summary() => {
-                        modified.push(ComparedEntity::new(identity.clone(), entity_b.version()));
+            let side = |view, record: &BranchCatalogRecord| {
+                PrefixCursor::new(
+                    RowReads::View(view),
+                    record.storage_branch_id(),
+                    adapter.row_class(),
+                    adapter.space_prefix(space),
+                    read,
+                )
+            };
+            let mut sides = [side(&view_a, record_a), side(&view_b, record_b)];
+            let mut tally = T::default();
+            while let Some([row_a, row_b]) = next_rows(&mut sides)? {
+                let a = present_entity(adapter.as_ref(), space, row_a, &hidden_a)?;
+                let b = present_entity(adapter.as_ref(), space, row_b, &hidden_b)?;
+                match (a, b) {
+                    (None, Some(b)) => tally.record(Change::Added, b.identity(), b.version()),
+                    (Some(a), None) => tally.record(Change::Removed, a.identity(), a.version()),
+                    (Some(a), Some(b)) if a.summary() != b.summary() => {
+                        tally.record(Change::Modified, b.identity(), b.version());
                     }
-                    Some(_) => {}
+                    _ => {}
                 }
             }
-            let removed = side_a
-                .iter()
-                .filter(|(identity, _)| !side_b.contains_key(*identity))
-                .map(|(identity, entity_a)| {
-                    ComparedEntity::new(identity.clone(), entity_a.version())
-                })
-                .collect::<Vec<_>>();
-
-            if !(added.is_empty() && removed.is_empty() && modified.is_empty()) {
-                comparisons.push(SpaceComparison::new(
-                    space.clone(),
-                    *capability,
-                    added,
-                    removed,
-                    modified,
-                ));
+            if !tally.is_empty() {
+                differences.push((space.clone(), *capability, tally));
             }
         }
     }
+    Ok(differences)
+}
 
+/// Compare two resolved branches, grouped by capability and space. The caller
+/// resolves branch names to catalog records so the control-plane borrow is
+/// released before the persistence scans run.
+pub(crate) fn compare_records(
+    persistence: &mut StoragePersistence,
+    record_a: &BranchCatalogRecord,
+    record_b: &BranchCatalogRecord,
+    selector: BranchStateSelector,
+) -> Result<BranchComparison, EngineError> {
+    let comparisons = differences::<Entities>(persistence, record_a, record_b, selector)?
+        .into_iter()
+        .map(|(space, capability, entities)| {
+            SpaceComparison::new(
+                space,
+                capability,
+                entities.added,
+                entities.removed,
+                entities.modified,
+            )
+        })
+        .collect();
     Ok(BranchComparison::new(
+        record_a.name().clone(),
+        record_b.name().clone(),
+        comparisons,
+    ))
+}
+
+/// How many entities differ between two resolved branches, per capability
+/// and space: [`compare_records`]'s counts, by the same walk, without the
+/// entities.
+pub(crate) fn compare_summary_records(
+    persistence: &mut StoragePersistence,
+    record_a: &BranchCatalogRecord,
+    record_b: &BranchCatalogRecord,
+    selector: BranchStateSelector,
+) -> Result<BranchComparisonSummary, EngineError> {
+    let comparisons = differences::<Counts>(persistence, record_a, record_b, selector)?
+        .into_iter()
+        .map(|(space, capability, counts)| {
+            SpaceComparisonSummary::new(
+                space,
+                capability,
+                counts.added,
+                counts.removed,
+                counts.modified,
+            )
+        })
+        .collect();
+    Ok(BranchComparisonSummary::new(
         record_a.name().clone(),
         record_b.name().clone(),
         comparisons,

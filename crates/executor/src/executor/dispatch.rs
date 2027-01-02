@@ -92,6 +92,11 @@ impl Executor {
                 branch_b,
                 at_timestamp,
             } => self.execute_branch_diff(&branch_a, &branch_b, at_timestamp),
+            Command::BranchDiffSummary {
+                branch_a,
+                branch_b,
+                at_timestamp,
+            } => self.execute_branch_diff_summary(&branch_a, &branch_b, at_timestamp),
             Command::BranchCreate { branch } => self.execute_branch_create(&branch),
             Command::BranchForkCurrent { source, branch } => {
                 self.execute_branch_fork_current(&source, &branch)

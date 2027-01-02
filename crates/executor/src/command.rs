@@ -231,6 +231,18 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at_timestamp: Option<u64>,
     },
+    /// Counts what differs between two branches, per capability and space.
+    BranchDiffSummary {
+        /// The first branch (the `A` side).
+        branch_a: String,
+        /// The second branch (the `B` side).
+        branch_b: String,
+        /// Optional read-as-of commit timestamp: compare each branch as of the
+        /// `timestamp` from `history` output (a commit-timeline position, not
+        /// the `version`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_timestamp: Option<u64>,
+    },
     /// Creates an empty root branch.
     ///
     /// # Guaranteed semantics
@@ -2786,6 +2798,7 @@ impl Command {
             Self::BranchList {} => "branch_list",
             Self::BranchGet { .. } => "branch_get",
             Self::BranchDiff { .. } => "branch_diff",
+            Self::BranchDiffSummary { .. } => "branch_diff_summary",
             Self::BranchCreate { .. } => "branch_create",
             Self::BranchForkCurrent { .. } => "branch_fork_current",
             Self::BranchForkAtVersion { .. } => "branch_fork_at_version",

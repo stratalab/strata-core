@@ -80,6 +80,15 @@
         "as_of": "as-of"
       }
     },
+    "branch diff-summary": {
+      "positionals": [
+        "branch_a",
+        "branch_b"
+      ],
+      "flags": {
+        "as_of": "as-of"
+      }
+    },
     "branch fork": {
       "positionals": [
         "source",

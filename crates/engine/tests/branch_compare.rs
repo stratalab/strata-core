@@ -4,8 +4,10 @@ mod common;
 
 use serde_json::json;
 use strata_engine::{
-    BranchComparison, BranchStateSelector, ComparedCapability, ComparedEntity, EngineErrorClass,
-    JsonDocumentId, JsonPath, JsonValue, SpaceComparison,
+    BranchComparison, BranchComparisonSummary, BranchStateSelector, ComparedCapability,
+    ComparedEntity, Database, EngineErrorClass, EventPayload, EventType, GraphName, GraphNodeData,
+    GraphNodeId, JsonDocumentId, JsonPath, JsonValue, SpaceComparison, VectorCollectionName,
+    VectorConfig, VectorDistanceMetric, VectorEmbedding, VectorKey,
 };
 
 use common::{
@@ -450,4 +452,295 @@ fn test_compare_at_a_timestamp_reads_a_space_deleted_since_on_one_branch() {
     assert_eq!(identities(tenant.added()), vec![b"k".to_vec()]);
     assert!(tenant.removed().is_empty());
     assert!(tenant.modified().is_empty());
+}
+
+/// One (space, capability)'s counts: added, removed, modified.
+type Counted = (String, ComparedCapability, u64, u64, u64);
+
+fn compared_counts(comparison: &BranchComparison) -> Vec<Counted> {
+    let count = |entities: &[ComparedEntity]| u64::try_from(entities.len()).expect("fits");
+    comparison
+        .comparisons()
+        .iter()
+        .map(|entry| {
+            (
+                entry.space().as_str().to_owned(),
+                entry.capability(),
+                count(entry.added()),
+                count(entry.removed()),
+                count(entry.modified()),
+            )
+        })
+        .collect()
+}
+
+fn summary_counts(summary: &BranchComparisonSummary) -> Vec<Counted> {
+    summary
+        .comparisons()
+        .iter()
+        .map(|entry| {
+            (
+                entry.space().as_str().to_owned(),
+                entry.capability(),
+                entry.added(),
+                entry.removed(),
+                entry.modified(),
+            )
+        })
+        .collect()
+}
+
+/// A comparison's counts and its summary's, from `a` to `b`.
+fn both(
+    database: &mut Database,
+    a: &str,
+    b: &str,
+    selector: BranchStateSelector,
+) -> (Vec<Counted>, Vec<Counted>) {
+    let mut branches = database.branches().expect("branch service opens");
+    let comparison = branches
+        .compare(&branch(a), &branch(b), selector)
+        .expect("compare succeeds");
+    let summary = branches
+        .compare_summary(&branch(a), &branch(b), selector)
+        .expect("summary succeeds");
+    assert_eq!(summary.branch_a().as_str(), a);
+    assert_eq!(summary.branch_b().as_str(), b);
+    assert_eq!(summary.is_empty(), comparison.is_empty());
+    (compared_counts(&comparison), summary_counts(&summary))
+}
+
+fn deps() -> GraphName {
+    GraphName::new("deps").expect("valid graph")
+}
+
+fn emb() -> VectorCollectionName {
+    VectorCollectionName::new("emb").expect("valid collection")
+}
+
+fn node(id: &str) -> GraphNodeId {
+    GraphNodeId::new(id).expect("valid node")
+}
+
+fn embedding() -> VectorEmbedding {
+    VectorEmbedding::new(vec![1.0, 0.0]).expect("valid embedding")
+}
+
+fn tick() -> (EventType, EventPayload) {
+    (
+        EventType::new("tick").expect("valid type"),
+        EventPayload::new(json!({})).expect("valid payload"),
+    )
+}
+
+/// `default` holds a KV, JSON, event, graph and vector entity of each kind
+/// the summary test changes on its fork.
+fn seed_every_capability(database: &mut Database) {
+    {
+        let mut kv = database
+            .kv(branch("default"), space("default"))
+            .expect("KV opens");
+        for name in [b"a", b"b", b"c"] {
+            kv.put(key(name), value(b"1")).expect("put");
+        }
+    }
+    database
+        .json(branch("default"), space("default"))
+        .expect("JSON opens")
+        .set_or_create(doc_id("profile"), &root(), json_value(json!({"v": 1})))
+        .expect("set profile");
+    {
+        let mut events = database
+            .event(branch("default"), space("default"))
+            .expect("events open");
+        let (event_type, payload) = tick();
+        events.append(event_type, payload).expect("append");
+    }
+    {
+        let mut graph = database
+            .graph(branch("default"), space("default"))
+            .expect("graph opens");
+        graph.create_graph(deps()).expect("create graph");
+        graph
+            .upsert_node(&deps(), node("x"), GraphNodeData::default())
+            .expect("node");
+    }
+    {
+        let mut vectors = database
+            .vector(branch("default"), space("default"))
+            .expect("vectors open");
+        vectors
+            .create_collection(
+                emb(),
+                VectorConfig::new(2, VectorDistanceMetric::Cosine).expect("valid config"),
+            )
+            .expect("create collection");
+        vectors
+            .upsert(emb(), VectorKey::new("v1").expect("key"), embedding(), None)
+            .expect("upsert");
+    }
+}
+
+/// `default` holds KV, JSON, event, graph and vector entities; `feature`
+/// forks it, then adds, removes and modifies across them, including a space
+/// only it holds; `default` then writes a space only it holds. Returns the
+/// timestamp of `feature`'s first write.
+fn drifted_branches(database: &mut Database) -> strata_engine::Timestamp {
+    seed_every_capability(database);
+    database
+        .branches()
+        .expect("branch service opens")
+        .fork_current(&branch("default"), branch("feature"))
+        .expect("fork succeeds");
+
+    let added_then = database
+        .kv(branch("feature"), space("default"))
+        .expect("KV opens")
+        .put(key(b"d"), value(b"4"))
+        .expect("add d")
+        .commit()
+        .timestamp();
+    {
+        let mut kv = database
+            .kv(branch("feature"), space("default"))
+            .expect("KV opens");
+        kv.put(key(b"a"), value(b"2")).expect("modify a");
+        kv.delete(key(b"c")).expect("remove c");
+    }
+    database
+        .kv(branch("feature"), space("tenant"))
+        .expect("KV opens")
+        .put(key(b"t"), value(b"1"))
+        .expect("a space only the feature holds");
+    database
+        .json(branch("feature"), space("default"))
+        .expect("JSON opens")
+        .set_or_create(doc_id("profile"), &root(), json_value(json!({"v": 2})))
+        .expect("modify profile");
+    {
+        let mut events = database
+            .event(branch("feature"), space("default"))
+            .expect("events open");
+        for _ in 0..2 {
+            let (event_type, payload) = tick();
+            events.append(event_type, payload).expect("append");
+        }
+    }
+    database
+        .graph(branch("feature"), space("default"))
+        .expect("graph opens")
+        .upsert_node(&deps(), node("y"), GraphNodeData::default())
+        .expect("node");
+    database
+        .vector(branch("feature"), space("default"))
+        .expect("vectors open")
+        .upsert(emb(), VectorKey::new("v2").expect("key"), embedding(), None)
+        .expect("upsert");
+    // A later commit on `default` too, so both branches hold history past
+    // `added_then` (an `as_of` after a branch's latest commit raises).
+    database
+        .kv(branch("default"), space("bystander"))
+        .expect("KV opens")
+        .put(key(b"b"), value(b"1"))
+        .expect("a space only the default holds");
+
+    added_then
+}
+
+/// The summary counts exactly what the comparison lists, capability by
+/// capability and space by space, in either direction and as of a past
+/// instant; identical branches summarize to nothing (#3168).
+#[test]
+fn compare_summary_counts_exactly_what_compare_reports() {
+    let mut database = open_cache_database().expect("cache open succeeds");
+    let added_then = drifted_branches(&mut database);
+
+    let (compared, summarized) = both(
+        &mut database,
+        "default",
+        "feature",
+        BranchStateSelector::Current,
+    );
+    assert_eq!(summarized, compared);
+    assert_eq!(
+        summarized,
+        [
+            ("bystander".to_owned(), ComparedCapability::Kv, 0, 1, 0),
+            ("default".to_owned(), ComparedCapability::Kv, 1, 1, 1),
+            ("default".to_owned(), ComparedCapability::Json, 0, 0, 1),
+            ("default".to_owned(), ComparedCapability::Vector, 1, 0, 0),
+            ("default".to_owned(), ComparedCapability::Event, 2, 0, 0),
+            // A node upsert rewrites its graph's metadata row too.
+            (
+                "default".to_owned(),
+                ComparedCapability::GraphMetadata,
+                0,
+                0,
+                1
+            ),
+            ("default".to_owned(), ComparedCapability::GraphNode, 1, 0, 0),
+            ("tenant".to_owned(), ComparedCapability::Kv, 1, 0, 0),
+        ],
+        "spaces in name order, capabilities in report order"
+    );
+
+    let (compared, summarized) = both(
+        &mut database,
+        "feature",
+        "default",
+        BranchStateSelector::Current,
+    );
+    assert_eq!(summarized, compared);
+    assert!(summarized.contains(&("tenant".to_owned(), ComparedCapability::Kv, 0, 1, 0)));
+
+    let (compared, summarized) = both(
+        &mut database,
+        "default",
+        "feature",
+        BranchStateSelector::AtTimestamp(added_then),
+    );
+    assert_eq!(summarized, compared);
+    assert_eq!(
+        summarized,
+        [("default".to_owned(), ComparedCapability::Kv, 1, 0, 0)],
+        "as of the first feature write, only `d` differs"
+    );
+
+    let (compared, summarized) = both(
+        &mut database,
+        "default",
+        "default",
+        BranchStateSelector::Current,
+    );
+    assert!(compared.is_empty() && summarized.is_empty());
+
+    let error = database
+        .branches()
+        .expect("branch service opens")
+        .compare_summary(
+            &branch("default"),
+            &branch("missing"),
+            BranchStateSelector::Current,
+        )
+        .expect_err("a missing branch has no summary");
+    assert_eq!(error.class(), EngineErrorClass::NotFound);
+    assert_eq!(error.code(), "not_found.engine.branch");
+
+    // An instant after either branch's latest commit raises, as it does for
+    // `compare`: it does not clamp to the latest state.
+    let later = BranchStateSelector::AtTimestamp(strata_engine::Timestamp::from_micros(
+        added_then.as_micros() + 3_600_000_000,
+    ));
+    let mut branches = database.branches().expect("branch service opens");
+    let compare_error = branches
+        .compare(&branch("default"), &branch("feature"), later)
+        .expect_err("compare after the latest commit raises");
+    let summary_error = branches
+        .compare_summary(&branch("default"), &branch("feature"), later)
+        .expect_err("a summary after the latest commit raises");
+    assert_eq!(summary_error.code(), compare_error.code());
+    assert_eq!(
+        summary_error.code(),
+        "history_unavailable.engine.after_latest_commit"
+    );
 }

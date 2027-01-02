@@ -88,6 +88,7 @@ response_models:
   - StatusResponse<ArrowExportResult>
   - StatusResponse<ArrowImportResult>
   - StatusResponse<BranchComparisonItem>
+  - StatusResponse<BranchComparisonSummaryItem>
   - StatusResponse<BranchItem>
   - StatusResponse<BranchPreviewItem>
   - StatusResponse<EventChainVerification>

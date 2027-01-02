@@ -4,16 +4,17 @@ use crate::types::{
     AdminConfig, AdminDatabaseInfo, AdminDescribe, AdminHealth, AdminIpcStatus, AdminIpcStop,
     AdminMetrics, AdminPing, AdminStorage, ArrowExportResult, ArrowImportResult,
     BatchExistsItemResult, BatchExistsPresence, BatchGetItemResult, BatchItemResult, BatchResult,
-    BranchCleanupItem, BranchComparisonItem, BranchItem, BranchPreviewItem, Bytes, CommitReceipt,
-    EventBatchAppendItemResult, EventChainVerification, EventVersionedData, GraphBatchItemResult,
-    GraphBfsData, GraphBindingHit, GraphCdlpData, GraphEdgeDataOutput, GraphInfoData, GraphLccData,
-    GraphNeighborHit, GraphNodeDataOutput, GraphOntologyData, GraphOntologySummaryData,
-    GraphPagerankData, GraphSsspData, GraphWccData, HistoryResult, HubCloneProgress,
-    HubCloneResult, HubDatasetCard, HubDatasetPage, HubInfo, HubRefList, HubYankedList,
-    JsonBatchGetItemResult, JsonBatchItemResult, JsonHistoryItem, JsonIndexDefinition,
-    JsonSampleItem, Maybe, MaybeJsonVersionedValue, MutationEffect, PageInfo, PromotionOutcomeItem,
-    SampleItem, ScanItem, VectorBatchGetItemResult, VectorBatchItemResult, VectorCollectionInfo,
-    VectorHistoryResult, VectorIndexQueryResult, VectorMatch, VectorVersionedData, VersionedValue,
+    BranchCleanupItem, BranchComparisonItem, BranchComparisonSummaryItem, BranchItem,
+    BranchPreviewItem, Bytes, CommitReceipt, EventBatchAppendItemResult, EventChainVerification,
+    EventVersionedData, GraphBatchItemResult, GraphBfsData, GraphBindingHit, GraphCdlpData,
+    GraphEdgeDataOutput, GraphInfoData, GraphLccData, GraphNeighborHit, GraphNodeDataOutput,
+    GraphOntologyData, GraphOntologySummaryData, GraphPagerankData, GraphSsspData, GraphWccData,
+    HistoryResult, HubCloneProgress, HubCloneResult, HubDatasetCard, HubDatasetPage, HubInfo,
+    HubRefList, HubYankedList, JsonBatchGetItemResult, JsonBatchItemResult, JsonHistoryItem,
+    JsonIndexDefinition, JsonSampleItem, Maybe, MaybeJsonVersionedValue, MutationEffect, PageInfo,
+    PromotionOutcomeItem, SampleItem, ScanItem, VectorBatchGetItemResult, VectorBatchItemResult,
+    VectorCollectionInfo, VectorHistoryResult, VectorIndexQueryResult, VectorMatch,
+    VectorVersionedData, VersionedValue,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +101,8 @@ pub enum Output {
     Branch(BranchItem),
     /// Branch comparison result.
     BranchComparison(BranchComparisonItem),
+    /// Branch comparison counts.
+    BranchComparisonSummary(BranchComparisonSummaryItem),
     /// Branch promotion (merge) result.
     BranchMerge(PromotionOutcomeItem),
     /// Branch promotion preview result.
