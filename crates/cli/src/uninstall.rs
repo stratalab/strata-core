@@ -24,9 +24,10 @@ use crate::{init, CliError};
 pub(crate) fn run_uninstall(skip_confirm: bool) -> Result<Value, CliError> {
     if let Ok(exe) = std::env::current_exe() {
         if is_homebrew_install(&exe) {
-            return Err(CliError::usage(
-                "this strata binary is managed by Homebrew; run `brew uninstall strata` instead",
-            ));
+            return Err(CliError::usage(format!(
+                "this strata binary is managed by Homebrew; run `brew uninstall {}` instead",
+                homebrew_formula(&exe)
+            )));
         }
     }
     let home_dir = std::env::var_os("HOME")
@@ -122,6 +123,25 @@ pub(crate) fn is_homebrew_install(exe: &Path) -> bool {
     text.contains("/Cellar/") || text.starts_with("/opt/homebrew/") || text.contains("/linuxbrew/")
 }
 
+/// The Homebrew formula that installed `exe`, read from its Cellar path:
+/// `strata` or `strata-local` (#3224), which install the same binary name.
+/// The path is resolved first, because a `bin/strata` symlink names no
+/// formula; when no Cellar is found it is the default formula.
+pub(crate) fn homebrew_formula(exe: &Path) -> String {
+    // Rationale: an unresolvable path is read as given; `formula_in_path`
+    // then falls back to the default formula.
+    let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    formula_in_path(&resolved).unwrap_or("strata").to_owned()
+}
+
+/// The path component after `Cellar`:
+/// `/opt/homebrew/Cellar/strata-local/1.2.9/bin/strata` → `strata-local`.
+fn formula_in_path(path: &Path) -> Option<&str> {
+    let mut components = path.components().map(std::path::Component::as_os_str);
+    components.find(|component| *component == "Cellar")?;
+    components.next()?.to_str()
+}
+
 fn remove_tree(dir: &Path, removed: &mut Vec<String>) {
     if !dir.exists() {
         return;
@@ -177,8 +197,48 @@ fn clean_path_block(path: &Path, marker: &str) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_path_lines, is_homebrew_install};
+    use super::{filter_path_lines, formula_in_path, homebrew_formula, is_homebrew_install};
     use std::path::Path;
+
+    /// #3224: the redirect names the formula that installed the binary.
+    #[test]
+    fn the_formula_is_read_from_the_cellar_path() {
+        for (path, formula) in [
+            (
+                "/opt/homebrew/Cellar/strata-local/1.2.9/bin/strata",
+                Some("strata-local"),
+            ),
+            ("/usr/local/Cellar/strata/1.2.9/bin/strata", Some("strata")),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/strata-local/1.2.9/bin/strata",
+                Some("strata-local"),
+            ),
+            ("/opt/homebrew/bin/strata", None),
+            ("/usr/local/Cellar", None),
+        ] {
+            assert_eq!(formula_in_path(Path::new(path)), formula, "{path}");
+        }
+    }
+
+    /// A Homebrew `bin/strata` is a symlink into the Cellar; the formula is
+    /// read through it, and a path naming no Cellar is the default formula.
+    #[cfg(unix)]
+    #[test]
+    fn the_formula_is_read_through_the_bin_symlink() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let keg = root.path().join("Cellar/strata-local/1.2.9/bin");
+        std::fs::create_dir_all(&keg).expect("keg");
+        std::fs::write(keg.join("strata"), b"").expect("binary");
+        std::fs::create_dir_all(root.path().join("bin")).expect("bin");
+        let link = root.path().join("bin/strata");
+        std::os::unix::fs::symlink(keg.join("strata"), &link).expect("symlink");
+
+        assert_eq!(homebrew_formula(&link), "strata-local");
+        assert_eq!(
+            homebrew_formula(&root.path().join("missing/strata")),
+            "strata"
+        );
+    }
 
     #[test]
     fn homebrew_paths_are_detected_and_normal_paths_are_not() {

@@ -18,7 +18,7 @@ use std::process::Command;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::uninstall::is_homebrew_install;
+use crate::uninstall::{homebrew_formula, is_homebrew_install};
 use crate::CliError;
 
 const REPO: &str = "stratalab/strata-core";
@@ -32,9 +32,10 @@ pub(crate) fn run_update(
         CliError::usage(format!("could not locate the running binary: {error}"))
     })?;
     if is_homebrew_install(&exe) {
-        return Err(CliError::usage(
-            "this strata binary is managed by Homebrew; run `brew upgrade strata` instead",
-        ));
+        return Err(CliError::usage(format!(
+            "this strata binary is managed by Homebrew; run `brew upgrade {}` instead",
+            homebrew_formula(&exe)
+        )));
     }
     let triple = target_triple()?;
 
