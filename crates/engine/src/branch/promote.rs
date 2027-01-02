@@ -21,7 +21,8 @@ use crate::api::{
 use crate::branch::adapter::EntitySummary;
 use crate::branch::catalog::BranchCatalogRecord;
 use crate::branch::preview::{
-    adapter_for, authored_value_of, base_registered_spaces, changed, normalized, three_way,
+    adapter_for, authored_value_of, base_registered_spaces, changed, next_rows, normalized,
+    three_way, PrefixCursor,
 };
 use crate::control::space::{
     pending_deletions_among, registered_spaces, registration_and_deletion_mutations,
@@ -31,7 +32,8 @@ use crate::data::vector::plan_collection_promotion;
 use crate::diagnostics::EngineError;
 use crate::persistence::{
     encode_event_space_prefix, encode_graph_edge_space_prefix, encode_graph_metadata_prefix,
-    encode_graph_node_space_prefix, ReadSelector, RowClass, RowMutation, StoragePersistence,
+    encode_graph_node_space_prefix, ReadSelector, RowClass, RowMutation, RowReads,
+    StoragePersistence,
 };
 
 /// The mutations and reporting a promotion of `source` into `target` would
@@ -273,10 +275,21 @@ fn space_has_unpromoted_target_rows(
         (RowClass::GraphNode, encode_graph_node_space_prefix(space)),
         (RowClass::GraphEdge, encode_graph_edge_space_prefix(space)),
     ];
+    // One live row answers the question; the rest are never read (#3904).
+    // The pages come from one snapshot, as one scan's rows did.
+    let view = persistence.read_view(branch)?;
     for (class, prefix) in classes {
-        let rows = persistence.scan_prefix(branch, class, prefix, ReadSelector::Latest, None)?;
-        if rows.iter().any(|row| !row.is_tombstone()) {
-            return Ok(true);
+        let mut rows = [PrefixCursor::new(
+            RowReads::View(&view),
+            branch,
+            class,
+            prefix,
+            ReadSelector::Latest,
+        )];
+        while let Some([row]) = next_rows(&mut rows)? {
+            if row.is_some_and(|row| !row.is_tombstone()) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

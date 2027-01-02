@@ -22,7 +22,7 @@ use crate::branch::adapter::{
     CapabilityBranchAdapter, ComparableEntity, DerivedDisposition, EntitySummary,
 };
 use crate::branch::catalog::BranchCatalogRecord;
-use crate::branch::preview::base_point_for;
+use crate::branch::preview::{base_point_for, next_rows, PrefixCursor};
 use crate::control::space::read_space_index_at;
 use crate::data::kv::ProductSpace;
 use crate::data::vector::{decode_collection_config, VectorCollectionName};
@@ -30,7 +30,7 @@ use crate::diagnostics::EngineError;
 use crate::persistence::{
     decode_vector_collection_name, decode_vector_key, encode_vector_collection_entry_prefix,
     encode_vector_collection_prefix, encode_vector_space_prefix, PersistenceReadRow, ReadSelector,
-    RowAddress, RowClass, RowMutation, StoragePersistence,
+    RowAddress, RowClass, RowMutation, RowReads, StoragePersistence,
 };
 
 /// The vector capability's branch adapter.
@@ -425,7 +425,9 @@ fn vectors_survive_config_change(
 /// target-live key that is either absent from the base (target-only, or one the
 /// source created-and-deleted post-fork — a net no-op the three-way skips) or
 /// still live on the source therefore survives. Vector keys are branch-
-/// independent, so the three branches' keys compare directly.
+/// independent, so the three branches' keys compare directly: the three sides
+/// are walked in key order a page at a time, each from one snapshot, and the
+/// first surviving vector answers (#3904).
 #[allow(clippy::too_many_arguments)]
 fn target_retains_vectors(
     persistence: &mut StoragePersistence,
@@ -437,55 +439,59 @@ fn target_retains_vectors(
     collection: &VectorCollectionName,
 ) -> Result<bool, EngineError> {
     let entry_prefix = encode_vector_collection_entry_prefix(space, collection);
-    let target_live = live_vector_keys(
-        persistence,
-        target.storage_branch_id(),
-        &entry_prefix,
-        ReadSelector::Latest,
-    )?;
-    if target_live.is_empty() {
-        return Ok(false);
+    let base_view = persistence.read_view(base_branch)?;
+    let source_view = persistence.read_view(source.storage_branch_id())?;
+    let target_view = persistence.read_view(target.storage_branch_id())?;
+    let side = |view, branch, selector| {
+        PrefixCursor::new(
+            RowReads::View(view),
+            branch,
+            RowClass::Vector,
+            entry_prefix.clone(),
+            selector,
+        )
+    };
+    let mut sides = [
+        side(&base_view, base_branch, base_selector),
+        side(
+            &source_view,
+            source.storage_branch_id(),
+            ReadSelector::Latest,
+        ),
+        side(
+            &target_view,
+            target.storage_branch_id(),
+            ReadSelector::Latest,
+        ),
+    ];
+    while let Some([base, source, target]) = next_rows(&mut sides)? {
+        // A target-live vector survives unless it is base-inherited AND the
+        // source deleted it (the only case the data three-way propagates as a
+        // deletion).
+        if live(target.as_ref()) && (!live(base.as_ref()) || live(source.as_ref())) {
+            return Ok(true);
+        }
     }
-    let base_live = live_vector_keys(persistence, base_branch, &entry_prefix, base_selector)?;
-    let source_live = live_vector_keys(
-        persistence,
-        source.storage_branch_id(),
-        &entry_prefix,
-        ReadSelector::Latest,
-    )?;
-    // A target-live vector survives unless it is base-inherited AND the source
-    // deleted it (the only case the data three-way propagates as a deletion).
-    Ok(target_live
-        .iter()
-        .any(|key| !base_live.contains(key) || source_live.contains(key)))
+    Ok(false)
 }
 
-/// The set of live (non-tombstoned) vector row keys under `entry_prefix` on
-/// `storage_branch` at `selector`.
-fn live_vector_keys(
-    persistence: &mut StoragePersistence,
-    storage_branch: BranchId,
-    entry_prefix: &[u8],
-    selector: ReadSelector,
-) -> Result<BTreeSet<Vec<u8>>, EngineError> {
-    Ok(persistence
-        .scan_prefix(
-            storage_branch,
-            RowClass::Vector,
-            entry_prefix.to_vec(),
-            selector,
-            None,
-        )?
-        .into_iter()
-        .filter(|row| !row.is_tombstone())
-        .map(|row| row.key().to_vec())
-        .collect())
+/// Whether a side holds a live (non-tombstoned) row.
+fn live(row: Option<&PersistenceReadRow>) -> bool {
+    row.is_some_and(|row| !row.is_tombstone())
+}
+
+/// The value of a side's live row.
+fn live_value(row: Option<&PersistenceReadRow>) -> Option<&[u8]> {
+    row.filter(|row| !row.is_tombstone())
+        .and_then(PersistenceReadRow::value)
 }
 
 /// Whether the promotion would carry an old-shape source vector into
 /// `collection` — a source-side add or modify (a source-live vector whose value
 /// differs from the base). Such a vector, promoted into a collection the target
-/// reshaped to a different config, would mismatch the new shape.
+/// reshaped to a different config, would mismatch the new shape. The base and
+/// the source are walked in key order a page at a time, each from one
+/// snapshot (#3904).
 fn source_carries_vectors(
     persistence: &mut StoragePersistence,
     base_branch: BranchId,
@@ -495,37 +501,31 @@ fn source_carries_vectors(
     collection: &VectorCollectionName,
 ) -> Result<bool, EngineError> {
     let entry_prefix = encode_vector_collection_entry_prefix(space, collection);
-    let base_values: BTreeMap<Vec<u8>, Vec<u8>> = persistence
-        .scan_prefix(
+    let base_view = persistence.read_view(base_branch)?;
+    let source_view = persistence.read_view(source.storage_branch_id())?;
+    let mut sides = [
+        PrefixCursor::new(
+            RowReads::View(&base_view),
             base_branch,
             RowClass::Vector,
             entry_prefix.clone(),
             base_selector,
-            None,
-        )?
-        .into_iter()
-        .filter(|row| !row.is_tombstone())
-        .filter_map(|row| {
-            row.value()
-                .map(|value| (row.key().to_vec(), value.to_vec()))
-        })
-        .collect();
-    for row in persistence.scan_prefix(
-        source.storage_branch_id(),
-        RowClass::Vector,
-        entry_prefix,
-        ReadSelector::Latest,
-        None,
-    )? {
-        if row.is_tombstone() {
-            continue;
-        }
-        let Some(value) = row.value() else {
+        ),
+        PrefixCursor::new(
+            RowReads::View(&source_view),
+            source.storage_branch_id(),
+            RowClass::Vector,
+            entry_prefix,
+            ReadSelector::Latest,
+        ),
+    ];
+    while let Some([base, source]) = next_rows(&mut sides)? {
+        let Some(value) = live_value(source.as_ref()) else {
             continue;
         };
-        // Added (absent from base) or modified (different value) => a source-side
-        // change the data three-way will carry as a put.
-        if base_values.get(row.key()).map(Vec::as_slice) != Some(value) {
+        // Added (absent from base) or modified (different value) => a
+        // source-side change the data three-way will carry as a put.
+        if live_value(base.as_ref()) != Some(value) {
             return Ok(true);
         }
     }

@@ -6,6 +6,8 @@ mod service;
 pub(crate) mod adapter;
 pub(crate) mod catalog;
 pub(crate) mod compare;
+#[cfg(test)]
+mod merge_memory_tests;
 pub(crate) mod preview;
 pub(crate) mod promote;
 

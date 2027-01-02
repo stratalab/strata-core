@@ -10,7 +10,7 @@
 //! unrelated lineages are rejected here and land in a follow-on; per the
 //! contract, callers may never inject a synthetic branch point.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::VecDeque;
 
 use strata_core::{BranchId, CommitVersion, Timestamp};
 
@@ -33,7 +33,10 @@ use crate::data::vector::{
     plan_collection_promotion, VectorBranchAdapter, VectorCollectionBranchAdapter,
 };
 use crate::diagnostics::EngineError;
-use crate::persistence::{ReadSelector, StoragePersistence};
+use crate::persistence::{
+    exclusive_after_key, next_prefix, PersistenceReadRow, ReadSelector, RowClass, RowReads,
+    StoragePersistence,
+};
 
 /// The authored capabilities a branch workflow enumerates, in report order.
 /// Comparison covers all of them; promotion additionally filters to those whose
@@ -239,29 +242,113 @@ fn base_point_from(
     }
 }
 
-/// Every entity of one capability in one space at a branch state, keyed by
-/// identity, including tombstones (as `EntitySummary::Absent`) so a three-way
-/// diff can see deletions.
-fn entity_states(
-    persistence: &mut StoragePersistence,
-    storage_branch_id: BranchId,
-    adapter: &dyn CapabilityBranchAdapter,
-    space: &ProductSpace,
+/// The most rows a merge reads in one scan of one side (#3904).
+pub(crate) const MERGE_SCAN_PAGE: usize = 512;
+
+/// One side's rows of one capability in one space — tombstones included, so
+/// a three-way diff can see deletions — in key order, read a page of
+/// [`MERGE_SCAN_PAGE`] rows at a time. A merge holds a page of each side, not
+/// the space (#3904).
+pub(crate) struct PrefixCursor<'a> {
+    reads: RowReads<'a>,
+    branch: BranchId,
+    class: RowClass,
+    end: Vec<u8>,
     selector: ReadSelector,
-) -> Result<BTreeMap<Vec<u8>, EntitySummary>, EngineError> {
-    let rows = persistence.scan_prefix(
-        storage_branch_id,
-        adapter.row_class(),
-        adapter.space_prefix(space),
-        selector,
-        None,
-    )?;
-    let mut states = BTreeMap::new();
-    for row in &rows {
-        let entity = adapter.interpret_row(space, row)?;
-        states.insert(entity.identity().to_vec(), entity.summary().clone());
+    /// Where the next page starts; `None` once a short page was read.
+    next: Option<Vec<u8>>,
+    page: VecDeque<PersistenceReadRow>,
+}
+
+impl<'a> PrefixCursor<'a> {
+    pub(crate) fn new(
+        reads: RowReads<'a>,
+        branch: BranchId,
+        class: RowClass,
+        prefix: Vec<u8>,
+        selector: ReadSelector,
+    ) -> Self {
+        Self {
+            reads,
+            branch,
+            class,
+            end: next_prefix(&prefix),
+            selector,
+            next: Some(prefix),
+            page: VecDeque::new(),
+        }
     }
-    Ok(states)
+
+    /// The next row in key order, reading the next page when this one is
+    /// spent; `None` when the prefix holds no more rows.
+    pub(crate) fn peek(&mut self) -> Result<Option<&PersistenceReadRow>, EngineError> {
+        if self.page.is_empty() {
+            let Some(start) = &self.next else {
+                return Ok(None);
+            };
+            let rows = self.reads.scan_range(
+                self.branch,
+                self.class,
+                Some(start.clone()),
+                Some(self.end.clone()),
+                self.selector,
+                Some(MERGE_SCAN_PAGE),
+            )?;
+            // Only a page read moves the cursor on, so a failed read leaves
+            // it where it was. A short page is the last one.
+            self.next = if rows.len() == MERGE_SCAN_PAGE {
+                rows.last().map(|row| exclusive_after_key(row.key()))
+            } else {
+                None
+            };
+            self.page = rows.into();
+        }
+        Ok(self.page.front())
+    }
+
+    /// Takes the next row if its key is `key`.
+    fn take_at(&mut self, key: &[u8]) -> Result<Option<PersistenceReadRow>, EngineError> {
+        if self.peek()?.is_some_and(|row| row.key() == key) {
+            return Ok(self.page.pop_front());
+        }
+        Ok(None)
+    }
+}
+
+/// Each side's row at the next key any side holds, in key order — `None` for a
+/// side that holds no row there — or `None` once every side is spent. Rows of
+/// one identity share one key on every side, so a walk meets each identity
+/// once, with whatever state each side holds for it.
+pub(crate) fn next_rows<const N: usize>(
+    sides: &mut [PrefixCursor<'_>; N],
+) -> Result<Option<[Option<PersistenceReadRow>; N]>, EngineError> {
+    let Some(key) = next_key(sides)? else {
+        return Ok(None);
+    };
+    let mut rows = [const { None }; N];
+    for (row, side) in rows.iter_mut().zip(sides.iter_mut()) {
+        *row = side.take_at(&key)?;
+    }
+    // The key is a side's next row, so that side takes it. Were none to, the
+    // walk would meet the same key forever.
+    if rows.iter().all(Option::is_none) {
+        return Err(EngineError::new(
+            "internal.engine.persistence",
+            "no side of a merge holds the row it reported next",
+        ));
+    }
+    Ok(Some(rows))
+}
+
+/// The smallest key any side holds next.
+fn next_key(sides: &mut [PrefixCursor<'_>]) -> Result<Option<Vec<u8>>, EngineError> {
+    let mut heads = Vec::with_capacity(sides.len());
+    for side in sides.iter_mut() {
+        if let Some(row) = side.peek()? {
+            heads.push(row.key());
+        }
+    }
+    Ok(heads.into_iter().min().map(<[u8]>::to_vec))
 }
 
 /// A side's value as the caller wrote it, for anything reported to a caller.
@@ -328,6 +415,11 @@ pub(crate) fn three_way(
     }
     spaces.sort();
 
+    // Each side reads from one snapshot, so a commit that lands while the
+    // three-way pages through a side is in all of that side or in none of it.
+    let base_view = persistence.read_view(base.storage_branch_id)?;
+    let source_view = persistence.read_view(source.storage_branch_id())?;
+    let target_view = persistence.read_view(target.storage_branch_id())?;
     let adapters = capability_adapters();
     let mut entities = Vec::new();
     for space in &spaces {
@@ -341,49 +433,51 @@ pub(crate) fn three_way(
             {
                 continue;
             }
-            let base_states = entity_states(
-                persistence,
-                base.storage_branch_id,
-                adapter.as_ref(),
-                space,
-                base.selector,
-            )?;
-            let source_states = entity_states(
-                persistence,
-                source.storage_branch_id(),
-                adapter.as_ref(),
-                space,
-                ReadSelector::Latest,
-            )?;
-            let target_states = entity_states(
-                persistence,
-                target.storage_branch_id(),
-                adapter.as_ref(),
-                space,
-                ReadSelector::Latest,
-            )?;
-
-            let mut identities: BTreeSet<&Vec<u8>> = BTreeSet::new();
-            identities.extend(source_states.keys());
-            identities.extend(target_states.keys());
-            identities.extend(base_states.keys());
-
-            for identity in identities {
-                let base_value = base_states.get(identity);
-                let source_value = source_states.get(identity);
-                let target_value = target_states.get(identity);
-
-                if !(changed(source_value, base_value) || changed(target_value, base_value)) {
+            let side = |view, branch, selector| {
+                PrefixCursor::new(
+                    RowReads::View(view),
+                    branch,
+                    adapter.row_class(),
+                    adapter.space_prefix(space),
+                    selector,
+                )
+            };
+            let mut sides = [
+                side(&base_view, base.storage_branch_id, base.selector),
+                side(
+                    &source_view,
+                    source.storage_branch_id(),
+                    ReadSelector::Latest,
+                ),
+                side(
+                    &target_view,
+                    target.storage_branch_id(),
+                    ReadSelector::Latest,
+                ),
+            ];
+            while let Some(rows) = next_rows(&mut sides)? {
+                let mut identity = None;
+                let mut states = [None, None, None];
+                for (state, row) in states.iter_mut().zip(&rows) {
+                    if let Some(row) = row {
+                        let entity = adapter.interpret_row(space, row)?;
+                        identity.get_or_insert_with(|| entity.identity().to_vec());
+                        *state = Some(entity.summary().clone());
+                    }
+                }
+                let [base_value, source_value, target_value] = states;
+                if !(changed(source_value.as_ref(), base_value.as_ref())
+                    || changed(target_value.as_ref(), base_value.as_ref()))
+                {
                     continue;
                 }
-
                 entities.push(ThreeWayEntity {
                     capability: *capability,
                     space: space.clone(),
-                    identity: identity.clone(),
-                    base: base_value.cloned(),
-                    source: source_value.cloned(),
-                    target: target_value.cloned(),
+                    identity: identity.expect("`next_rows` returns a row on some side"),
+                    base: base_value,
+                    source: source_value,
+                    target: target_value,
                 });
             }
         }
