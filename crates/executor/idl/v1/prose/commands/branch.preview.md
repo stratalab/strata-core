@@ -14,5 +14,7 @@ Each conflict reports what the selected `strategy` would do — `strict` refuses
 with no conflicts is clean and a promotion under `strict` would apply. Preview
 covers the capabilities a promotion applies — key-value, JSON, and vectors;
 events and graphs are diff-only and never appear as promotion conflicts.
-Branches with no shared fork lineage are rejected with
+The two branches must be a direct parent and child, or the target must hold a
+recorded promotion of the source, as for `branch.merge`; any other pair — a
+grandchild and its grandparent included — is rejected with
 `invalid_argument.engine.branch_point`.

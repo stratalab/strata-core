@@ -680,6 +680,56 @@ fn promote_of_unrelated_branches_is_rejected() {
     assert_eq!(error.code(), "invalid_argument.engine.branch_point");
 }
 
+/// #3178: the branch-point rule `BranchService::promote` documents. Lineage
+/// is one edge deep, so a grandchild does not promote into its grandparent,
+/// and the documented route, through the parent, lands the same change.
+#[test]
+fn test_a_grandchild_promotes_into_its_grandparent_only_through_its_parent() {
+    let mut database = open_cache_database().expect("cache open succeeds");
+    {
+        let mut kv = database
+            .kv(branch("default"), space("default"))
+            .expect("KV opens");
+        kv.put(key(b"k"), value(b"base")).expect("default base");
+    }
+    {
+        let mut branches = database.branches().expect("branch service opens");
+        branches
+            .fork_current(&branch("default"), branch("design"))
+            .expect("fork design");
+        branches
+            .fork_current(&branch("design"), branch("promo"))
+            .expect("fork promo");
+    }
+    {
+        let mut kv = database
+            .kv(branch("promo"), space("default"))
+            .expect("KV opens");
+        kv.put(key(b"spec"), value(b"winner")).expect("promo write");
+    }
+
+    let error = database
+        .branches()
+        .expect("branch service opens")
+        .promote(
+            &branch("promo"),
+            &branch("default"),
+            PromotionStrategy::Strict,
+        )
+        .expect_err("a grandchild has no branch point with its grandparent");
+    assert_eq!(error.code(), "invalid_argument.engine.branch_point");
+    assert_absent(&mut database, "default", "default", b"spec");
+
+    for (source, target) in [("promo", "design"), ("design", "default")] {
+        database
+            .branches()
+            .expect("branch service opens")
+            .promote(&branch(source), &branch(target), PromotionStrategy::Strict)
+            .unwrap_or_else(|error| panic!("{source} into {target}: {}", error.code()));
+    }
+    assert_branch_value(&mut database, "default", "default", b"spec", b"winner");
+}
+
 #[test]
 fn test_repeated_promotion_incorporates_prior_merge() {
     let mut database = open_cache_database().expect("cache open succeeds");

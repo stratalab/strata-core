@@ -22,9 +22,13 @@ tombstone for each such conflict and reports every overwritten or deleted target
 entry. A promotion that applies nothing writes no commit and leaves the target
 unchanged.
 
-Branches with no shared fork lineage are rejected with
-`invalid_argument.engine.branch_point`; a missing branch with
-`not_found.engine.branch`.
+The two branches must be a direct parent and child — one forked from the
+other — or the target must hold a recorded promotion of the source. Lineage is
+not walked further: promoting a grandchild into its grandparent is rejected
+with `invalid_argument.engine.branch_point`, so promote it into its parent,
+then the parent into the grandparent. A root branch from `branch.create` shares
+no branch point with any branch that exists when it is created. A missing
+branch fails with `not_found.engine.branch`.
 
 Successful mutations return an acknowledgement of the outcome: for a state-changing write, the affected target with the mutation effect and commit facts; for mutations that produce a domain result (such as a branch or a promotion outcome), that result object.
 

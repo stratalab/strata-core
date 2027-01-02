@@ -679,6 +679,11 @@ pub(crate) enum BranchCommand {
         as_of: Option<u64>,
     },
     /// Promote one branch's changes into another.
+    ///
+    /// The two branches must be a direct parent and child: one forked from
+    /// the other. A grandchild does not merge into its grandparent; merge it
+    /// into its parent, then the parent into the grandparent. A branch from
+    /// `branch create` shares no branch point with any branch that exists now.
     Merge {
         /// The branch whose changes are promoted.
         source: String,
@@ -689,6 +694,9 @@ pub(crate) enum BranchCommand {
         strategy: CliMergeStrategy,
     },
     /// Preview promoting one branch into another, reporting conflicts.
+    ///
+    /// The two branches must be a direct parent and child, as for `branch
+    /// merge`.
     Preview {
         /// The branch whose changes would be promoted.
         source: String,
@@ -2487,6 +2495,20 @@ pub(crate) mod tests {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// #3178: `branch merge --help` states the lineage rule, with the route
+    /// for a grandchild.
+    #[test]
+    fn branch_merge_help_states_the_direct_lineage_rule() {
+        let mut cli = super::Cli::command();
+        let merge = cli
+            .find_subcommand_mut("branch")
+            .and_then(|branch| branch.find_subcommand_mut("merge"))
+            .expect("branch merge exists");
+        let help = merge.render_long_help().to_string();
+        assert!(help.contains("direct parent and child"), "{help}");
+        assert!(help.contains("grandchild"), "{help}");
     }
 
     /// Every flag that takes a position on the logical commit timeline says
