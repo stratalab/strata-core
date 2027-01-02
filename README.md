@@ -34,7 +34,7 @@ Run an experiment on a fork. Let an agent loose on a branch. Read yesterday's st
 ## Highlights
 
 - 🌿 **Branch anything, instantly.** Forks are copy-on-write and constant-time regardless of database size, and isolate *all* data models at once. Compare two branches, then promote one into another with a single atomic merge.
-- ⏳ **Time travel is built in.** Every write gets a version and timestamp. Read any key, document, event range, vector search, or graph *as of* any past moment with `--as-of`.
+- ⏳ **Time travel is built in.** Every write gets a version and timestamp. Read any key, document, event log, vector search, or graph *as of* any past moment with `--as-of`.
 - 🧩 **Five data models, one engine.** KV, JSON documents, append-only events, vector search, and property graphs share one storage substrate, one branch model, one history.
 - 📦 **Embedded, like SQLite.** A single binary and a single data directory. Use it as a Rust library, a CLI, or an MCP server. It also runs in the browser via WebAssembly — in volatile cache mode, the same as `--cache`: nothing is persisted (#3151).
 - 🤖 **Agent-native.** `strata mcp serve` exposes the database to Claude, Cursor, or any MCP client. Every command emits clean JSON with `--json`. Events are hash-chained for tamper-evident audit trails.
@@ -42,7 +42,7 @@ Run an experiment on a fork. Let an agent loose on a branch. Read yesterday's st
 
 ## The five data models
 
-Point any command at a database path (or `--cache` for ephemeral in-memory). Every command accepts `--branch` and `--space`, and reads accept `--as-of`.
+Point any command at a database path (or `--cache` for ephemeral in-memory). Every command accepts `--branch` and `--space`. Point-in-time reads (`kv get`, `json get`, `event list`, `vector query`, the graph reads, and their list forms) accept `--as-of`; `event range` and the `history` commands read the latest state.
 
 **Key-value** — working memory with full version history:
 
@@ -52,7 +52,7 @@ strata ./mydb kv history user:ada
 strata ./mydb kv list --prefix user:
 ```
 
-**JSON documents** — path-level reads and writes, secondary indexes:
+**JSON documents** — path-level reads and writes:
 
 ```bash
 strata ./mydb json set config '$.model' '"claude"'
