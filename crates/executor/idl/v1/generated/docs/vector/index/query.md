@@ -77,7 +77,7 @@ diagnostics
 | `as_of` | `integer` | no | Read as of a position on the logical commit timeline — the `timestamp` from `history` output, not the `version`, and never a calendar date. To read as of a real time, use `as_of_time` instead. |
 | `as_of_time` | `integer` | no | Read as of a real time: a wall-clock instant in microseconds since the Unix epoch (UTC), as reported by `committed_at` on a write ack or on any `history` row. Resolves to the commit at or before that instant, and fails rather than guessing if the instant falls outside the branch's recorded history. Mutually exclusive with `as_of`. |
 | `collection` | `string` | yes | Collection name. |
-| `filter` | `VectorMetadataFilter` | no | Optional metadata filter. |
+| `filter` | `VectorMetadataFilter` | no | Optional metadata filter: every condition must hold, e.g. `{"conditions":[{"field":"lang","op":"eq","value":"en"}]}`. |
 | `k` | `integer` | yes | Maximum number of matches. |
 | `query` | `number[]` | yes | Query embedding. Accepted at wire (f64) precision and narrowed to the searched f32; a value that underflows or overflows f32 is rejected. |
 

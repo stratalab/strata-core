@@ -1415,7 +1415,8 @@ pub enum Command {
         space: Option<String>,
         /// Collection name.
         collection: String,
-        /// Metadata filter.
+        /// Metadata filter: every condition must hold, e.g.
+        /// `{"conditions":[{"field":"tag","op":"eq","value":"drop"}]}`.
         filter: VectorMetadataFilter,
     },
     /// Deletes all visible vectors in one collection.
@@ -1468,7 +1469,8 @@ pub enum Command {
         text: Option<String>,
         /// Maximum number of matches.
         k: u64,
-        /// Optional metadata filter.
+        /// Optional metadata filter: every condition must hold, e.g.
+        /// `{"conditions":[{"field":"lang","op":"eq","value":"en"}]}`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<VectorMetadataFilter>,
         /// Read as of a position on the logical commit timeline — the
@@ -1500,7 +1502,8 @@ pub enum Command {
         query: Vec<f64>,
         /// Maximum number of matches.
         k: u64,
-        /// Optional metadata filter.
+        /// Optional metadata filter: every condition must hold, e.g.
+        /// `{"conditions":[{"field":"lang","op":"eq","value":"en"}]}`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<VectorMetadataFilter>,
         /// Read as of a position on the logical commit timeline — the

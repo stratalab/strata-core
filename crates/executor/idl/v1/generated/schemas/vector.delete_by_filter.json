@@ -174,8 +174,24 @@
       "type": "object"
     },
     "VectorScalar": {
-      "description": "Scalar value used by vector metadata filters.",
+      "description": "Scalar value used by vector metadata filters: a plain JSON scalar, or the tagged form `{\"type\": \"string\", \"value\": \"en\"}`.",
       "oneOf": [
+        {
+          "description": "String scalar.",
+          "type": "string"
+        },
+        {
+          "description": "Numeric scalar.",
+          "type": "number"
+        },
+        {
+          "description": "Boolean scalar.",
+          "type": "boolean"
+        },
+        {
+          "description": "JSON null.",
+          "type": "null"
+        },
         {
           "description": "JSON null.",
           "properties": {
@@ -264,7 +280,7 @@
       },
       "filter": {
         "$ref": "#/$defs/VectorMetadataFilter",
-        "description": "Metadata filter."
+        "description": "Metadata filter: every condition must hold, e.g.\n`{\"conditions\":[{\"field\":\"tag\",\"op\":\"eq\",\"value\":\"drop\"}]}`."
       },
       "space": {
         "description": "Target product space. Defaults to `\"default\"`.",

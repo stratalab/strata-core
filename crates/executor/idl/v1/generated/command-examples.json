@@ -1998,7 +1998,7 @@
         "reproducible": true
       },
       {
-        "in": "strata vector delete-by-filter docs --filter '{\"conditions\":[{\"field\":\"tag\",\"op\":\"eq\",\"value\":{\"type\":\"string\",\"value\":\"drop\"}}]}'",
+        "in": "strata vector delete-by-filter docs --filter '{\"conditions\":[{\"field\":\"tag\",\"op\":\"eq\",\"value\":\"drop\"}]}'",
         "out": "deleted 1 vector from docs",
         "reproducible": true
       },
