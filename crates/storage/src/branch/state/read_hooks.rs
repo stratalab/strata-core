@@ -5,8 +5,8 @@ use crate::branch::config::BranchRuntimeConfig;
 use crate::branch::error::{BranchRuntimeError, BranchRuntimeResult};
 use crate::branch::facts::{BranchSourceLayout, BranchStateFacts, InheritedLayerStatus};
 use crate::branch::read::{
-    inherited_table_count, source_layout_from_sources, try_for_each_reader_row,
-    BranchInheritedLayer, BranchOwnedTable, BranchReadView, BranchTimestampCoverage,
+    inherited_table_count, source_layout_from_sources, BranchInheritedLayer, BranchOwnedTable,
+    BranchReadView, BranchTimestampCoverage,
 };
 use crate::observability::perf_trace;
 use crate::table::{FrozenTable, MutableTable};
@@ -187,79 +187,6 @@ impl BranchLocalState {
         self.max_commit_version
     }
 
-    /// Map a wall-clock timestamp to the highest commit version whose row was
-    /// stamped at or before `timestamp`. Walks active, frozen, owned, and
-    /// inherited rows (inherited rows are bounded by their layer's fork
-    /// version). Returns `None` when no row qualifies.
-    ///
-    /// Tiebreaker: among rows with identical timestamps, the largest commit
-    /// version wins - consistent with the rest of the storage timeline
-    /// rule.
-    pub(crate) fn resolve_timestamp_to_commit_version(
-        &self,
-        timestamp: Timestamp,
-    ) -> BranchRuntimeResult<Option<CommitVersion>> {
-        perf_trace::record_branch_timestamp_rows(source_row_counts(
-            &self.active,
-            &self.frozen,
-            self.owned_levels(),
-            &self.inherited_layers,
-            |_| true,
-        ));
-        let mut best: Option<CommitVersion> = None;
-        let mut consider = |version: CommitVersion| {
-            best = match best {
-                Some(current) if current.as_u64() >= version.as_u64() => Some(current),
-                _ => Some(version),
-            };
-        };
-        for row in self.active.iter() {
-            if row.row().commit_timestamp() <= timestamp {
-                consider(row.row().commit_version());
-            }
-        }
-        for table in &self.frozen {
-            for row in table.iter() {
-                if row.row().commit_timestamp() <= timestamp {
-                    consider(row.row().commit_version());
-                }
-            }
-        }
-        for table in self.owned_levels().iter().flatten() {
-            let version = owned_timestamp_commit_version(table, timestamp)?;
-            #[cfg(debug_assertions)]
-            {
-                let scan = owned_timestamp_commit_version_by_scan(table, timestamp)?;
-                debug_assert_eq!(
-                    version, scan,
-                    "owned timestamp resolution diverged from a full row scan",
-                );
-            }
-            if let Some(version) = version {
-                consider(version);
-            }
-        }
-        for layer in &self.inherited_layers {
-            let fork_version = layer.fork_version();
-            for table in layer.owned_levels().iter().flatten() {
-                let version = inherited_timestamp_commit_version(table, timestamp, fork_version)?;
-                #[cfg(debug_assertions)]
-                {
-                    let scan =
-                        inherited_timestamp_commit_version_by_scan(table, timestamp, fork_version)?;
-                    debug_assert_eq!(
-                        version, scan,
-                        "inherited timestamp resolution diverged from a full row scan",
-                    );
-                }
-                if let Some(version) = version {
-                    consider(version);
-                }
-            }
-        }
-        Ok(best)
-    }
-
     pub(crate) const fn timestamp_min(&self) -> Option<Timestamp> {
         self.timestamp_min
     }
@@ -378,116 +305,10 @@ impl BranchLocalState {
     }
 }
 
-/// BS4.4c: the max commit version among an owned table's rows stamped at or before `timestamp`. The
-/// table's timestamp extras skip the row scan when the whole table is on one side of the query; only a
-/// table straddling the query timestamp is scanned (`by_scan`; BS4.4d cursor-izes that fallback).
-fn owned_timestamp_commit_version(
-    table: &BranchOwnedTable,
-    timestamp: Timestamp,
-) -> BranchRuntimeResult<Option<CommitVersion>> {
-    let extras = table.extras();
-    if extras.timestamp_max().is_some_and(|max| max <= timestamp) {
-        Ok(Some(table.facts().commit_range().max()))
-    } else if extras.timestamp_min().is_some_and(|min| min > timestamp) {
-        Ok(None)
-    } else {
-        owned_timestamp_commit_version_by_scan(table, timestamp)
-    }
-}
-
-fn owned_timestamp_commit_version_by_scan(
-    table: &BranchOwnedTable,
-    timestamp: Timestamp,
-) -> BranchRuntimeResult<Option<CommitVersion>> {
-    let mut best: Option<CommitVersion> = None;
-    try_for_each_reader_row(table.reader(), |row| {
-        if row.row().commit_timestamp() <= timestamp {
-            let version = row.row().commit_version();
-            best = Some(best.map_or(version, |current| current.max(version)));
-        }
-        Ok(())
-    })?;
-    Ok(best)
-}
-
-/// BS4.4c: like [`owned_timestamp_commit_version`] but for an inherited table, excluding rows past the
-/// layer's fork. A validly-constructed layer has no rows past the fork, so the fork check is a no-op and
-/// the owned fast path applies; the fork-straddle branch is reachable only via unchecked test construction.
-fn inherited_timestamp_commit_version(
-    table: &BranchOwnedTable,
-    timestamp: Timestamp,
-    fork_version: CommitVersion,
-) -> BranchRuntimeResult<Option<CommitVersion>> {
-    if table.facts().commit_range().max().as_u64() <= fork_version.as_u64() {
-        owned_timestamp_commit_version(table, timestamp)
-    } else {
-        inherited_timestamp_commit_version_by_scan(table, timestamp, fork_version)
-    }
-}
-
-fn inherited_timestamp_commit_version_by_scan(
-    table: &BranchOwnedTable,
-    timestamp: Timestamp,
-    fork_version: CommitVersion,
-) -> BranchRuntimeResult<Option<CommitVersion>> {
-    let mut best: Option<CommitVersion> = None;
-    try_for_each_reader_row(table.reader(), |row| {
-        if row.row().commit_timestamp() <= timestamp
-            && row.row().commit_version().as_u64() <= fork_version.as_u64()
-        {
-            let version = row.row().commit_version();
-            best = Some(best.map_or(version, |current| current.max(version)));
-        }
-        Ok(())
-    })?;
-    Ok(best)
-}
-
 fn read_view_source_handle_count(state: &BranchLocalState) -> usize {
     1usize
         .saturating_add(state.frozen.len())
         .saturating_add(state.owned_table_count())
         .saturating_add(state.inherited_layers.len())
         .saturating_add(inherited_table_count(&state.inherited_layers))
-}
-
-fn source_row_counts(
-    active: &MutableTable,
-    frozen: &[FrozenTable],
-    owned_levels: &[Vec<BranchOwnedTable>],
-    inherited_layers: &[BranchInheritedLayer],
-    include_inherited_layer: impl Fn(&BranchInheritedLayer) -> bool,
-) -> perf_trace::BranchSourceRowCounts {
-    let mut counts = perf_trace::BranchSourceRowCounts {
-        active: active.len(),
-        frozen: frozen.iter().map(FrozenTable::len).sum(),
-        ..Default::default()
-    };
-    for (level_index, tables) in owned_levels.iter().enumerate() {
-        for table in tables {
-            if level_index == 0 {
-                counts.owned_l0 = counts.owned_l0.saturating_add(table.row_count_usize());
-            } else {
-                counts.owned_nonzero = counts.owned_nonzero.saturating_add(table.row_count_usize());
-            }
-        }
-    }
-    for layer in inherited_layers {
-        if !include_inherited_layer(layer) {
-            continue;
-        }
-        for (level_index, tables) in layer.owned_levels().iter().enumerate() {
-            for table in tables {
-                if level_index == 0 {
-                    counts.inherited_l0 =
-                        counts.inherited_l0.saturating_add(table.row_count_usize());
-                } else {
-                    counts.inherited_nonzero = counts
-                        .inherited_nonzero
-                        .saturating_add(table.row_count_usize());
-                }
-            }
-        }
-    }
-    counts
 }

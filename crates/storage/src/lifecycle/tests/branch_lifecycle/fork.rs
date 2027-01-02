@@ -1,13 +1,13 @@
 use super::*;
 
 #[test]
-fn fork_current_missing_source_rejects_before_destination_mutation() {
+fn fork_at_head_missing_source_rejects_before_destination_mutation() {
     let source = branch_id(26);
     let child = branch_id(27);
     let mut catalog = LifecycleBranchCatalog::new(BranchRuntimeConfig::default()).expect("catalog");
 
     assert_eq!(
-        catalog.fork_current(source, child, generation(1), None),
+        catalog.fork_at_head(source, child, generation(1), None),
         Err(LifecycleError::BranchNotFound { branch_id: source })
     );
     assert_eq!(
@@ -17,7 +17,7 @@ fn fork_current_missing_source_rejects_before_destination_mutation() {
 }
 
 #[test]
-fn fork_current_existing_destination_rejects() {
+fn fork_at_head_existing_destination_rejects() {
     let source = branch_id(28);
     let child = branch_id(29);
     let mut catalog = catalog_with_branch(source, generation(1));
@@ -26,7 +26,7 @@ fn fork_current_existing_destination_rejects() {
         .expect("create child");
 
     assert_eq!(
-        catalog.fork_current(source, child, generation(1), None),
+        catalog.fork_at_head(source, child, generation(1), None),
         Err(LifecycleError::BranchAlreadyExists { branch_id: child })
     );
 }
@@ -38,7 +38,7 @@ fn fork_current_existing_destination_rejects() {
 // destination's rows are preserved when fork rejects — proving the rejection
 // is non-destructive.
 #[test]
-fn fork_current_existing_destination_with_rows_rejects_without_overwrite() {
+fn fork_at_head_existing_destination_with_rows_rejects_without_overwrite() {
     let source = branch_id(64);
     let child = branch_id(65);
     let child_key = physical_key(child, b"nonempty-destination");
@@ -53,7 +53,7 @@ fn fork_current_existing_destination_with_rows_rejects_without_overwrite() {
         .expect("append");
 
     assert_eq!(
-        catalog.fork_current(source, child, generation(1), None),
+        catalog.fork_at_head(source, child, generation(1), None),
         Err(LifecycleError::BranchAlreadyExists { branch_id: child })
     );
     assert_eq!(
@@ -70,7 +70,7 @@ fn fork_current_existing_destination_with_rows_rejects_without_overwrite() {
 }
 
 #[test]
-fn fork_current_inherits_owned_tables_without_copying_objects() {
+fn fork_at_head_inherits_owned_tables_without_copying_objects() {
     let source = branch_id(6);
     let child = branch_id(7);
     let mut catalog = catalog_with_branch(source, generation(1));
@@ -84,7 +84,7 @@ fn fork_current_inherits_owned_tables_without_copying_objects() {
         .expect("replace source");
 
     let outcome = catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork current");
 
     assert_eq!(outcome.source_branch_id(), source);
@@ -122,7 +122,7 @@ fn fork_current_inherits_owned_tables_without_copying_objects() {
 }
 
 #[test]
-fn fork_current_inherited_rows_are_visible_in_child() {
+fn fork_at_head_inherited_rows_are_visible_in_child() {
     let source = branch_id(81);
     let child = branch_id(82);
     let child_key = physical_key(child, b"inherited-visible");
@@ -139,7 +139,7 @@ fn fork_current_inherited_rows_are_visible_in_child() {
         .expect("replace source");
 
     catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork");
 
     assert_eq!(
@@ -156,7 +156,7 @@ fn fork_current_inherited_rows_are_visible_in_child() {
 }
 
 #[test]
-fn fork_current_records_source_branch_and_fork_version() {
+fn fork_at_head_records_source_branch_and_fork_version() {
     let source = branch_id(83);
     let child = branch_id(84);
     let mut catalog = catalog_with_branch(source, generation(1));
@@ -169,7 +169,7 @@ fn fork_current_records_source_branch_and_fork_version() {
         .expect("replace source");
 
     let outcome = catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork");
 
     assert_eq!(outcome.source_branch_id(), source);
@@ -193,7 +193,7 @@ fn fork_current_records_source_branch_and_fork_version() {
 }
 
 #[test]
-fn fork_current_reachability_facts_include_shared_tables() {
+fn fork_at_head_reachability_facts_include_shared_tables() {
     let source = branch_id(66);
     let child = branch_id(67);
     let mut catalog = catalog_with_branch(source, generation(1));
@@ -205,7 +205,7 @@ fn fork_current_reachability_facts_include_shared_tables() {
         )
         .expect("replace source");
     catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork");
 
     let child_snapshot = catalog
@@ -229,7 +229,7 @@ fn fork_current_reachability_facts_include_shared_tables() {
 }
 
 #[test]
-fn fork_current_works_from_materialized_replacement_tables() {
+fn fork_at_head_works_from_materialized_replacement_tables() {
     let source = branch_id(85);
     let child = branch_id(86);
     let grandchild = branch_id(87);
@@ -246,7 +246,7 @@ fn fork_current_works_from_materialized_replacement_tables() {
         )
         .expect("replace source");
     catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork child");
     catalog
         .branch_state_mut(child, CommitBranchGenerationGuard::exact(generation(1)))
@@ -258,7 +258,7 @@ fn fork_current_works_from_materialized_replacement_tables() {
         .expect("materialize");
 
     let outcome = catalog
-        .fork_current(child, grandchild, generation(1), None)
+        .fork_at_head(child, grandchild, generation(1), None)
         .expect("fork grandchild");
 
     assert_eq!(outcome.source_branch_id(), child);
@@ -277,7 +277,7 @@ fn fork_current_works_from_materialized_replacement_tables() {
 }
 
 #[test]
-fn fork_current_preserves_inherited_chain_order() {
+fn fork_at_head_preserves_inherited_chain_order() {
     let parent = branch_id(88);
     let child = branch_id(89);
     let grandchild = branch_id(90);
@@ -291,10 +291,10 @@ fn fork_current_preserves_inherited_chain_order() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork child");
     catalog
-        .fork_current(child, grandchild, generation(1), None)
+        .fork_at_head(child, grandchild, generation(1), None)
         .expect("fork grandchild");
 
     let snapshot = catalog
@@ -317,7 +317,7 @@ fn fork_current_preserves_inherited_chain_order() {
 }
 
 #[test]
-fn fork_current_source_with_active_rows_is_rejected_explicitly() {
+fn fork_at_head_source_with_active_rows_is_rejected_explicitly() {
     let source = branch_id(8);
     let child = branch_id(9);
     let mut catalog = catalog_with_branch(source, generation(1));
@@ -328,7 +328,7 @@ fn fork_current_source_with_active_rows_is_rejected_explicitly() {
         .expect("append");
 
     assert_eq!(
-        catalog.fork_current(source, child, generation(1), None),
+        catalog.fork_at_head(source, child, generation(1), None),
         Err(LifecycleError::SourceHasUnflushedRows { branch_id: source })
     );
     assert_eq!(
@@ -338,7 +338,7 @@ fn fork_current_source_with_active_rows_is_rejected_explicitly() {
 }
 
 #[test]
-fn fork_current_child_local_row_shadows_inherited_row() {
+fn fork_at_head_child_local_row_shadows_inherited_row() {
     let source = branch_id(30);
     let child = branch_id(31);
     let key = physical_key(child, b"shadow");
@@ -351,7 +351,7 @@ fn fork_current_child_local_row_shadows_inherited_row() {
         )
         .expect("replace source");
     catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork");
     catalog
         .branch_state_mut(child, CommitBranchGenerationGuard::exact(generation(1)))
@@ -373,7 +373,7 @@ fn fork_current_child_local_row_shadows_inherited_row() {
 }
 
 #[test]
-fn fork_current_source_later_write_does_not_change_child_view() {
+fn fork_at_head_source_later_write_does_not_change_child_view() {
     let source = branch_id(32);
     let child = branch_id(33);
     let child_key = physical_key(child, b"stable-child");
@@ -386,7 +386,7 @@ fn fork_current_source_later_write_does_not_change_child_view() {
         )
         .expect("replace source");
     catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork");
     catalog
         .branch_state_mut(source, CommitBranchGenerationGuard::exact(generation(1)))
@@ -584,8 +584,7 @@ fn forked_branch_at_timestamp_before_fork_returns_parent_row() {
         .expect("fork at retained version");
 
     // Give the child the same timestamp coverage as the parent so
-    // `AtTimestamp` reads can resolve without an
-    // InsufficientTimestampHistory error.
+    // `AtTimestamp` reads can resolve.
     catalog
         .branch_state_mut(child, CommitBranchGenerationGuard::exact(generation(1)))
         .expect("child state")
@@ -797,57 +796,6 @@ fn fork_at_history_retained_version_succeeds() {
 }
 
 #[test]
-fn fork_at_history_visible_latest_matches_current_fork() {
-    let source = branch_id(70);
-    let current_child = branch_id(71);
-    let history_child = branch_id(72);
-    let current_key = physical_key(current_child, b"latest-match");
-    let history_key = physical_key(history_child, b"latest-match");
-    let mut catalog = catalog_with_branch(source, generation(1));
-    catalog
-        .replace_active_branch_state(
-            source,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            owned_state(source, &[put_row(source, 7, b"latest-match", b"value")]),
-        )
-        .expect("replace source");
-    catalog
-        .fork_current(source, current_child, generation(1), None)
-        .expect("current fork");
-    catalog
-        .fork_at_retained_version(
-            source,
-            history_child,
-            generation(1),
-            CommitVersion::new(7),
-            CommitVersion::new(1),
-            None,
-        )
-        .expect("history fork");
-
-    let current_value = catalog
-        .capture_read_view(current_child)
-        .expect("current view")
-        .latest(&current_key)
-        .expect("current read")
-        .expect("current row")
-        .row()
-        .value()
-        .to_vec();
-    let history_value = catalog
-        .capture_read_view(history_child)
-        .expect("history view")
-        .latest(&history_key)
-        .expect("history read")
-        .expect("history row")
-        .row()
-        .value()
-        .to_vec();
-
-    assert_eq!(current_value, history_value);
-}
-
-#[test]
 fn fork_at_history_after_visible_version_rejects() {
     let source = branch_id(34);
     let child = branch_id(35);
@@ -966,7 +914,7 @@ fn fork_at_history_from_inherited_source_includes_visible_parent_row() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork child");
 
     catalog
@@ -1072,175 +1020,6 @@ fn fork_at_history_below_retained_floor_rejects() {
 }
 
 #[test]
-fn fork_at_history_missing_timestamp_coverage_rejects() {
-    let source = branch_id(100);
-    let child = branch_id(101);
-    let mut catalog = catalog_with_branch(source, generation(1));
-    // Default state from owned_state has BranchTimestampCoverage::Unknown.
-    catalog
-        .replace_active_branch_state(
-            source,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            owned_state(source, &[put_row(source, 5, b"ts-missing", b"value")]),
-        )
-        .expect("replace source");
-
-    assert_eq!(
-        catalog.fork_at_retained_timestamp(
-            source,
-            child,
-            generation(1),
-            Timestamp::from_micros(500),
-            CommitVersion::new(1),
-            None
-        ),
-        Err(LifecycleError::InsufficientTimestampHistory {
-            branch_id: source,
-            reason: "branch has no retained timestamp coverage",
-        })
-    );
-    assert_eq!(
-        catalog.lookup(child),
-        Err(LifecycleError::BranchNotFound { branch_id: child })
-    );
-}
-
-#[test]
-fn fork_at_history_below_timestamp_coverage_rejects() {
-    let source = branch_id(102);
-    let child = branch_id(103);
-    let mut catalog = catalog_with_branch(source, generation(1));
-    catalog
-        .replace_active_branch_state(
-            source,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            owned_state_with_timestamp_coverage(
-                source,
-                &[put_row(source, 5, b"ts-floor", b"value")],
-                BranchTimestampCoverage::complete_since(Timestamp::from_micros(400)),
-            ),
-        )
-        .expect("replace source");
-
-    assert_eq!(
-        catalog.fork_at_retained_timestamp(
-            source,
-            child,
-            generation(1),
-            Timestamp::from_micros(200),
-            CommitVersion::new(1),
-            None
-        ),
-        Err(LifecycleError::InsufficientTimestampHistory {
-            branch_id: source,
-            reason: "requested timestamp is below retained timestamp coverage",
-        })
-    );
-}
-
-#[test]
-fn fork_at_history_timestamp_lookup_uses_timeline_tiebreaker() {
-    let source = branch_id(104);
-    let child = branch_id(105);
-    let child_key = physical_key(child, b"timeline-tiebreaker");
-    let mut catalog = catalog_with_branch(source, generation(1));
-    // Two commits share commit_timestamp by design (storage allows
-    // colocated timestamps; commit version is the timeline tiebreaker).
-    catalog
-        .replace_active_branch_state(
-            source,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            owned_state_with_timestamp_coverage(
-                source,
-                &[
-                    StorageRow::put(
-                        physical_key(source, b"timeline-tiebreaker"),
-                        CommitVersion::new(3),
-                        Timestamp::from_micros(300),
-                        Timestamp::EPOCH,
-                        b"older".to_vec(),
-                    ),
-                    StorageRow::put(
-                        physical_key(source, b"timeline-tiebreaker"),
-                        CommitVersion::new(5),
-                        Timestamp::from_micros(300),
-                        Timestamp::EPOCH,
-                        b"newer".to_vec(),
-                    ),
-                    // Row past the fork timestamp must not appear.
-                    put_row(source, 9, b"timeline-tiebreaker", b"future"),
-                ],
-                BranchTimestampCoverage::complete(),
-            ),
-        )
-        .expect("replace source");
-
-    let outcome = catalog
-        .fork_at_retained_timestamp(
-            source,
-            child,
-            generation(1),
-            Timestamp::from_micros(300),
-            CommitVersion::new(1),
-            None,
-        )
-        .expect("fork at timestamp");
-
-    // Resolved fork version is the highest commit at or before the timestamp.
-    assert_eq!(outcome.fork_version(), CommitVersion::new(5));
-    assert_eq!(
-        catalog
-            .capture_read_view(child)
-            .expect("child view")
-            .latest(&child_key)
-            .expect("read")
-            .expect("row")
-            .row()
-            .value(),
-        b"newer"
-    );
-}
-
-#[test]
-fn fork_at_history_no_rows_at_or_before_timestamp_rejects() {
-    let source = branch_id(106);
-    let child = branch_id(107);
-    let mut catalog = catalog_with_branch(source, generation(1));
-    catalog
-        .replace_active_branch_state(
-            source,
-            CommitBranchGenerationGuard::exact(generation(1)),
-            owned_state_with_timestamp_coverage(
-                source,
-                &[StorageRow::put(
-                    physical_key(source, b"future"),
-                    CommitVersion::new(5),
-                    Timestamp::from_micros(1_000),
-                    Timestamp::EPOCH,
-                    b"value".to_vec(),
-                )],
-                BranchTimestampCoverage::complete(),
-            ),
-        )
-        .expect("replace source");
-
-    assert_eq!(
-        catalog.fork_at_retained_timestamp(
-            source,
-            child,
-            generation(1),
-            Timestamp::from_micros(500),
-            CommitVersion::new(1),
-            None
-        ),
-        Err(LifecycleError::InsufficientTimestampHistory {
-            branch_id: source,
-            reason: "branch has no rows at or before requested timestamp",
-        })
-    );
-}
-
-#[test]
 fn pinned_view_survives_source_branch_delete_after_fork() {
     let parent = branch_id(108);
     let child = branch_id(109);
@@ -1257,7 +1036,7 @@ fn pinned_view_survives_source_branch_delete_after_fork() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork child");
     let view = catalog.capture_read_view(child).expect("child view");
     // Delete the source (parent) branch — child's pinned view must keep
@@ -1363,10 +1142,10 @@ fn test_recovery_checks_each_fork_child_against_its_parent() {
         )
         .expect("replace source");
     catalog
-        .fork_current(source, child, generation(1), None)
+        .fork_at_head(source, child, generation(1), None)
         .expect("fork child");
     catalog
-        .fork_current(child, grandchild, generation(1), None)
+        .fork_at_head(child, grandchild, generation(1), None)
         .expect("fork grandchild");
 
     // Checkpoint groups completed the source and the child before the pass.
@@ -1424,10 +1203,10 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
     retained_index(&catalog, lost)
         .seed_from_scan(&[retained_entry(5)], TimelineProvenance::OwnRows);
     catalog
-        .fork_current(lost, orphan, generation(1), None)
+        .fork_at_head(lost, orphan, generation(1), None)
         .expect("fork orphan");
     catalog
-        .fork_current(orphan, orphan_child, generation(1), None)
+        .fork_at_head(orphan, orphan_child, generation(1), None)
         .expect("fork orphan child");
     // A fork of a fork, its layers then materialized: no inherited layers.
     catalog
@@ -1466,7 +1245,7 @@ fn test_recovery_completes_the_children_of_a_deleted_parent_from_their_rows() {
     retained_index(&catalog, orphan_child).reset_for_test();
     create_with_row(&mut catalog, rows_root, 7);
     catalog
-        .fork_current(rows_root, rows_child, generation(1), None)
+        .fork_at_head(rows_root, rows_child, generation(1), None)
         .expect("fork rows child");
 
     crate::lifecycle::durable::complete_branch_timelines_after_replay(&catalog)
@@ -1516,7 +1295,7 @@ fn test_recovery_completes_a_copy_on_write_child_of_an_unverified_parent_from_it
     retained_index(&catalog, root)
         .seed_from_scan(&[retained_entry(7)], TimelineProvenance::OwnRows);
     catalog
-        .fork_current(root, lost, generation(1), None)
+        .fork_at_head(root, lost, generation(1), None)
         .expect("fork lost");
     // A fork of a fork, its layers then materialized: no inherited layers.
     catalog
@@ -1589,13 +1368,13 @@ fn test_recovery_completes_the_children_of_an_unproven_parent_from_their_rows() 
     let mut catalog = catalog_with_branch(branch_id(96), generation(1));
     create_with_row(&mut catalog, contradicted, 4);
     catalog
-        .fork_current(contradicted, middle, generation(1), None)
+        .fork_at_head(contradicted, middle, generation(1), None)
         .expect("fork middle");
     catalog
-        .fork_current(middle, leaf, generation(1), None)
+        .fork_at_head(middle, leaf, generation(1), None)
         .expect("fork leaf");
     catalog
-        .fork_current(contradicted, unseeded, generation(1), None)
+        .fork_at_head(contradicted, unseeded, generation(1), None)
         .expect("fork unseeded");
     // A fork of a fork, its layers then materialized: no inherited layers.
     catalog
@@ -1685,10 +1464,10 @@ fn test_recovery_seeds_a_child_from_a_pruned_parent_its_group_still_proves() {
         )
         .expect("replace root");
     catalog
-        .fork_current(root, middle, generation(1), None)
+        .fork_at_head(root, middle, generation(1), None)
         .expect("fork middle");
     catalog
-        .fork_current(middle, grandchild, generation(1), None)
+        .fork_at_head(middle, grandchild, generation(1), None)
         .expect("fork grandchild");
     // The middle pruned after the grandchild forked.
     catalog
@@ -1743,7 +1522,7 @@ fn test_recovery_checks_a_fork_child_only_against_its_source_generation() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, child, generation(1), Some(CommitVersion::new(4)))
+        .fork_at_head(parent, child, generation(1), Some(CommitVersion::new(4)))
         .expect("fork child");
     catalog
         .delete_branch(
@@ -1769,7 +1548,7 @@ fn test_recovery_checks_a_fork_child_only_against_its_source_generation() {
         )
         .expect("replace re-created parent");
     catalog
-        .fork_current(parent, sibling, generation(1), Some(CommitVersion::new(8)))
+        .fork_at_head(parent, sibling, generation(1), Some(CommitVersion::new(8)))
         .expect("fork sibling");
     retained_index(&catalog, child).seed_from_scan(
         &[retained_entry(3), retained_entry(6)],
@@ -1930,7 +1709,7 @@ fn test_a_fork_of_a_fork_references_its_sources_chain() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, middle, generation(1), None)
+        .fork_at_head(parent, middle, generation(1), None)
         .expect("fork middle");
     install_owned_rows(&mut catalog, middle, &[put_row(middle, 6, b"k", b"middle")]);
 
@@ -2008,7 +1787,7 @@ fn test_a_fork_below_the_sources_fork_point_caps_the_inherited_layer() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, middle, generation(1), None)
+        .fork_at_head(parent, middle, generation(1), None)
         .expect("fork middle at 5");
     catalog
         .fork_at_retained_version(
@@ -2055,7 +1834,7 @@ fn test_a_name_recreated_as_a_fork_of_its_descendant_references_the_chain() {
         )
         .expect("replace name");
     catalog
-        .fork_current(name, descendant, generation(1), None)
+        .fork_at_head(name, descendant, generation(1), None)
         .expect("fork descendant");
     install_owned_rows(
         &mut catalog,

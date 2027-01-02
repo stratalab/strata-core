@@ -834,3 +834,131 @@ fn test_a_fork_that_materializes_its_source_queues_the_reclaim() {
     );
     assert!(drain_retention(&mut runtime), "the fork queued the mark");
 }
+
+/// #3913: the durable table-rewrite picker ranks a queued materialization
+/// (an inherited layer has no pressure score) below a scored compaction. The
+/// materialization is queued first, so only the ranking runs the compaction
+/// first. The cache runtime's twin is in the compaction tests.
+#[test]
+fn test_a_durable_queued_materialization_runs_after_a_scored_compaction() {
+    let backend = backend();
+    let source = branch_id(0xd0);
+    let child = branch_id(0xd1);
+    let mut runtime = open_runtime(source, backend);
+    commit(&mut runtime, source, b"root-row");
+    let version = runtime.visible_version();
+    fork(&mut runtime, source, child, 1, version).expect("fork");
+    for (index, key) in [b"child-0", b"child-1", b"child-2", b"child-3"]
+        .into_iter()
+        .enumerate()
+    {
+        commit(&mut runtime, child, key);
+        flush(&mut runtime, child, &format!("child-l0-{index}"));
+    }
+    assert_eq!(inherited_layers(&runtime, child), 1);
+    assert_eq!(
+        runtime.maintenance_status().pending_tasks(),
+        0,
+        "nothing is queued before the two tasks under test"
+    );
+
+    let materialization = runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::materialization_layer(child, 0))
+        .expect("enqueue materialization");
+    let compaction = runtime
+        .enqueue_maintenance(MaintenanceTaskRequest::compaction(child, 0))
+        .expect("enqueue compaction");
+
+    let first = runtime
+        .run_next_table_rewrite_maintenance()
+        .expect("run table rewrite")
+        .expect("rewrite outcome");
+    assert_eq!(first.task_id(), Some(compaction.task_id()));
+    assert_eq!(first.task_kind(), MaintenanceTaskKind::Compaction);
+    assert_eq!(first.status(), MaintenanceOutcomeStatus::Completed);
+    assert_eq!(inherited_layers(&runtime, child), 1);
+
+    let second = runtime
+        .run_next_table_rewrite_maintenance()
+        .expect("run table rewrite")
+        .expect("rewrite outcome");
+    assert_eq!(second.task_id(), Some(materialization.task_id()));
+    assert_eq!(second.task_kind(), MaintenanceTaskKind::Materialization);
+    assert_eq!(second.status(), MaintenanceOutcomeStatus::Completed);
+    assert_eq!(inherited_layers(&runtime, child), 0);
+    assert!(reads(&runtime, child, b"root-row"));
+}
+
+/// After a durable compaction completes, the runtime re-scores every branch
+/// and queues the highest-scored rewrite still owed. Both branches owe an L0
+/// compaction; scheduling queues one, and only the completed compaction's
+/// resubmit queues the other.
+#[test]
+fn test_a_durable_compaction_resubmits_the_rewrite_another_branch_still_owes() {
+    let backend = backend();
+    let source = branch_id(0xd2);
+    let child = branch_id(0xd3);
+    let mut runtime = open_runtime(source, backend);
+    for (index, key) in [b"source-0", b"source-1", b"source-2", b"source-3"]
+        .into_iter()
+        .enumerate()
+    {
+        commit(&mut runtime, source, key);
+        flush(&mut runtime, source, &format!("source-l0-{index}"));
+    }
+    let version = runtime.visible_version();
+    fork(&mut runtime, source, child, 1, version).expect("fork");
+    for (index, key) in [b"child-0", b"child-1", b"child-2", b"child-3"]
+        .into_iter()
+        .enumerate()
+    {
+        commit(&mut runtime, child, key);
+        flush(&mut runtime, child, &format!("child-l0-{index}"));
+    }
+    let level_zero = |runtime: &Runtime, branch: BranchId| {
+        runtime
+            .branch_catalog()
+            .branch_state(branch)
+            .expect("branch state")
+            .owned_levels()[0]
+            .len()
+    };
+    assert_eq!(level_zero(&runtime, source), 4);
+    assert_eq!(level_zero(&runtime, child), 4);
+    assert_eq!(
+        runtime.pending_maintenance_kinds_for_test(),
+        vec![MaintenanceTaskKind::Compaction],
+        "scheduling queued one branch's compaction"
+    );
+
+    let first = runtime
+        .run_next_table_rewrite_maintenance()
+        .expect("run table rewrite")
+        .expect("rewrite outcome");
+    assert_eq!(first.task_kind(), MaintenanceTaskKind::Compaction);
+    assert_eq!(first.status(), MaintenanceOutcomeStatus::Completed);
+    assert_eq!(
+        level_zero(&runtime, source) + level_zero(&runtime, child),
+        4,
+        "one branch's L0 was compacted"
+    );
+    // It also queued the table-GC mark (retention), which is not under test.
+    assert_eq!(
+        runtime
+            .pending_maintenance_kinds_for_test()
+            .into_iter()
+            .filter(|kind| *kind == MaintenanceTaskKind::Compaction)
+            .count(),
+        1,
+        "the completed compaction queued the other branch's"
+    );
+
+    let second = runtime
+        .run_next_table_rewrite_maintenance()
+        .expect("run table rewrite")
+        .expect("the resubmitted compaction");
+    assert_eq!(second.task_kind(), MaintenanceTaskKind::Compaction);
+    assert_eq!(second.status(), MaintenanceOutcomeStatus::Completed);
+    assert_eq!(level_zero(&runtime, source), 0);
+    assert_eq!(level_zero(&runtime, child), 0);
+}

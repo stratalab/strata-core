@@ -29,9 +29,8 @@ use crate::lifecycle::compaction::{
     record_lifecycle_table_rewrite_post_operation_score_with_budget,
     rewrite_output_raced_sweep_outcome, stale_compaction_maintenance_outcome,
     table_rewrite_outcome_allows_chain_resubmit, table_rewrite_outcome_was_flush_preempted,
-    table_rewrite_score_key_for_branch_with_budget, table_rewrite_score_key_for_task_with_budget,
+    table_rewrite_score_key_for_branch_with_budget,
     table_rewrite_task_request_for_branch_with_budget, LifecycleCompactionScoreKey,
-    LifecycleTableRewriteScoreKey,
 };
 use crate::lifecycle::flush::{
     flush_branch_drain_with, flush_drain_maintenance_outcome_for_scope,
@@ -3521,25 +3520,15 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
             // does not rely on this — a conflicting compaction that slips through is rejected
             // at publish by candidate revalidation; this only avoids wasted build work.
             .filter(|task| !self.maintenance.rewrite_conflicts_with_active(*task))
+            // #3913: only a compaction scores. Storage pressure never asks
+            // for a materialization (inherited chains stay lazy), so a queued
+            // one, asked for explicitly, ranks below every scored compaction.
             .max_by_key(|task| {
                 (
-                    self.table_rewrite_task_score_key(*task),
+                    self.compaction_task_score_key(*task),
                     std::cmp::Reverse(task.sequence()),
                 )
             })
-    }
-
-    fn table_rewrite_task_score_key(
-        &self,
-        task: MaintenanceTask,
-    ) -> Option<LifecycleTableRewriteScoreKey> {
-        let branch_id = branch_id_from_table_rewrite_task(task).ok()?;
-        let branch = self.branch_catalog.branch_state(branch_id).ok()?;
-        table_rewrite_score_key_for_task_with_budget(
-            branch,
-            task,
-            Some(self.open_plan.lifecycle_config().storage_budget()),
-        )
     }
 
     fn next_scored_compaction_task(&self) -> Option<MaintenanceTask> {
@@ -3963,20 +3952,14 @@ impl<'a, S> LifecycleDurableLocalRuntime<'a, S> {
         let Some(request) = self.highest_scored_table_rewrite_request() else {
             return;
         };
-        let request_kind = request.kind();
         match self.enqueue_maintenance(request) {
             Ok(enqueue) => {
-                if request_kind == MaintenanceTaskKind::Compaction {
-                    crate::observability::perf_trace::record_lifecycle_compaction_resubmit(
-                        enqueue.was_coalesced(),
-                    );
-                }
+                crate::observability::perf_trace::record_lifecycle_compaction_resubmit(
+                    enqueue.was_coalesced(),
+                );
             }
             Err(_error) => {
-                if request_kind == MaintenanceTaskKind::Compaction {
-                    crate::observability::perf_trace::record_lifecycle_compaction_resubmit_deferred(
-                    );
-                }
+                crate::observability::perf_trace::record_lifecycle_compaction_resubmit_deferred();
             }
         }
     }
@@ -6838,18 +6821,6 @@ const fn branch_id_from_inherited_layer_task(
         MaintenanceTaskScope::InheritedLayer { branch_id, .. } => Ok(branch_id),
         _ => Err(LifecycleError::MaintenanceTaskFailed {
             reason: "materialization task must target an inherited layer",
-        }),
-    }
-}
-
-const fn branch_id_from_table_rewrite_task(
-    task: MaintenanceTask,
-) -> LifecycleResult<strata_core::BranchId> {
-    match task.scope() {
-        MaintenanceTaskScope::TableLevel { branch_id, .. }
-        | MaintenanceTaskScope::InheritedLayer { branch_id, .. } => Ok(branch_id),
-        _ => Err(LifecycleError::MaintenanceTaskFailed {
-            reason: "table rewrite task must target a branch table scope",
         }),
     }
 }

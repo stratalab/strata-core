@@ -103,9 +103,7 @@ fn check_durable_branch_recovery_round_trip(
         runtime
             .execute_durable_commit(durable_batch(extra, b"extra-row", b"extra-value"), guard)
             .map_err(|error| testkit_error(&error))?;
-        // Fork the seeded branch at its visible-history version. The
-        // child inherits the row via timeline lookup, not the
-        // active-set-must-be-empty fork_current path.
+        // Fork the seeded branch at its visible-history version.
         runtime
             .fork_at_retained_version(
                 initial,

@@ -613,7 +613,7 @@ task, only while the source's chain does not fit a child (#3917). What bounds re
 (15; the retired pressure blocked writes from 16 layers on): attach
 (`validate_inherited_attach`) and manifest recovery (`validate_against_config`) refuse a longer
 chain. A product fork whose chain would exceed it materializes its source first (above);
-the lifecycle `fork_current`, which only tests reach, refuses it instead. The limit can only go up: a database holding a chain longer
+the catalog's `fork_at_retained_version`, reached without the runtime's materialization (only tests do), refuses it. The limit can only go up: a database holding a chain longer
 than the limit fails its open, since recovery's refusal propagates. Lazy chains cost space:
 every ancestor's shared tables stay pinned, and the shared-table gate keeps refusing their
 prune until a materialization runs (#3492).
@@ -2291,8 +2291,8 @@ materialized layer). What remains here is the fork's own durable record.
 A layered child's layers are durable only once a manifest records them (#3835). The fork
 publishes the child's manifest before it returns, and a failed publish fails the fork and
 undoes it (`undo_failed_fork`, #3475), so no live child the production fork made holds
-layers that no manifest records. (The test-only lifecycle entry points `fork_current` and
-`fork_at_retained_timestamp` keep the old order until #3918's second PR deletes them.) A fork
+layers that no manifest records, and there is no other fork entry point (#3918 deleted the
+test-only `fork_current` and `fork_at_retained_timestamp`, which published without the undo). A fork
 below every row its source holds makes an empty child, which has nothing a manifest could name
 and publishes none.
 

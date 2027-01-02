@@ -853,7 +853,7 @@ fn cache_background_materialization_deleted_branch_is_cancelled_and_clears_activ
         .expect("enqueue parent flush");
     run_queued_flush(&mut runtime);
     runtime
-        .fork_current(
+        .fork_at_head(
             parent,
             child,
             CommitBranchGeneration::new(1).expect("generation"),
@@ -1107,7 +1107,7 @@ fn cache_foreground_commit_completes_while_background_materialization_build_is_p
         .expect("enqueue parent flush");
     run_queued_flush(&mut runtime);
     runtime
-        .fork_current(
+        .fork_at_head(
             parent,
             child,
             CommitBranchGeneration::new(1).expect("generation"),
@@ -1185,7 +1185,7 @@ fn cache_fork_during_background_compaction_keeps_child_reads_valid_after_publish
     let candidate = expect_cache_background_build(step);
 
     runtime
-        .fork_current(
+        .fork_at_head(
             parent,
             child,
             CommitBranchGeneration::new(1).expect("generation"),
@@ -2766,9 +2766,8 @@ fn cache_read_correctness_without_maintenance_branch_fork_reads() {
     let mut runtime = open_runtime(parent, &backend);
 
     commit_cache_put(&mut runtime, parent, b"shared", 1_000);
-    // fork_current requires the source to hold no active rows and no frozen
-    // tables; flush the parent into an owned L0 table first. The fork itself
-    // runs no maintenance — it inherits the parent's owned tables by reference.
+    // Flush the parent into an owned L0 table first (a fork would flush it
+    // too, #3475). The child inherits the parent's owned tables by reference.
     runtime
         .rotate_active_for_branch_for_maintenance(parent)
         .expect("rotate parent into frozen table");
@@ -2781,7 +2780,7 @@ fn cache_read_correctness_without_maintenance_branch_fork_reads() {
         .expect("flush outcome");
 
     runtime
-        .fork_current(
+        .fork_at_head(
             parent,
             child,
             CommitBranchGeneration::new(1).expect("generation"),
@@ -3472,32 +3471,6 @@ fn cache_delete_branch_requires_quiesce_and_rejects_when_branch_guard_active() {
 }
 
 #[test]
-fn cache_fork_current_requires_quiesce_and_rejects_when_branch_guard_active() {
-    let branch = branch_id(0x62);
-    let other = branch_id(0x63);
-    let backend = MemoryBackend::new();
-    let mut runtime = open_runtime(branch, &backend);
-    let pre_branches = runtime.list_branches(false).len();
-
-    let guard = runtime
-        .guard_set()
-        .try_acquire_branch_guard(branch)
-        .expect("active commit guard");
-
-    let error = runtime
-        .fork_current(
-            branch,
-            other,
-            CommitBranchGeneration::new(1).expect("generation"),
-            None,
-        )
-        .expect_err("fork_current must reject while branch guard is active");
-    assert_cache_quiesce_unavailable(&error);
-    assert_eq!(runtime.list_branches(false).len(), pre_branches);
-    drop(guard);
-}
-
-#[test]
 fn cache_fork_at_retained_version_requires_quiesce_and_rejects_when_branch_guard_active() {
     let branch = branch_id(0x64);
     let other = branch_id(0x65);
@@ -3532,46 +3505,6 @@ fn cache_fork_at_retained_version_requires_quiesce_and_rejects_when_branch_guard
             None,
         )
         .expect_err("fork_at_retained_version must reject while branch guard is active");
-    assert_cache_quiesce_unavailable(&error);
-    assert_eq!(runtime.list_branches(false).len(), pre_branches);
-    drop(guard);
-}
-
-#[test]
-fn cache_fork_at_retained_timestamp_requires_quiesce_and_rejects_when_branch_guard_active() {
-    let branch = branch_id(0x66);
-    let other = branch_id(0x67);
-    let backend = MemoryBackend::new();
-    let mut runtime = open_runtime(branch, &backend);
-    // Seed a commit so the fork target timestamp exists in retained history.
-    runtime
-        .execute_cache_commit(
-            put_batch(
-                branch,
-                physical_key(branch, b"fork-seed-ts"),
-                b"value".to_vec(),
-                Timestamp::from_micros(2_000),
-            ),
-            CommitBranchGenerationGuard::exact(CommitBranchGeneration::new(1).expect("generation")),
-        )
-        .expect("seed cache commit");
-    let pre_branches = runtime.list_branches(false).len();
-
-    let guard = runtime
-        .guard_set()
-        .try_acquire_branch_guard(branch)
-        .expect("active commit guard");
-
-    let error = runtime
-        .fork_at_retained_timestamp(
-            branch,
-            other,
-            CommitBranchGeneration::new(1).expect("generation"),
-            Timestamp::from_micros(2_000),
-            CommitVersion::ZERO,
-            None,
-        )
-        .expect_err("fork_at_retained_timestamp must reject while branch guard is active");
     assert_cache_quiesce_unavailable(&error);
     assert_eq!(runtime.list_branches(false).len(), pre_branches);
     drop(guard);
@@ -3738,7 +3671,7 @@ fn cache_background_materialization_of_a_dead_generation_is_cancelled_at_start()
         run_queued_flush(&mut runtime);
         let one = CommitBranchGeneration::new(1).expect("generation");
         runtime
-            .fork_current(parent, child, one, None)
+            .fork_at_head(parent, child, one, None)
             .expect("fork child from flushed parent");
         runtime
             .enqueue_maintenance(MaintenanceTaskRequest::materialization(child))

@@ -481,12 +481,6 @@ pub struct StoragePerfSnapshot {
     history_inherited_l0_rows_visited: u64,
     history_inherited_nonzero_rows_visited: u64,
     history_candidates_materialized: u64,
-    timestamp_active_rows_scanned: u64,
-    timestamp_frozen_rows_scanned: u64,
-    timestamp_owned_l0_rows_scanned: u64,
-    timestamp_owned_nonzero_rows_scanned: u64,
-    timestamp_inherited_l0_rows_scanned: u64,
-    timestamp_inherited_nonzero_rows_scanned: u64,
     branch_facts_active_rows_observed: u64,
     branch_facts_frozen_rows_observed: u64,
     branch_facts_owned_l0_rows_observed: u64,
@@ -2408,36 +2402,6 @@ impl StoragePerfSnapshot {
         self.history_candidates_materialized
     }
 
-    /// Active rows scanned while resolving timestamps to commit versions.
-    pub const fn timestamp_active_rows_scanned(self) -> u64 {
-        self.timestamp_active_rows_scanned
-    }
-
-    /// Frozen rows scanned while resolving timestamps to commit versions.
-    pub const fn timestamp_frozen_rows_scanned(self) -> u64 {
-        self.timestamp_frozen_rows_scanned
-    }
-
-    /// Owned L0 rows scanned while resolving timestamps to commit versions.
-    pub const fn timestamp_owned_l0_rows_scanned(self) -> u64 {
-        self.timestamp_owned_l0_rows_scanned
-    }
-
-    /// Owned nonzero rows scanned while resolving timestamps to commit versions.
-    pub const fn timestamp_owned_nonzero_rows_scanned(self) -> u64 {
-        self.timestamp_owned_nonzero_rows_scanned
-    }
-
-    /// Inherited L0 rows scanned while resolving timestamps to commit versions.
-    pub const fn timestamp_inherited_l0_rows_scanned(self) -> u64 {
-        self.timestamp_inherited_l0_rows_scanned
-    }
-
-    /// Inherited nonzero rows scanned while resolving timestamps to commit versions.
-    pub const fn timestamp_inherited_nonzero_rows_scanned(self) -> u64 {
-        self.timestamp_inherited_nonzero_rows_scanned
-    }
-
     /// Active rows observed while deriving branch facts.
     pub const fn branch_facts_active_rows_observed(self) -> u64 {
         self.branch_facts_active_rows_observed
@@ -3430,18 +3394,6 @@ static HISTORY_INHERITED_NONZERO_ROWS_VISITED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
 static HISTORY_CANDIDATES_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
-static TIMESTAMP_ACTIVE_ROWS_SCANNED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static TIMESTAMP_FROZEN_ROWS_SCANNED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static TIMESTAMP_OWNED_L0_ROWS_SCANNED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static TIMESTAMP_OWNED_NONZERO_ROWS_SCANNED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static TIMESTAMP_INHERITED_L0_ROWS_SCANNED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
-static TIMESTAMP_INHERITED_NONZERO_ROWS_SCANNED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "perf-trace")]
 static BRANCH_FACTS_ACTIVE_ROWS_OBSERVED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
 static BRANCH_FACTS_FROZEN_ROWS_OBSERVED: AtomicU64 = AtomicU64::new(0);
@@ -3986,12 +3938,6 @@ pub fn reset() {
     HISTORY_INHERITED_L0_ROWS_VISITED.store(0, Ordering::Relaxed);
     HISTORY_INHERITED_NONZERO_ROWS_VISITED.store(0, Ordering::Relaxed);
     HISTORY_CANDIDATES_MATERIALIZED.store(0, Ordering::Relaxed);
-    TIMESTAMP_ACTIVE_ROWS_SCANNED.store(0, Ordering::Relaxed);
-    TIMESTAMP_FROZEN_ROWS_SCANNED.store(0, Ordering::Relaxed);
-    TIMESTAMP_OWNED_L0_ROWS_SCANNED.store(0, Ordering::Relaxed);
-    TIMESTAMP_OWNED_NONZERO_ROWS_SCANNED.store(0, Ordering::Relaxed);
-    TIMESTAMP_INHERITED_L0_ROWS_SCANNED.store(0, Ordering::Relaxed);
-    TIMESTAMP_INHERITED_NONZERO_ROWS_SCANNED.store(0, Ordering::Relaxed);
     BRANCH_FACTS_ACTIVE_ROWS_OBSERVED.store(0, Ordering::Relaxed);
     BRANCH_FACTS_FROZEN_ROWS_OBSERVED.store(0, Ordering::Relaxed);
     BRANCH_FACTS_OWNED_L0_ROWS_OBSERVED.store(0, Ordering::Relaxed);
@@ -4637,15 +4583,6 @@ pub fn snapshot() -> StoragePerfSnapshot {
         history_inherited_nonzero_rows_visited: HISTORY_INHERITED_NONZERO_ROWS_VISITED
             .load(Ordering::Relaxed),
         history_candidates_materialized: HISTORY_CANDIDATES_MATERIALIZED.load(Ordering::Relaxed),
-        timestamp_active_rows_scanned: TIMESTAMP_ACTIVE_ROWS_SCANNED.load(Ordering::Relaxed),
-        timestamp_frozen_rows_scanned: TIMESTAMP_FROZEN_ROWS_SCANNED.load(Ordering::Relaxed),
-        timestamp_owned_l0_rows_scanned: TIMESTAMP_OWNED_L0_ROWS_SCANNED.load(Ordering::Relaxed),
-        timestamp_owned_nonzero_rows_scanned: TIMESTAMP_OWNED_NONZERO_ROWS_SCANNED
-            .load(Ordering::Relaxed),
-        timestamp_inherited_l0_rows_scanned: TIMESTAMP_INHERITED_L0_ROWS_SCANNED
-            .load(Ordering::Relaxed),
-        timestamp_inherited_nonzero_rows_scanned: TIMESTAMP_INHERITED_NONZERO_ROWS_SCANNED
-            .load(Ordering::Relaxed),
         branch_facts_active_rows_observed: BRANCH_FACTS_ACTIVE_ROWS_OBSERVED
             .load(Ordering::Relaxed),
         branch_facts_frozen_rows_observed: BRANCH_FACTS_FROZEN_ROWS_OBSERVED
@@ -6670,15 +6607,6 @@ pub(crate) fn record_lifecycle_compaction_resubmit_deferred() {
     LIFECYCLE_COMPACTION_RESUBMIT_DEFERRED.fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(not(feature = "perf-trace"))]
-pub(crate) fn record_lifecycle_table_rewrite_post_operation_score(
-    _remaining: bool,
-    _score: u64,
-    _item_count: usize,
-    _byte_count: u64,
-) {
-}
-
 #[cfg(feature = "perf-trace")]
 pub(crate) fn record_lifecycle_table_rewrite_post_operation_score(
     remaining: bool,
@@ -7495,23 +7423,6 @@ pub(crate) fn record_branch_history_rows(counts: BranchSourceRowCounts, candidat
     HISTORY_INHERITED_NONZERO_ROWS_VISITED
         .fetch_add(as_u64(counts.inherited_nonzero), Ordering::Relaxed);
     HISTORY_CANDIDATES_MATERIALIZED.fetch_add(as_u64(candidates), Ordering::Relaxed);
-}
-
-#[cfg(not(feature = "perf-trace"))]
-pub(crate) fn record_branch_timestamp_rows(_counts: BranchSourceRowCounts) {}
-
-#[cfg(feature = "perf-trace")]
-pub(crate) fn record_branch_timestamp_rows(counts: BranchSourceRowCounts) {
-    if !recording_enabled() {
-        return;
-    }
-    TIMESTAMP_ACTIVE_ROWS_SCANNED.fetch_add(as_u64(counts.active), Ordering::Relaxed);
-    TIMESTAMP_FROZEN_ROWS_SCANNED.fetch_add(as_u64(counts.frozen), Ordering::Relaxed);
-    TIMESTAMP_OWNED_L0_ROWS_SCANNED.fetch_add(as_u64(counts.owned_l0), Ordering::Relaxed);
-    TIMESTAMP_OWNED_NONZERO_ROWS_SCANNED.fetch_add(as_u64(counts.owned_nonzero), Ordering::Relaxed);
-    TIMESTAMP_INHERITED_L0_ROWS_SCANNED.fetch_add(as_u64(counts.inherited_l0), Ordering::Relaxed);
-    TIMESTAMP_INHERITED_NONZERO_ROWS_SCANNED
-        .fetch_add(as_u64(counts.inherited_nonzero), Ordering::Relaxed);
 }
 
 #[cfg(not(feature = "perf-trace"))]

@@ -780,7 +780,7 @@ impl BranchLayout {
 /// layer that references at least one "straddle" table (one holding rows both at/below and above the
 /// fork). Computed once at construction so the per-mutation observed-row and read-view facts folds
 /// contribute the layer's in-fork extremes in O(1) instead of re-scanning the straddle tables on every
-/// recompute. A non-straddle layer (e.g. `fork_current`, every table `<= V`) is `None` and folds from
+/// recompute. A non-straddle layer (a fork at its source's head, every table `<= V`) is `None` and folds from
 /// cached facts, exactly as before.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct InheritedLayerReadViewSummary {

@@ -1196,6 +1196,8 @@ Gaps to fill:
      L7 commit application and L6 table install/recovery, then prove timestamp
      resolution is logarithmic or bounded by compact timeline state instead of
      retained row count.
+   - Status: the retained-timeline index (`timeline_index.rs`) is that surface;
+     #3918 deleted the row-walking resolver.
 
 5. Branch facts recomputation walks retained rows.
    - `BranchLocalState::facts` calls `observe_rows`, and inherited facts walk
@@ -1249,6 +1251,8 @@ Gaps to fill:
      frozen rows and requires at least one retained row. This is a clean V1
      L6 invariant, but it means higher layers must flush/quiesce before fork
      if the public API is expected to match old behavior.
+   - Status: the product fork flushes its source itself (#3475);
+     `fork_into_empty_child` is a test convenience since #3918.
    - Owner: L7/L8 fork orchestration, using L6 fork mechanics.
    - Exit gate: document the public fork contract at L9 and add L7/L8 tests
      proving fork either flushes/quiesces before capture or reports a typed

@@ -15,10 +15,9 @@ use super::{
         require_fork_source_layer_materialized, stale_compaction_maintenance_outcome,
         table_rewrite_outcome_allows_chain_resubmit, table_rewrite_outcome_was_flush_preempted,
         table_rewrite_score_key_for_branch_with_budget,
-        table_rewrite_score_key_for_task_with_budget,
         table_rewrite_task_request_for_branch_with_budget, CacheMaterializationBegin,
-        CacheMaterializationBuild, LifecycleCompactionScoreKey, LifecycleTableRewriteScoreKey,
-        PreparedCacheCompaction, PreparedCacheMaterialization,
+        CacheMaterializationBuild, LifecycleCompactionScoreKey, PreparedCacheCompaction,
+        PreparedCacheMaterialization,
     },
     estimate_commit_batch_active_bytes, evaluate_mutating_write_admission,
     flush::{
@@ -72,7 +71,7 @@ use crate::row::PhysicalKey;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use strata_core::{BranchId, CommitVersion, Timestamp};
+use strata_core::{BranchId, CommitVersion};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LifecycleCacheOpenRequest {
@@ -601,7 +600,7 @@ impl<S> LifecycleCacheRuntime<S> {
     pub(crate) fn catch_up_commit_frontier_for_test(
         &mut self,
         version: CommitVersion,
-        timestamp: Timestamp,
+        timestamp: strata_core::Timestamp,
     ) {
         self.allocator.catch_up_to_recovered_version(version);
         self.allocator.catch_up_to_recovered_timestamp(timestamp);
@@ -866,30 +865,6 @@ impl<S> LifecycleCacheRuntime<S> {
         self.branch_catalog.list_branches(include_deleted)
     }
 
-    pub(crate) fn fork_current(
-        &mut self,
-        source: BranchId,
-        destination: BranchId,
-        destination_generation: CommitBranchGeneration,
-        created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<LifecycleBranchForkOutcome> {
-        require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
-        let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let outcome = self.branch_catalog.fork_current(
-            source,
-            destination,
-            destination_generation,
-            created_at,
-        )?;
-        // BS2.3: the forked child needs a published snapshot over its inherited layers.
-        self.republish_all_branch_snapshots();
-        Ok(outcome)
-    }
-
-    #[allow(
-        dead_code,
-        reason = "fork-at-history surface exposed for cache callers"
-    )]
     pub(crate) fn fork_at_retained_version(
         &mut self,
         source: BranchId,
@@ -910,33 +885,6 @@ impl<S> LifecycleCacheRuntime<S> {
             destination,
             destination_generation,
             fork_version,
-            retained_floor,
-            created_at,
-        )?;
-        self.republish_all_branch_snapshots(); // BS2.3: publish the forked child's snapshot.
-        Ok(outcome)
-    }
-
-    #[allow(
-        dead_code,
-        reason = "fork-at-history surface exposed for cache callers"
-    )]
-    pub(crate) fn fork_at_retained_timestamp(
-        &mut self,
-        source: BranchId,
-        destination: BranchId,
-        destination_generation: CommitBranchGeneration,
-        timestamp: Timestamp,
-        retained_floor: CommitVersion,
-        created_at: Option<CommitVersion>,
-    ) -> LifecycleResult<LifecycleBranchForkOutcome> {
-        require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
-        let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
-        let outcome = self.branch_catalog.fork_at_retained_timestamp(
-            source,
-            destination,
-            destination_generation,
-            timestamp,
             retained_floor,
             created_at,
         )?;
@@ -2113,25 +2061,14 @@ impl<S> LifecycleCacheRuntime<S> {
                     MaintenanceTaskKind::Compaction | MaintenanceTaskKind::Materialization
                 )
             })
+            // #3913: only a compaction scores; a queued materialization
+            // ranks below every scored compaction.
             .max_by_key(|task| {
                 (
-                    self.table_rewrite_task_score_key(*task),
+                    self.compaction_task_score_key(*task),
                     std::cmp::Reverse(task.sequence()),
                 )
             })
-    }
-
-    fn table_rewrite_task_score_key(
-        &self,
-        task: MaintenanceTask,
-    ) -> Option<LifecycleTableRewriteScoreKey> {
-        let branch_id = branch_id_from_table_rewrite_task(task).ok()?;
-        let branch = self.branch_catalog.branch_state(branch_id).ok()?;
-        table_rewrite_score_key_for_task_with_budget(
-            branch,
-            task,
-            Some(self.open_plan.lifecycle_config().storage_budget()),
-        )
     }
 
     fn next_scored_compaction_task(&self) -> Option<MaintenanceTask> {
@@ -2230,20 +2167,14 @@ impl<S> LifecycleCacheRuntime<S> {
         let Some(request) = self.highest_scored_table_rewrite_request() else {
             return;
         };
-        let request_kind = request.kind();
         match self.enqueue_maintenance(request) {
             Ok(enqueue) => {
-                if request_kind == MaintenanceTaskKind::Compaction {
-                    crate::observability::perf_trace::record_lifecycle_compaction_resubmit(
-                        enqueue.was_coalesced(),
-                    );
-                }
+                crate::observability::perf_trace::record_lifecycle_compaction_resubmit(
+                    enqueue.was_coalesced(),
+                );
             }
             Err(_error) => {
-                if request_kind == MaintenanceTaskKind::Compaction {
-                    crate::observability::perf_trace::record_lifecycle_compaction_resubmit_deferred(
-                    );
-                }
+                crate::observability::perf_trace::record_lifecycle_compaction_resubmit_deferred();
             }
         }
     }
@@ -2855,16 +2786,6 @@ const fn branch_id_from_inherited_layer_task(task: MaintenanceTask) -> Lifecycle
         MaintenanceTaskScope::InheritedLayer { branch_id, .. } => Ok(branch_id),
         _ => Err(LifecycleError::MaintenanceTaskFailed {
             reason: "materialization task must target an inherited layer",
-        }),
-    }
-}
-
-const fn branch_id_from_table_rewrite_task(task: MaintenanceTask) -> LifecycleResult<BranchId> {
-    match task.scope() {
-        MaintenanceTaskScope::TableLevel { branch_id, .. }
-        | MaintenanceTaskScope::InheritedLayer { branch_id, .. } => Ok(branch_id),
-        _ => Err(LifecycleError::MaintenanceTaskFailed {
-            reason: "table rewrite task must target a branch table scope",
         }),
     }
 }

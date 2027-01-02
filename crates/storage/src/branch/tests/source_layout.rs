@@ -159,12 +159,6 @@ fn assert_source_counters_zero(perf: &crate::observability::perf_trace::StorageP
     assert_eq!(perf.history_inherited_l0_rows_visited(), 0);
     assert_eq!(perf.history_inherited_nonzero_rows_visited(), 0);
     assert_eq!(perf.history_candidates_materialized(), 0);
-    assert_eq!(perf.timestamp_active_rows_scanned(), 0);
-    assert_eq!(perf.timestamp_frozen_rows_scanned(), 0);
-    assert_eq!(perf.timestamp_owned_l0_rows_scanned(), 0);
-    assert_eq!(perf.timestamp_owned_nonzero_rows_scanned(), 0);
-    assert_eq!(perf.timestamp_inherited_l0_rows_scanned(), 0);
-    assert_eq!(perf.timestamp_inherited_nonzero_rows_scanned(), 0);
     assert_eq!(perf.branch_facts_active_rows_observed(), 0);
     assert_eq!(perf.branch_facts_frozen_rows_observed(), 0);
     assert_eq!(perf.branch_facts_owned_l0_rows_observed(), 0);
@@ -1179,7 +1173,7 @@ fn branch_facts_perf_trace_does_not_scan_rows_on_hot_path() {
 
 #[cfg(feature = "perf-trace")]
 #[test]
-fn branch_scan_history_timestamp_and_facts_perf_trace_split_source_classes() {
+fn branch_scan_history_and_facts_perf_trace_split_source_classes() {
     let branch = branch_id(220);
     let parent = branch_id(221);
 
@@ -1307,12 +1301,6 @@ fn branch_scan_history_timestamp_and_facts_perf_trace_split_source_classes() {
             BranchHistoryOptions::all(),
         )
         .expect("inherited history");
-    let _ = own_state
-        .resolve_timestamp_to_commit_version(Timestamp::from_micros(500))
-        .expect("resolve timestamp");
-    let _ = inherited_state
-        .resolve_timestamp_to_commit_version(Timestamp::from_micros(500))
-        .expect("resolve timestamp");
     let _ = own_state.facts().expect("own facts");
     let _ = inherited_state.facts().expect("inherited facts");
     let perf = crate::observability::perf_trace::snapshot();
@@ -1337,12 +1325,6 @@ fn branch_scan_history_timestamp_and_facts_perf_trace_split_source_classes() {
     assert_eq!(perf.history_inherited_l0_rows_visited(), 1);
     assert_eq!(perf.history_inherited_nonzero_rows_visited(), 0);
     assert_eq!(perf.history_candidates_materialized(), 2);
-    assert_eq!(perf.timestamp_active_rows_scanned(), 0);
-    assert_eq!(perf.timestamp_frozen_rows_scanned(), 2);
-    assert_eq!(perf.timestamp_owned_l0_rows_scanned(), 1);
-    assert_eq!(perf.timestamp_owned_nonzero_rows_scanned(), 1);
-    assert_eq!(perf.timestamp_inherited_l0_rows_scanned(), 1);
-    assert_eq!(perf.timestamp_inherited_nonzero_rows_scanned(), 1);
     assert_eq!(perf.branch_facts_rows_observed(), 0);
     assert_eq!(perf.branch_facts_active_rows_observed(), 0);
     assert_eq!(perf.branch_facts_frozen_rows_observed(), 0);

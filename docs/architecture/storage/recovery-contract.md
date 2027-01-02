@@ -249,10 +249,10 @@ removed them with the copies (M2).
   chain, or from its own rows. It may claim complete only from sources that
   cover the branch's surviving rows: own rows, plus inherited layers capped at
   each fork version. Anything else stays unproven, and reads resolve from rows
-  (`resolve_timestamp_to_commit_version` already does, inherited layers
-  included). This closes M1 with no format change. Commits recovered only from
-  rows have no `committed_at`, so a wall-clock lookup on them refuses; that is
-  honest, and it is the price. Because a clock can step back, nothing bounds
+  (the timeline index's scan fallback, inherited layers included). This
+  closes M1 with no format change. Commits recovered only from rows have no
+  `committed_at`, so a wall-clock lookup on them refuses; that is honest, and
+  it is the price. Because a clock can step back, nothing bounds
   such a commit's instant. So any wall-clock read whose search reaches it
   refuses, including reads at instants after later commits; only instants
   before it resolve (DUR-020).

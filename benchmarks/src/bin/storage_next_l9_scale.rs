@@ -809,7 +809,7 @@ fn print_result(result: &RunResult) {
     }
     if let Some(perf_trace) = result.perf_trace {
         eprintln!(
-            "    perf-trace api_map_ns={} api_runtime_ns={} api_scan_runtime_ns={} api_scan_map_ns={} api_scan_bounds_ns={} validate_ns={} duplicate_key_checks={} prepare_ns={} append_validate_ns={} append_insert_ns={} absent_key_checks={} mutable_insert_checks={} commit_batches={} user_rows={} timeline_rows={} prepared_rows={} append_rows={} branch_fact_rows={} read_views={} read_view_rows={} read_view_validation_rows={} append_clones={} append_clone_rows={} conflict_sources={} point_rows_visited={} point_candidates={} point_active_probes={} point_frozen_probes={} point_owned_l0_table_probes={} point_owned_nonzero_level_searches={} point_owned_nonzero_table_probes={} point_inherited_layer_searches={} point_inherited_l0_table_probes={} point_inherited_nonzero_level_searches={} point_inherited_nonzero_table_probes={} point_table_seeks={} scan_rows_visited={} scan_candidates={} scan_cursor_seeks={} scan_cursor_rows={} scan_active_cursors={} scan_frozen_cursors={} scan_owned_l0_cursors={} scan_owned_nonzero_level_cursors={} scan_owned_nonzero_table_cursors_opened={} scan_inherited_l0_cursors={} scan_inherited_nonzero_level_cursors={} scan_inherited_nonzero_table_cursors_opened={} scan_source_cursor_seeks={} scan_rows_returned={} history_active_rows_visited={} history_frozen_rows_visited={} history_owned_l0_rows_visited={} history_owned_nonzero_rows_visited={} history_inherited_l0_rows_visited={} history_inherited_nonzero_rows_visited={} history_candidates={} timestamp_active_rows_scanned={} timestamp_frozen_rows_scanned={} timestamp_owned_l0_rows_scanned={} timestamp_owned_nonzero_rows_scanned={} timestamp_inherited_l0_rows_scanned={} timestamp_inherited_nonzero_rows_scanned={} branch_facts_active_rows={} branch_facts_frozen_rows={} branch_facts_owned_l0_rows={} branch_facts_owned_nonzero_rows={} branch_facts_inherited_l0_rows={} branch_facts_inherited_nonzero_rows={} branch_scan_source_setup_ns={} branch_scan_merge_ns={} branch_scan_min_key_ns={} branch_scan_group_key_ns={} branch_scan_candidate_ns={} branch_scan_advance_ns={} branch_scan_select_ns={} branch_scan_emit_ns={} scan_logical_key_encodes={} scan_candidate_row_clones={} scan_candidate_row_clone_bytes={} table_seeks={} table_bound_checks={} table_bound_check_ns={}",
+            "    perf-trace api_map_ns={} api_runtime_ns={} api_scan_runtime_ns={} api_scan_map_ns={} api_scan_bounds_ns={} validate_ns={} duplicate_key_checks={} prepare_ns={} append_validate_ns={} append_insert_ns={} absent_key_checks={} mutable_insert_checks={} commit_batches={} user_rows={} timeline_rows={} prepared_rows={} append_rows={} branch_fact_rows={} read_views={} read_view_rows={} read_view_validation_rows={} append_clones={} append_clone_rows={} conflict_sources={} point_rows_visited={} point_candidates={} point_active_probes={} point_frozen_probes={} point_owned_l0_table_probes={} point_owned_nonzero_level_searches={} point_owned_nonzero_table_probes={} point_inherited_layer_searches={} point_inherited_l0_table_probes={} point_inherited_nonzero_level_searches={} point_inherited_nonzero_table_probes={} point_table_seeks={} scan_rows_visited={} scan_candidates={} scan_cursor_seeks={} scan_cursor_rows={} scan_active_cursors={} scan_frozen_cursors={} scan_owned_l0_cursors={} scan_owned_nonzero_level_cursors={} scan_owned_nonzero_table_cursors_opened={} scan_inherited_l0_cursors={} scan_inherited_nonzero_level_cursors={} scan_inherited_nonzero_table_cursors_opened={} scan_source_cursor_seeks={} scan_rows_returned={} history_active_rows_visited={} history_frozen_rows_visited={} history_owned_l0_rows_visited={} history_owned_nonzero_rows_visited={} history_inherited_l0_rows_visited={} history_inherited_nonzero_rows_visited={} history_candidates={} branch_facts_active_rows={} branch_facts_frozen_rows={} branch_facts_owned_l0_rows={} branch_facts_owned_nonzero_rows={} branch_facts_inherited_l0_rows={} branch_facts_inherited_nonzero_rows={} branch_scan_source_setup_ns={} branch_scan_merge_ns={} branch_scan_min_key_ns={} branch_scan_group_key_ns={} branch_scan_candidate_ns={} branch_scan_advance_ns={} branch_scan_select_ns={} branch_scan_emit_ns={} scan_logical_key_encodes={} scan_candidate_row_clones={} scan_candidate_row_clone_bytes={} table_seeks={} table_bound_checks={} table_bound_check_ns={}",
             perf_trace.api_commit_map_ns(),
             perf_trace.api_commit_runtime_ns(),
             perf_trace.api_scan_runtime_ns(),
@@ -867,12 +867,6 @@ fn print_result(result: &RunResult) {
             perf_trace.history_inherited_l0_rows_visited(),
             perf_trace.history_inherited_nonzero_rows_visited(),
             perf_trace.history_candidates_materialized(),
-            perf_trace.timestamp_active_rows_scanned(),
-            perf_trace.timestamp_frozen_rows_scanned(),
-            perf_trace.timestamp_owned_l0_rows_scanned(),
-            perf_trace.timestamp_owned_nonzero_rows_scanned(),
-            perf_trace.timestamp_inherited_l0_rows_scanned(),
-            perf_trace.timestamp_inherited_nonzero_rows_scanned(),
             perf_trace.branch_facts_active_rows_observed(),
             perf_trace.branch_facts_frozen_rows_observed(),
             perf_trace.branch_facts_owned_l0_rows_observed(),
@@ -2638,30 +2632,6 @@ fn perf_trace_json(perf_trace: StoragePerfSnapshot) -> serde_json::Value {
     field!(
         "history_candidates_materialized",
         perf_trace.history_candidates_materialized()
-    );
-    field!(
-        "timestamp_active_rows_scanned",
-        perf_trace.timestamp_active_rows_scanned()
-    );
-    field!(
-        "timestamp_frozen_rows_scanned",
-        perf_trace.timestamp_frozen_rows_scanned()
-    );
-    field!(
-        "timestamp_owned_l0_rows_scanned",
-        perf_trace.timestamp_owned_l0_rows_scanned()
-    );
-    field!(
-        "timestamp_owned_nonzero_rows_scanned",
-        perf_trace.timestamp_owned_nonzero_rows_scanned()
-    );
-    field!(
-        "timestamp_inherited_l0_rows_scanned",
-        perf_trace.timestamp_inherited_l0_rows_scanned()
-    );
-    field!(
-        "timestamp_inherited_nonzero_rows_scanned",
-        perf_trace.timestamp_inherited_nonzero_rows_scanned()
     );
     field!(
         "branch_facts_active_rows_observed",

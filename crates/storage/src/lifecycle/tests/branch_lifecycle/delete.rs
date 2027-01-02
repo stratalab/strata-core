@@ -409,7 +409,7 @@ fn delete_branch_with_shared_parent_table_keeps_parent_readable() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork");
     let delete = catalog
         .delete_branch(
@@ -668,7 +668,7 @@ fn pinned_view_inherited_layer_rows_remain_readable() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork child");
     let view = catalog.capture_read_view(child).expect("child view");
     // Verify reads through inherited layer survive after capture.
@@ -707,7 +707,7 @@ fn pinned_view_materialized_rows_remain_readable() {
         )
         .expect("replace parent");
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork child");
     // Materialize the inherited layer into the child's own state.
     catalog
@@ -753,7 +753,7 @@ fn delete_branch_release_facts_name_inherited_tables() {
         .expect("seed parent");
     // The child inherits the parent's table as a layer.
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork");
 
     let outcome = catalog
@@ -828,7 +828,7 @@ fn shared_table_delete_candidate_is_blocked_by_other_branch() {
         )
         .expect("seed parent");
     catalog
-        .fork_current(parent, child, generation(1), None)
+        .fork_at_head(parent, child, generation(1), None)
         .expect("fork child");
 
     let outcome = catalog
