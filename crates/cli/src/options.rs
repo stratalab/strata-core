@@ -635,6 +635,11 @@ pub(crate) enum BranchCommand {
         branch: String,
     },
     /// Create an empty root branch.
+    ///
+    /// The new branch has no parent and no data, so it shares no branch point
+    /// with any branch that exists now: `branch merge` and `branch preview`
+    /// refuse to pair it with one. To work on a copy you can merge back, fork
+    /// instead: `branch fork <source> <name>`.
     Create {
         /// Branch name.
         branch: String,
@@ -3306,5 +3311,20 @@ strata::not_a_command(); `strata` alone
              not a cargo feature flag:\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// #3203: `branch create` and `branch fork` both make a branch you can
+    /// write to and diff, and only the fork can be merged back. The help is
+    /// where that is said, before the work is done on the wrong one.
+    #[test]
+    fn branch_create_help_says_it_cannot_be_merged_and_points_at_fork() {
+        let mut cli = super::Cli::command();
+        let create = cli
+            .find_subcommand_mut("branch")
+            .and_then(|branch| branch.find_subcommand_mut("create"))
+            .expect("branch create exists");
+        let help = create.render_long_help().to_string();
+        assert!(help.contains("`branch merge`"), "{help}");
+        assert!(help.contains("`branch fork <source> <name>`"), "{help}");
     }
 }

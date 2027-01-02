@@ -4,7 +4,7 @@
   "generator_version": "strata-executor-cli-idl.3",
   "source": {
     "path": "crates/executor/idl/v1/generated/command-index.json",
-    "checksum_sha256": "e443dd5fc38919b08011dd767cfbfbb47c386ced9a84e477bcba9c4e7af44ddf",
+    "checksum_sha256": "9928146f00b1f9c672d97f2d6380dd053c5d4906a2ebe62961b502521ea54900",
     "schema_version": "strata.idl.v1",
     "generator_version": "strata-executor-idl.1"
   },
@@ -585,7 +585,7 @@
       "kind": "mutation.create",
       "title": "Create empty branch",
       "summary": "Create a new empty root branch.",
-      "description": "Creates an empty root branch with no parent and no data. This is not a fork: the new branch starts from nothing, and its `parent` is null. Use `branch.fork` to start from an existing branch's data. Creating a name that already exists fails with `already_exists.engine.branch`; names reserved for engine control data are rejected.\n\nSuccessful mutations return an acknowledgement of the outcome: for a state-changing write, the affected target with the mutation effect and commit facts; for mutations that produce a domain result (such as a branch or a promotion outcome), that result object.",
+      "description": "Creates an empty root branch with no parent and no data. This is not a fork: the new branch starts from nothing, and its `parent` is null. Use `branch.fork` to start from an existing branch's data. Creating a name that already exists fails with `already_exists.engine.branch`; names reserved for engine control data are rejected.\n\nA root branch shares no branch point with any branch that already exists, so `branch.merge` and `branch.preview` refuse to pair it with one (`invalid_argument.engine.branch_point`). `branch.diff` still compares it with any branch. Work meant to be merged back belongs on a fork.\n\nSuccessful mutations return an acknowledgement of the outcome: for a state-changing write, the affected target with the mutation effect and commit facts; for mutations that produce a domain result (such as a branch or a promotion outcome), that result object.",
       "docs": "/docs/branch/create",
       "feature": "core",
       "access": "write",
