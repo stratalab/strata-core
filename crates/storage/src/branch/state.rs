@@ -406,8 +406,16 @@ impl BranchLocalState {
             .find_map(|(index, frozen)| frozen_rows_match_table(table, frozen).then_some(index))
     }
 
-    fn require_absent_internal_key(&self, key: &TableInternalKeyBytes) -> BranchRuntimeResult<()> {
-        if self.contains_internal_key(key)? {
+    /// `key` is in no memtable and in none of `owned`, the owned tables that
+    /// can hold it.
+    fn require_absent_internal_key(
+        &self,
+        key: &TableInternalKeyBytes,
+        owned: &[&BranchOwnedTable],
+    ) -> BranchRuntimeResult<()> {
+        if self.contains_internal_keys_among(std::slice::from_ref(key), owned.iter().copied())?
+            == [true]
+        {
             return Err(BranchRuntimeError::TableRuntime {
                 source: TableRuntimeError::DuplicateInternalKey {
                     key: key.as_slice().to_vec(),
@@ -419,6 +427,7 @@ impl BranchLocalState {
 
     /// Whether `key` is present anywhere in this branch's local stack: the
     /// one-key form of [`contains_internal_keys`](Self::contains_internal_keys).
+    #[cfg(test)]
     pub(crate) fn contains_internal_key(
         &self,
         key: &TableInternalKeyBytes,
@@ -426,16 +435,29 @@ impl BranchLocalState {
         Ok(self.contains_internal_keys(std::slice::from_ref(key))? == [true])
     }
 
-    /// Whether each key is present anywhere in this branch's local stack —
-    /// active memtable, frozen memtables, or owned tables — one answer per key
-    /// in the order given. Inherited layers are NOT probed: installs into
-    /// branch-local state may legitimately carry rows that also exist in a
-    /// layer (inheritance materialization copies them). Each owned table is
-    /// asked once, for the keys no newer home holds, so keys in sorted order
-    /// decode each of its data blocks at most once (#3906).
+    /// [`contains_internal_keys_among`](Self::contains_internal_keys_among)
+    /// asking every owned table. Test-only since #3911: an install asks only
+    /// the tables that can hold its rows.
+    #[cfg(test)]
     pub(crate) fn contains_internal_keys(
         &self,
         keys: &[TableInternalKeyBytes],
+    ) -> BranchRuntimeResult<Vec<bool>> {
+        self.contains_internal_keys_among(keys, self.owned_levels().iter().flatten())
+    }
+
+    /// Whether each key is present in this branch's local stack — active
+    /// memtable, frozen memtables, or one of `owned`, the owned tables that
+    /// can hold it, newest first (#3911) — one answer per key in the order
+    /// given. Inherited layers are NOT probed: installs into branch-local
+    /// state may legitimately carry rows that also exist in a layer
+    /// (inheritance materialization copies them). Each owned table is asked
+    /// once, for the keys no newer home holds, so keys in sorted order decode
+    /// each of its data blocks at most once (#3906).
+    fn contains_internal_keys_among<'t>(
+        &self,
+        keys: &[TableInternalKeyBytes],
+        owned: impl IntoIterator<Item = &'t BranchOwnedTable>,
     ) -> BranchRuntimeResult<Vec<bool>> {
         let mut present = keys
             .iter()
@@ -447,7 +469,7 @@ impl BranchLocalState {
             .collect::<Vec<_>>();
         // BS4.4d: the owned-side probe is fallible (a lazy reader can fail its
         // targeted read), so the error leaves through `?` per table.
-        for table in self.owned_levels().iter().flatten() {
+        for table in owned {
             let pending = (0..keys.len())
                 .filter(|&index| !present[index])
                 .collect::<Vec<_>>();
@@ -456,6 +478,7 @@ impl BranchLocalState {
             if pending.is_empty() {
                 break;
             }
+            perf_trace::record_absent_internal_key_owned_table_probe();
             let found = table
                 .reader()
                 .try_contains_exact_keys(pending.iter().map(|&index| &keys[index]))
@@ -473,8 +496,19 @@ impl BranchLocalState {
         table: &BranchOwnedTable,
     ) -> BranchRuntimeResult<usize> {
         let level_index = self.validate_install_identity_and_range(level, table)?;
+        // #3911: only an owned table whose internal-key range overlaps the
+        // incoming table's can hold one of its rows. A snapshot install's
+        // chunks are consecutive slices of one sorted, unique row list, so
+        // their ranges are disjoint, even where a key's versions split, and
+        // none asks another.
+        let may_hold = self
+            .owned_levels()
+            .iter()
+            .flatten()
+            .filter(|owned| table_internal_key_ranges_overlap(owned, table))
+            .collect::<Vec<_>>();
         try_for_each_reader_row(table.reader(), |row| {
-            self.require_absent_internal_key(row.key())
+            self.require_absent_internal_key(row.key(), &may_hold)
         })?;
         Ok(level_index)
     }
@@ -979,6 +1013,18 @@ pub(crate) fn frozen_rows_match_tables(tables: &[&BranchOwnedTable], frozen: &Fr
         }
     }
     frozen_rows.next().is_none()
+}
+
+/// Whether two tables' internal-key ranges share a key (#3911). A table's
+/// rows are strictly sorted by encoded internal key, and its facts' first and
+/// last keys are its first and last rows' (`validate_filter_rows_match_facts`,
+/// the format's index checks), so a key both tables hold lies in both ranges.
+pub(super) fn table_internal_key_ranges_overlap(
+    left: &BranchOwnedTable,
+    right: &BranchOwnedTable,
+) -> bool {
+    let (left, right) = (left.facts().key_range(), right.facts().key_range());
+    left.first_key() <= right.last_key() && right.first_key() <= left.last_key()
 }
 
 pub(crate) fn frozen_rows_match_table(table: &BranchOwnedTable, frozen: &FrozenTable) -> bool {

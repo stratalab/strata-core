@@ -129,7 +129,22 @@ inside table machinery.
 
 **Audit**: Verify the memtable insert rejects duplicate internal keys (`table/mutable.rs`),
 sorted-unique validation runs at table build (`table/key.rs`), and compaction's global
-duplicate pass fails closed (`table/compaction.rs`).
+duplicate pass fails closed (`table/compaction.rs`). A table install into a branch's local
+stack (a snapshot install, a materialization's replacement tables; flush and compaction
+installs do not run it) refuses a row the memtables or an owned table already hold
+(`validate_install`, `branch/state.rs`). It asks only the owned tables whose internal-key
+range overlaps the incoming table's (`table_internal_key_ranges_overlap`, #3911). That is
+exact because a table's facts key range is its first and last rows' internal keys: an eager
+reader's rows are checked strictly sorted and equal to it (`validate_filter_rows_match_facts`,
+`table/reader.rs`); a lazy reader's object properties must equal its index's first and last
+entries, index entries must be ordered and disjoint, and each block is checked against its
+entry as it decodes (`format/table/artifact.rs`, `format/table/index.rs`,
+`format/table/data.rs`). Level-1+ read pruning and level
+non-overlap trust the same ranges. Tests: `table_internal_key_ranges_overlap_is_inclusive_over_internal_keys`,
+`an_install_refuses_a_row_an_owned_table_its_range_meets_holds`, and under `perf-trace`
+`snapshot_install_chunks_ask_no_owned_table`,
+`snapshot_install_chunks_of_one_keys_versions_ask_no_owned_table`,
+`an_install_asks_each_owned_table_its_range_overlaps` (`branch/tests/snapshot_install.rs`).
 
 ### LSM-009: Every durable table object is built with the lifecycle's builder config
 

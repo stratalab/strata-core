@@ -455,3 +455,261 @@ fn assert_duplicate_internal_key(error: &BranchRuntimeError) {
     assert!(error.source().is_some());
     assert!(!error.to_string().contains("secret-payload"));
 }
+
+fn keyed_row(branch: BranchId, key: &str, version: u64) -> StorageRow {
+    storage_row_with(
+        branch,
+        key.as_bytes().to_vec(),
+        version,
+        version,
+        Timestamp::EPOCH,
+        b"value".to_vec(),
+    )
+}
+
+fn keyed_table(
+    branch: BranchId,
+    level: BranchLevel,
+    identity: &str,
+    rows: Vec<StorageRow>,
+) -> BranchOwnedTable {
+    branch_owned_table(branch, level, identity, sorted_storage_rows(rows))
+}
+
+#[cfg(feature = "perf-trace")]
+fn snapshot_install_owned_table_probes(branch: BranchId, rows: Vec<StorageRow>) -> (usize, u64) {
+    let request = BranchSnapshotInstallRequest::new(
+        "snapshot-probes",
+        vec![BranchSnapshotInstallGroup::new(
+            branch,
+            sorted_storage_rows(rows),
+        )],
+    )
+    .expect("snapshot request")
+    .with_max_rows_per_table(8)
+    .expect("chunk size");
+    let mut branches = vec![BranchLocalState::empty(branch)];
+
+    let _capture = crate::observability::perf_trace::begin_test_capture();
+    install_snapshot_rows_into_branches(&mut branches, &request).expect("snapshot install");
+    let perf = crate::observability::perf_trace::snapshot();
+    (
+        branches[0].owned_table_count(),
+        perf.absent_internal_key_owned_table_probes(),
+    )
+}
+
+/// #3911: a snapshot install's chunks are consecutive slices of one sorted,
+/// unique row list, so no chunk's absence check asks another. Before, chunk k
+/// asked each of the k - 1 before it, once per row: O(rows² / chunk size) for
+/// recovery's checkpoint install.
+#[cfg(feature = "perf-trace")]
+#[test]
+fn snapshot_install_chunks_ask_no_owned_table() {
+    let branch = branch_id(220);
+    let rows = (0..64)
+        .map(|index| keyed_row(branch, &format!("chunk-{index:03}"), index + 1))
+        .collect::<Vec<_>>();
+
+    assert_eq!(snapshot_install_owned_table_probes(branch, rows), (8, 0));
+}
+
+/// #3911: chunks that split one key's versions hold the same physical key but
+/// no common internal key, so they ask no owned table either. A physical-range
+/// filter asks every earlier chunk here: 8 + 16 probes for three chunks, and
+/// quadratic in a hot key's versions.
+#[cfg(feature = "perf-trace")]
+#[test]
+fn snapshot_install_chunks_of_one_keys_versions_ask_no_owned_table() {
+    let branch = branch_id(222);
+    let rows = (1..=24)
+        .map(|version| keyed_row(branch, "same-key", version))
+        .collect::<Vec<_>>();
+
+    assert_eq!(snapshot_install_owned_table_probes(branch, rows), (3, 0));
+}
+
+/// #3911, the control: an install asks, once per row, each owned table whose
+/// internal-key range overlaps its own, on any level, and no other.
+#[cfg(feature = "perf-trace")]
+#[test]
+fn an_install_asks_each_owned_table_its_range_overlaps() {
+    let branch = branch_id(223);
+    let mut state = BranchLocalState::empty(branch);
+    state
+        .install_l0_table(keyed_table(
+            branch,
+            BranchLevel::ZERO,
+            "asked-l0",
+            vec![keyed_row(branch, "a", 1), keyed_row(branch, "m", 2)],
+        ))
+        .expect("install the overlapped L0 table");
+    state
+        .install_owned_table_at_level(
+            BranchLevel::new(1),
+            keyed_table(
+                branch,
+                BranchLevel::new(1),
+                "asked-l1",
+                vec![keyed_row(branch, "k", 3), keyed_row(branch, "l", 4)],
+            ),
+        )
+        .expect("install the overlapped L1 table");
+    state
+        .install_owned_table_at_level(
+            BranchLevel::new(1),
+            keyed_table(
+                branch,
+                BranchLevel::new(1),
+                "not-asked-l1",
+                vec![keyed_row(branch, "p", 5), keyed_row(branch, "q", 6)],
+            ),
+        )
+        .expect("install the disjoint L1 table");
+
+    let _capture = crate::observability::perf_trace::begin_test_capture();
+    state
+        .install_l0_table(keyed_table(
+            branch,
+            BranchLevel::ZERO,
+            "incoming",
+            vec![keyed_row(branch, "c", 7), keyed_row(branch, "n", 8)],
+        ))
+        .expect("a table sharing no key installs");
+    let perf = crate::observability::perf_trace::snapshot();
+
+    assert_eq!(perf.absent_internal_key_owned_table_probes(), 4);
+}
+
+/// Truth table for the install filter's overlap test, over internal keys:
+/// inclusive at both ends, and blind to physical keys shared across versions.
+#[test]
+fn table_internal_key_ranges_overlap_is_inclusive_over_internal_keys() {
+    use crate::branch::state::table_internal_key_ranges_overlap;
+
+    let branch = branch_id(224);
+    let table = |identity: &str, rows: &[(&str, u64)]| {
+        keyed_table(
+            branch,
+            BranchLevel::ZERO,
+            identity,
+            rows.iter()
+                .map(|&(key, version)| keyed_row(branch, key, version))
+                .collect(),
+        )
+    };
+    let owned = table("owned", &[("d", 1), ("g", 2)]);
+    let cases = [
+        ("before", table("before", &[("a", 3), ("c", 4)]), false),
+        ("after", table("after", &[("h", 3), ("k", 4)]), false),
+        (
+            "meets-first",
+            table("meets-first", &[("a", 3), ("d", 1)]),
+            true,
+        ),
+        (
+            "meets-last",
+            table("meets-last", &[("g", 2), ("k", 4)]),
+            true,
+        ),
+        ("inside", table("inside", &[("e", 3), ("f", 4)]), true),
+        ("around", table("around", &[("a", 3), ("k", 4)]), true),
+    ];
+    for (what, other, expected) in &cases {
+        assert_eq!(
+            table_internal_key_ranges_overlap(&owned, other),
+            *expected,
+            "{what}"
+        );
+        assert_eq!(
+            table_internal_key_ranges_overlap(other, &owned),
+            *expected,
+            "{what}, reversed"
+        );
+    }
+
+    // One key's versions: disjoint runs do not overlap; interleaved ones do.
+    let low = table("low", &[("k", 1), ("k", 2)]);
+    let high = table("high", &[("k", 3), ("k", 4)]);
+    let interleaved = table("interleaved", &[("k", 2), ("k", 3)]);
+    assert!(!table_internal_key_ranges_overlap(&low, &high));
+    assert!(!table_internal_key_ranges_overlap(&high, &low));
+    assert!(table_internal_key_ranges_overlap(&low, &interleaved));
+    assert!(table_internal_key_ranges_overlap(&interleaved, &high));
+}
+
+fn assert_refuses_row(error: &BranchRuntimeError, row: &StorageRow) {
+    let expected = crate::table::TableInternalKeyBytes::from_row(row);
+    assert!(
+        matches!(
+            error,
+            BranchRuntimeError::TableRuntime {
+                source: crate::table::TableRuntimeError::DuplicateInternalKey { key },
+            } if key.as_slice() == expected.as_slice()
+        ),
+        "{error:?}"
+    );
+}
+
+/// #3911: an install asks only the owned tables whose range overlaps its own,
+/// and ranges that meet at one key overlap, at either end, on any level, and
+/// for one key's versions: each refused row is the one an owned table holds.
+/// A table beside them, sharing no key, installs.
+#[test]
+fn an_install_refuses_a_row_an_owned_table_its_range_meets_holds() {
+    let branch = branch_id(221);
+    let mut state = BranchLocalState::empty(branch);
+    state
+        .install_l0_table(keyed_table(
+            branch,
+            BranchLevel::ZERO,
+            "meets-owned",
+            vec![keyed_row(branch, "a", 1), keyed_row(branch, "m", 2)],
+        ))
+        .expect("install the owned table");
+    state
+        .install_owned_table_at_level(
+            BranchLevel::new(1),
+            keyed_table(
+                branch,
+                BranchLevel::new(1),
+                "meets-deeper",
+                vec![keyed_row(branch, "p", 3), keyed_row(branch, "q", 4)],
+            ),
+        )
+        .expect("install a deeper owned table");
+    state
+        .install_l0_table(keyed_table(
+            branch,
+            BranchLevel::ZERO,
+            "meets-versions",
+            vec![keyed_row(branch, "v", 1), keyed_row(branch, "v", 2)],
+        ))
+        .expect("install one key's versions");
+
+    // (identity, incoming rows, the row an owned table holds)
+    let refusals = [
+        ("meets-at-m", [("m", 2), ("n", 5)], ("m", 2)),
+        ("meets-at-q", [("q", 4), ("r", 6)], ("q", 4)),
+        ("meets-at-p", [("o", 7), ("p", 3)], ("p", 3)),
+        ("meets-at-v2", [("v", 2), ("v", 3)], ("v", 2)),
+    ];
+    for (identity, rows, held) in refusals {
+        let rows = rows
+            .iter()
+            .map(|&(key, version)| keyed_row(branch, key, version))
+            .collect();
+        let error = state
+            .install_l0_table(keyed_table(branch, BranchLevel::ZERO, identity, rows))
+            .expect_err(identity);
+        assert_refuses_row(&error, &keyed_row(branch, held.0, held.1));
+    }
+    state
+        .install_l0_table(keyed_table(
+            branch,
+            BranchLevel::ZERO,
+            "beside",
+            vec![keyed_row(branch, "n", 5), keyed_row(branch, "o", 6)],
+        ))
+        .expect("a table sharing no key installs");
+}
