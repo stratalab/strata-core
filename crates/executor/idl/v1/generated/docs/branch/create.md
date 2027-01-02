@@ -7,6 +7,8 @@ section: branch
 
 Creates an empty root branch with no parent and no data. This is not a fork: the new branch starts from nothing, and its `parent` is null. Use `branch.fork` to start from an existing branch's data. Creating a name that already exists fails with `already_exists.engine.branch`; names reserved for engine control data are rejected.
 
+A root branch shares no branch point with any branch that already exists, so `branch.merge` and `branch.preview` refuse to pair it with one (`invalid_argument.engine.branch_point`). `branch.diff` still compares it with any branch. Work meant to be merged back belongs on a fork.
+
 Successful mutations return an acknowledgement of the outcome: for a state-changing write, the affected target with the mutation effect and commit facts; for mutations that produce a domain result (such as a branch or a promotion outcome), that result object.
 
 ## Examples
