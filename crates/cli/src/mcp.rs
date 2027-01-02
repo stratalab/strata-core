@@ -6,7 +6,7 @@
 //! shapes, the same output envelopes, the same error codes — so an agent
 //! debugging across channels sees one product.
 //!
-//! The tool surface is curated (~20 tools covering the six primitives' core
+//! The tool surface is curated (~20 tools covering the five data primitives' core
 //! verbs plus branching) instead of exhaustive: 80+ tools blow out client
 //! tool budgets and drown models in choices. Two meta-tools keep the whole
 //! surface reachable: `strata_guide` returns the version-locked usage guide,
