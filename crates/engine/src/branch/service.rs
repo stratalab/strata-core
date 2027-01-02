@@ -270,6 +270,8 @@ impl<'a> BranchService<'a> {
     /// Previews promoting `source` into `target`: derives the branch point from
     /// lineage, runs a three-way comparison, and reports the conflicts a
     /// promotion would hit, without mutating either branch.
+    ///
+    /// The two branches must satisfy [`Self::promote`]'s branch-point rule.
     pub fn preview(
         &mut self,
         source: &BranchName,
@@ -307,6 +309,16 @@ impl<'a> BranchService<'a> {
     /// graph rows (there is no structural graph merge in V1); both are reported
     /// in the outcome's `capabilities_unsupported`, and `compare` reporting a
     /// difference in them is not a promotion that will apply it.
+    ///
+    /// # Branch point
+    ///
+    /// The two branches must be a direct parent and child: `target` forked
+    /// from `source`, `source` forked from `target`, or `target` holds a
+    /// recorded promotion of `source`. Lineage is not walked further, so a
+    /// grandchild does not promote into its grandparent: promote it into its
+    /// parent, then the parent into the grandparent. Any other pair, including
+    /// a root branch from [`Self::create`], fails with
+    /// `invalid_argument.engine.branch_point` (#3178).
     pub fn promote(
         &mut self,
         source: &BranchName,
