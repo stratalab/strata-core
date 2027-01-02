@@ -1450,15 +1450,15 @@ pub(crate) enum EventCommand {
     },
     /// Read an event sequence range.
     Range {
-        /// Inclusive start sequence; with reverse direction, walk backward from this sequence.
+        /// Inclusive lower bound of the sequence window (the same in both directions).
         start_seq: u64,
-        /// Optional exclusive end sequence; with reverse direction, exclusive lower bound.
+        /// Optional exclusive upper bound of the sequence window (the same in both directions).
         #[arg(long)]
         end_seq: Option<u64>,
         /// Optional item limit.
         #[arg(long)]
         limit: Option<u64>,
-        /// Range direction.
+        /// Result ordering: `reverse` returns the same window, newest first.
         #[arg(long, value_enum, default_value_t = CliEventDirection::Forward)]
         direction: CliEventDirection,
         /// Optional event type filter.
@@ -1469,13 +1469,13 @@ pub(crate) enum EventCommand {
     RangeTime {
         /// Inclusive start timestamp.
         start_ts: u64,
-        /// Optional inclusive end timestamp.
+        /// Optional exclusive end timestamp (a half-open window, like `event range --end-seq`).
         #[arg(long)]
         end_ts: Option<u64>,
         /// Optional item limit.
         #[arg(long)]
         limit: Option<u64>,
-        /// Range direction.
+        /// Result ordering: `reverse` returns the same window, newest first.
         #[arg(long, value_enum, default_value_t = CliEventDirection::Forward)]
         direction: CliEventDirection,
         /// Optional event type filter.
@@ -1532,7 +1532,7 @@ pub(crate) enum GraphCommand {
     },
     /// List graphs.
     List {
-        /// Optional graph cursor.
+        /// Optional exclusive graph cursor.
         #[arg(long)]
         cursor: Option<String>,
         /// Optional item limit.
@@ -1620,7 +1620,7 @@ pub(crate) enum GraphCommand {
         /// Optional node prefix.
         #[arg(long)]
         prefix: Option<String>,
-        /// Optional node cursor.
+        /// Optional exclusive node cursor.
         #[arg(long)]
         cursor: Option<String>,
         /// Optional item limit.
@@ -1715,7 +1715,7 @@ pub(crate) enum GraphCommand {
         /// Optional edge type filter.
         #[arg(long)]
         edge_type: Option<String>,
-        /// Optional continuation cursor.
+        /// Optional exclusive continuation cursor.
         #[arg(long)]
         cursor: Option<String>,
         /// Optional item limit.
@@ -1741,7 +1741,7 @@ pub(crate) enum GraphCommand {
         graph: String,
         /// Object type name.
         object_type: String,
-        /// Optional node cursor.
+        /// Optional exclusive node cursor.
         #[arg(long)]
         cursor: Option<String>,
         /// Optional item limit.
