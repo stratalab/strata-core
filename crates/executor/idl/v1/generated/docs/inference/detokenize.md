@@ -1,7 +1,7 @@
 ---
 title: "Detokenize token ids"
 description: "Detokenize token ids with a local model."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: inference
 ---
 

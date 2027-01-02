@@ -4,6 +4,98 @@ All notable changes to StrataDB are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.9] - 2027-01-02
+
+A release for the problems a new user hits first. Branch forks have one
+mechanism now: a fork flushes its source and shares its tables instead of
+copying rows, so a fork is cheap at any size, forks of forks stay cheap, and
+a database with live forks reclaims its write-ahead log again. Clean close and
+drop wait for their background work, so an immediate reopen no longer trips
+over the old session's writer lock. Event pages, branch merges and branch
+compares now cost what they return rather than the size of the log or the
+branch. Errors and help text were reworked so every code carries its own
+message and hint.
+
+No database-format change: 1.2.9 opens databases 1.2.8 wrote, fork children
+included, and 1.2.8 opens databases 1.2.9 writes. A database from a release
+before 1.2.8 that holds a copied fork child is no longer supported: that child
+may open with only its own commits (#3952).
+
+### Added
+
+- **`strata branch diff-summary A B`** (`branch.diff_summary`) counts what
+  `branch diff` would list — added, removed and modified, per primitive and
+  space — without listing it. It reads a page of each branch at a time, so
+  its memory stays small however far two branches have drifted (#3168).
+
+### Changed
+
+- **One fork mechanism.** A fork flushes its source and references the
+  source's tables; no fork copies rows any more (#3915, #3475, #3913, #3918).
+  - A fork shares the source's tables instead of copying its rows, so its
+    cost no longer grows with the source (#3475). It flushes the source
+    first, in the caller's thread. If the source's own background work holds
+    it, the fork waits up to 5 s, then fails with
+    `failed_precondition.storage_api.state` (#3947).
+  - A fork of a fork references its source's chain instead of copying it
+    (#3913). Past 15 levels, a fork materializes its source first, so chains
+    stay bounded (#3917).
+  - A fork source can be deleted while its children live; each child keeps
+    what it inherited. `failed_precondition.engine.branch_has_children` is
+    retired (#3952).
+  - A fork that fails part-way removes the child it created, and the branch
+    name stays usable (#3951, #3954).
+- **Every engine error code declares its own message and hint.** Before, some
+  text was inferred from the code's spelling and described a different
+  condition. Codes and classes are unchanged; match on those, not on text
+  (#3223).
+- **A vector filter value may be a plain JSON scalar**, and a refused filter
+  names the JSON it wants (#3121).
+- **Help and guides say what the commands do.** `branch create` says its
+  branch cannot be merged and points at `branch fork` (#3203); promotion's
+  direct-parent rule and the route for a grandchild are documented (#3178);
+  `event range` help states the window the catalog states (#3119); the agents
+  guide counts five primitives and lists wire-only commands apart (#2570); the
+  README names only the reads that accept `--as-of` (#3905); every version the
+  packaged README or agent skill names is the version being built (#3453).
+- **Homebrew installs `strata` from a tap-local formula**, and brew redirects
+  name the installed formula (#3224).
+
+### Fixed
+
+- **After a fork, every command took seconds** on a database whose first
+  session was small: a branch recovered from its snapshot alone never flushed
+  durably again (#3903, #3864).
+- **A live fork stopped WAL reclaim**, so the WAL grew every session and every
+  open replayed all of it (#3916).
+- **Opening a database with a large fork child** re-probed the child's whole
+  stack once per row: 3.9 s per command at 90k rows (#3906).
+- **Installing a table checked each row against every earlier table**, a
+  quadratic cost on snapshot install (#3911).
+- **Event list and range pages** scanned the whole log: a 40-event page took
+  3.6 ms at 2.9k events and grew with the log. A page now reads its rows and
+  one lookahead (#3736).
+- **Branch merge and merge preview** held every row of each side in memory;
+  they now hold a page of each side (#3904). `branch diff` reads the same way
+  (#3168).
+- **Paging past a run of deleted keys** re-walked the whole run on every page
+  (#3974).
+- **Clean close and drop.**
+  - A clean close joins its background workers: a detached worker can no
+    longer publish a table, or land a stale manifest, after the close returns
+    (#3869, #3753), and a worker panic is reported (#3754).
+  - Dropping a durable database waits for its workers, so an immediate reopen
+    no longer sees `writer_lock` (#3694).
+  - `hub clone` closes every database handle it opens (#3772).
+- **Fork materialization.** A materialized child republishes its view, so a
+  deleted source's tables leave at the close (#3922); a claimed
+  materialization defers at close instead of failing it (#3928); a deleted
+  or recreated branch's queued materialization is cancelled (#3934); one that
+  races a sweep defers (#3940); and it builds with the configured codec,
+  filter and block size (#3927).
+- **The cache memory cap** counts each resident table once, including tables
+  only a fork child keeps alive (#3912).
+
 ## [1.2.8] - 2026-12-08
 
 A correctness release for time travel, branch forks and crash recovery.

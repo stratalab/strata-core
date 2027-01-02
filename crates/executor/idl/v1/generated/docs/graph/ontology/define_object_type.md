@@ -1,7 +1,7 @@
 ---
 title: "Define graph object type"
 description: "Define a graph object type."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: graph
 ---
 

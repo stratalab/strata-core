@@ -1,7 +1,7 @@
 ---
 title: "Read sanitized config"
 description: "Read sanitized configuration facts."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: admin
 ---
 

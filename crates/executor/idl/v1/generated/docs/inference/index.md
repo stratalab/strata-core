@@ -1,7 +1,7 @@
 ---
 title: "inference commands"
 description: "Command reference for the inference family."
-source: strata-core@1.2.8
+source: strata-core@1.2.9
 section: inference
 ---
 
