@@ -50,6 +50,12 @@ const DIVERGENT_NAMES: &[(&str, &str, &str, &str)] = &[
     ("branch", "diff", "compare", "the CLI borrows git's noun; the engine states the operation"),
     (
         "branch",
+        "diff_summary",
+        "compare_summary",
+        "the count-only form of `diff`, named as `diff` is",
+    ),
+    (
+        "branch",
         "fork",
         "fork_current",
         "the engine qualifies the default fork point; #3147 kept fork_current over create_from_head",

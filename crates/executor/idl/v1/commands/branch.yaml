@@ -56,6 +56,25 @@ commands:
         - requests/v1/branches/create.json
       request: requests/v1/branches/diff.json
       response: responses/v1/branches/diff.json
+  - id: branch.diff_summary
+    kind: read.status
+    title: Count branch differences
+    input: Command::BranchDiffSummary
+    output: Output::BranchComparisonSummary
+    response_model: StatusResponse<{payload}>
+    prose: commands/branch.diff_summary.md
+    display:
+      fields:
+        - field: /data/branch_a
+        - field: /data/branch_b
+        - field: /data/spaces
+          as: table
+    fixtures:
+      setup:
+        - requests/v1/kv/put.json
+        - requests/v1/branches/create.json
+      request: requests/v1/branches/diff_summary.json
+      response: responses/v1/branches/diff_summary.json
   - id: branch.merge
     kind: mutation.merge
     title: Promote branch

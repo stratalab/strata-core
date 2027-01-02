@@ -1065,6 +1065,70 @@
       }
     },
     {
+      "id": "branch.diff_summary",
+      "family": "branch",
+      "op": "diff_summary",
+      "kind": "read.status",
+      "title": "Count branch differences",
+      "summary": "Count how many entities differ between two branches, per primitive and space.",
+      "description": "Counts the authored entities that differ between two branches, grouped by\ncapability and space: how many are `added` on `branch_b`, `removed` relative to\n`branch_a`, and `modified` on both sides. It is the same comparison as\n`branch.diff`, directional from `branch_a` to `branch_b`, and its counts are\nexactly the lengths of the lists `branch.diff` would report; only capabilities\nand spaces with at least one difference appear.\n\nThe summary holds the counts, never the entities, and reads each branch a page\nat a time, so its memory and output stay small however far two branches have\ndrifted. It still reads every entity of both branches, so its time grows with\nthe branches, not with the difference. Use `branch.diff` to see which entities\nchanged.\n\nDerived rows (search and vector indexes, graph reverse maps) are omitted. A\ngraph or space whose deletion is still being swept on a branch compares as\nabsent on that branch, exactly as a deleted one does. A missing branch is\nrejected with `not_found.engine.branch`.\n\nStatus commands return a scalar or compact status payload and do not mutate database state.",
+      "docs": "/docs/branch/diff_summary",
+      "cli": {
+        "path": [
+          "branch",
+          "diff-summary"
+        ],
+        "surface": "verb"
+      },
+      "mcp": {
+        "name": "strata_branch_diff_summary",
+        "description": "Use this when the user wants to know how far two branches have drifted — how many keys, documents, vectors, events, or graph nodes/edges/ontology were added, removed, or modified — without listing them."
+      },
+      "feature": "core",
+      "access": "read",
+      "input": "Command::BranchDiffSummary",
+      "wire": "branch_diff_summary",
+      "output": "Output::BranchComparisonSummary",
+      "outputs": [
+        "Output::BranchComparisonSummary"
+      ],
+      "wire_status": "stable",
+      "response_model": "StatusResponse<BranchComparisonSummaryItem>",
+      "commit": "none",
+      "pagination": "none",
+      "batch": "none",
+      "errors": [
+        {
+          "code": "failed_precondition.engine.runtime_closed",
+          "docs": "https://stratadb.org/e/failed_precondition.engine.runtime_closed"
+        },
+        {
+          "code": "not_found.engine.branch",
+          "docs": "https://stratadb.org/e/not_found.engine.branch"
+        },
+        {
+          "code": "invalid_argument.engine.branch_name",
+          "docs": "https://stratadb.org/e/invalid_argument.engine.branch_name"
+        },
+        {
+          "code": "invalid_argument.engine.branch_name_reserved",
+          "docs": "https://stratadb.org/e/invalid_argument.engine.branch_name_reserved"
+        }
+      ],
+      "fixtures": {
+        "request": "requests/v1/branches/diff_summary.json",
+        "response": "responses/v1/branches/diff_summary.json",
+        "setup": [
+          "requests/v1/kv/put.json",
+          "requests/v1/branches/create.json"
+        ]
+      },
+      "source": {
+        "command": "crates/executor/idl/v1/commands/branch.yaml",
+        "prose": "commands/branch.diff_summary.md"
+      }
+    },
+    {
       "id": "branch.fork",
       "family": "branch",
       "op": "fork",

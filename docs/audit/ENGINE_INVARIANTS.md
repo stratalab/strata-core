@@ -2241,7 +2241,7 @@ the scanned-row count per batch shape (`edge_batches_scan_nothing`,
 `single_delete_node_scans_the_node_degree`); `tests/engine_graph_batch_overlay.rs` pins
 that the overlay reproduces the whole-graph semantics without the testkit.
 
-### SCALE-014: A branch merge holds a page of each side; only its result grows with the diff
+### SCALE-014: A branch merge or comparison holds a page of each side; only its result grows with the diff
 
 Promotion and its preview read every promotable row of each space on three sides: the branch
 point (at its version or timestamp), the source and the target. They MUST read each side a
@@ -2255,25 +2255,39 @@ produced. The same walk serves every other whole-prefix question a merge asks:
 - `target_retains_vectors` and `source_carries_vectors` (`data/vector/adapter.rs`) return on
   the first vector that decides them.
 
+A comparison walks the same way (#3168). `differences` (`branch/compare.rs`) pairs two
+cursors per (space, capability) with `next_rows`, for every authored capability; each one's
+identity is also its key minus a constant space prefix. It feeds one `Tally`: `Entities`
+keeps the changed entities for `compare`, `Counts` keeps three integers for
+`compare_summary`. So `branch diff`'s output is O(diff), and `branch diff-summary`'s is
+O(spaces × capabilities), whatever the diff. Its time is still O(rows): both commands read
+every authored row of both branches. Only a comparison's rows come from its two views; the
+space list and the deletion marks (`pending_deletion_at`, `marked_graphs`) are read live,
+which is consistent only while a comparison holds the database exclusively
+(`Database::branches` takes `&mut self`). A comparison under a shared borrow must read them
+through its views.
+
 Each side reads from one snapshot (`read_view`), so a commit landing mid-walk is in all of a
 side's pages or in none. The merge's output — the changed entities, conflicts and mutations —
 is O(diff), as is the plan it commits. What may not grow with the database is the working set
 that produces them.
 
 Known exceptions:
-- `branch/compare.rs` still builds an identity map per (space, capability) on each side
-  (#3168);
 - collection configs (`collection_config_rows`) and space lists are read whole, O(collections)
-  and O(spaces).
+  and O(spaces);
+- a comparison reads each space's graph metadata whole to find the graphs a deletion marks
+  (`marked_graphs`), O(graphs).
 
 A paged walk is linear only because a limited storage scan stops at its `limit`-th returned
 row, tombstones included (MVCC-010, #3974). A source that deleted a large space otherwise
 re-walks its tombstone run on every page. A `scan_prefix(..., None)` or a whole-prefix
-`BTreeMap` / `BTreeSet` reintroduced on a merge or preview path is the violation.
+`BTreeMap` / `BTreeSet` reintroduced on a merge, preview or compare path is the violation.
 
-**Audit**: Grep `branch/preview.rs`, `branch/promote.rs` and `data/vector/adapter.rs` for
+**Audit**: Grep `branch/preview.rs`, `branch/promote.rs`, `branch/compare.rs` and
+`data/vector/adapter.rs` for
 `scan_prefix(` with a `None` limit and for maps built from a scan: each must be one of the
-named exceptions. Verify `three_way` opens one `read_view` per side before its loop, and that
+named exceptions. Verify `three_way` and `differences` each open one `read_view` per side
+before their loops, and that
 `PrefixCursor::peek` reads at most `MERGE_SCAN_PAGE` rows per call and moves its cursor only
 after a successful read. Verify `next_rows` errors rather than returning no row on every
 side. Tests (`branch/merge_memory_tests.rs`, in-crate so the mutation lane builds the
@@ -2284,7 +2298,12 @@ the merge's outcome beside it:
 - `a_source_deleted_space_is_kept_on_the_first_live_target_row`;
 - `a_source_deleted_space_is_kept_past_target_tombstones_and_only_for_a_live_row`;
 - `a_collection_the_source_deleted_is_planned_a_page_at_a_time`;
-- `a_reshaped_collection_the_source_adds_to_is_planned_a_page_at_a_time`.
+- `a_reshaped_collection_the_source_adds_to_is_planned_a_page_at_a_time`;
+- `a_comparison_and_its_summary_read_each_side_a_page_at_a_time`.
+
+`compare_summary_counts_exactly_what_compare_reports` (`tests/branch_compare.rs`) holds the
+summary's counts equal to the comparison's list lengths, in both directions and as of a past
+instant.
 
 ---
 

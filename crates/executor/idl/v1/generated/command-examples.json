@@ -190,6 +190,47 @@
         "note": "reports the key-value change and the new vector, grouped by capability"
       }
     ],
+    "branch.diff_summary": [
+      {
+        "in": "strata kv put config base",
+        "out": "created config",
+        "reproducible": true
+      },
+      {
+        "in": "strata kv put stale old",
+        "out": "created stale",
+        "reproducible": true
+      },
+      {
+        "in": "strata branch fork default experiment",
+        "out": "forked experiment from default",
+        "reproducible": true
+      },
+      {
+        "in": "strata command run --command-json '{\"branch\":\"experiment\",\"key\":\"Y29uZmln\",\"type\":\"kv_put\",\"value\":\"dHVuZWQ=\"}'",
+        "out": "updated config",
+        "reproducible": true,
+        "note": "modify an entry on the fork"
+      },
+      {
+        "in": "strata command run --command-json '{\"branch\":\"experiment\",\"key\":\"ZnJlc2g=\",\"type\":\"kv_put\",\"value\":\"bmV3\"}'",
+        "out": "created fresh",
+        "reproducible": true,
+        "note": "add one"
+      },
+      {
+        "in": "strata command run --command-json '{\"branch\":\"experiment\",\"key\":\"c3RhbGU=\",\"type\":\"kv_delete\"}'",
+        "out": "deleted stale",
+        "reproducible": true,
+        "note": "and remove one"
+      },
+      {
+        "in": "strata branch diff-summary default experiment",
+        "out": "branch_a  default\nbranch_b  experiment\nspaces\n  ADDED  CAPABILITY  MODIFIED  REMOVED  SPACE\n      1  kv                 1        1  default",
+        "reproducible": true,
+        "note": "one added, one removed, one modified, without listing them"
+      }
+    ],
     "branch.fork": [
       {
         "in": "strata branch fork default experiment",

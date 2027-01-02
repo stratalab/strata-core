@@ -678,6 +678,18 @@ pub(crate) enum BranchCommand {
         #[arg(long)]
         as_of: Option<u64>,
     },
+    /// Count what differs between two branches, per primitive and space.
+    DiffSummary {
+        /// The first branch (the `A` side).
+        branch_a: String,
+        /// The second branch (the `B` side).
+        branch_b: String,
+        /// Compare each branch as of a position on the logical commit
+        /// timeline: the `timestamp` from `history` output, not the
+        /// `version`. This is a per-commit counter, never a calendar date.
+        #[arg(long)]
+        as_of: Option<u64>,
+    },
     /// Promote one branch's changes into another.
     ///
     /// The two branches must be a direct parent and child: one forked from
@@ -2581,6 +2593,7 @@ pub(crate) mod tests {
         "branch create",
         "branch delete",
         "branch diff",
+        "branch diff-summary",
         "branch fork",
         "branch get",
         "branch list",

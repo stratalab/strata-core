@@ -16,9 +16,9 @@ use serde_json::json;
 
 use super::preview::MERGE_SCAN_PAGE;
 use crate::{
-    BranchName, CacheOpenOptions, ConflictKind, Database, EventPayload, EventType, GraphName,
-    KvKey, KvValue, ProductSpace, PromotionStrategy, VectorCollectionName, VectorConfig,
-    VectorDistanceMetric, VectorEmbedding, VectorKey,
+    BranchName, BranchStateSelector, CacheOpenOptions, ComparedCapability, ConflictKind, Database,
+    EventPayload, EventType, GraphName, KvKey, KvValue, ProductSpace, PromotionStrategy,
+    VectorCollectionName, VectorConfig, VectorDistanceMetric, VectorEmbedding, VectorKey,
 };
 
 /// Far more rows than one page, so a whole-prefix scan cannot pass.
@@ -468,5 +468,85 @@ fn a_reshaped_collection_the_source_adds_to_is_planned_a_page_at_a_time() {
             .iter()
             .any(|conflict| conflict.kind() == ConflictKind::IncompatibleCollection),
         "the source's old-shape vector would land in the reshaped collection"
+    );
+}
+
+/// A comparison and its summary hold a page of each side too, and the summary
+/// counts the entities the comparison lists (#3168).
+#[test]
+fn a_comparison_and_its_summary_read_each_side_a_page_at_a_time() {
+    let mut database = open_cache_database();
+    {
+        let mut kv = database
+            .kv(branch("default"), space("default"))
+            .expect("KV opens");
+        for index in 0..ROWS {
+            kv.put(key(index), KvValue::new(b"base".to_vec()))
+                .expect("base put");
+        }
+    }
+    fork_feature(&mut database);
+    {
+        let mut kv = database
+            .kv(branch("feature"), space("default"))
+            .expect("KV opens");
+        kv.put(key(1_500), KvValue::new(b"feature".to_vec()))
+            .expect("modify");
+        kv.delete(key(7)).expect("remove");
+        kv.put(key(9_999), KvValue::new(b"feature".to_vec()))
+            .expect("add");
+    }
+
+    database.reset_scanned_rows_for_test();
+    let comparison = database
+        .branches()
+        .expect("branch service opens")
+        .compare(
+            &branch("default"),
+            &branch("feature"),
+            BranchStateSelector::Current,
+        )
+        .expect("compare succeeds");
+    assert_eq!(
+        database.largest_scan_for_test(),
+        page(),
+        "the most rows compare pulled in one scan: a comparison reads a page"
+    );
+    let [kv] = comparison.comparisons() else {
+        panic!("one capability differs: {comparison:?}");
+    };
+    let identities = |entities: &[crate::ComparedEntity]| {
+        entities
+            .iter()
+            .map(|entity| entity.identity().to_vec())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(identities(kv.added()), [b"k09999".to_vec()]);
+    assert_eq!(identities(kv.removed()), [b"k00007".to_vec()]);
+    assert_eq!(identities(kv.modified()), [b"k01500".to_vec()]);
+
+    database.reset_scanned_rows_for_test();
+    let summary = database
+        .branches()
+        .expect("branch service opens")
+        .compare_summary(
+            &branch("default"),
+            &branch("feature"),
+            BranchStateSelector::Current,
+        )
+        .expect("summary succeeds");
+    assert_eq!(
+        database.largest_scan_for_test(),
+        page(),
+        "the most rows the summary pulled in one scan: a comparison reads a page"
+    );
+    let [counts] = summary.comparisons() else {
+        panic!("one capability differs: {summary:?}");
+    };
+    assert_eq!(counts.space(), &space("default"));
+    assert_eq!(counts.capability(), ComparedCapability::Kv);
+    assert_eq!(
+        (counts.added(), counts.removed(), counts.modified()),
+        (1, 1, 1)
     );
 }

@@ -16,9 +16,9 @@ use crate::persistence::{
 
 use super::BranchName;
 use crate::api::{
-    BranchCleanupSummary, BranchComparison, BranchCreateOutcome, BranchDeleteOutcome,
-    BranchPreview, BranchStateSelector, BranchSummary, ComparedCapability, ConflictKind,
-    PromotionOutcome, PromotionStrategy,
+    BranchCleanupSummary, BranchComparison, BranchComparisonSummary, BranchCreateOutcome,
+    BranchDeleteOutcome, BranchPreview, BranchStateSelector, BranchSummary, ComparedCapability,
+    ConflictKind, PromotionOutcome, PromotionStrategy,
 };
 
 /// Service for product branch operations.
@@ -244,27 +244,37 @@ impl<'a> BranchService<'a> {
         selector: BranchStateSelector,
     ) -> Result<BranchComparison, EngineError> {
         self.control.require_healthy()?;
-        let record_a = self
-            .control
-            .lookup_branch(branch_a)
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::not_found(
-                    "not_found.engine.branch",
-                    format!("branch `{branch_a}` does not exist"),
-                )
-            })?;
-        let record_b = self
-            .control
-            .lookup_branch(branch_b)
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::not_found(
-                    "not_found.engine.branch",
-                    format!("branch `{branch_b}` does not exist"),
-                )
-            })?;
+        let record_a = self.compared_record(branch_a)?;
+        let record_b = self.compared_record(branch_b)?;
         super::compare::compare_records(self.persistence, &record_a, &record_b, selector)
+    }
+
+    /// How far two branches have drifted: how many authored entities
+    /// [`Self::compare`] would report added, removed and modified, per
+    /// capability and space, without the entities. The same comparison,
+    /// directional from `branch_a` to `branch_b`; it reads a page of each
+    /// branch at a time and keeps only the counts, so polling it costs no
+    /// memory in proportion to the branches or their differences (#3168).
+    pub fn compare_summary(
+        &mut self,
+        branch_a: &BranchName,
+        branch_b: &BranchName,
+        selector: BranchStateSelector,
+    ) -> Result<BranchComparisonSummary, EngineError> {
+        self.control.require_healthy()?;
+        let record_a = self.compared_record(branch_a)?;
+        let record_b = self.compared_record(branch_b)?;
+        super::compare::compare_summary_records(self.persistence, &record_a, &record_b, selector)
+    }
+
+    /// The catalog record of a branch being compared.
+    fn compared_record(&self, branch: &BranchName) -> Result<BranchCatalogRecord, EngineError> {
+        self.control.lookup_branch(branch).cloned().ok_or_else(|| {
+            EngineError::not_found(
+                "not_found.engine.branch",
+                format!("branch `{branch}` does not exist"),
+            )
+        })
     }
 
     /// Previews promoting `source` into `target`: derives the branch point from

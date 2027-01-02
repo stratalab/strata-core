@@ -1,0 +1,20 @@
+caption: Count how far a fork has drifted from the branch it came from.
+steps:
+  - call: kv.put
+    args: { key: config, value: base }
+  - call: kv.put
+    args: { key: stale, value: old }
+  - call: branch.fork
+    args: { source: default, branch: experiment }
+  - call: kv.put
+    args: { key: config, value: tuned, branch: experiment }
+    note: modify an entry on the fork
+  - call: kv.put
+    args: { key: fresh, value: new, branch: experiment }
+    note: add one
+  - call: kv.delete
+    args: { key: stale, branch: experiment }
+    note: and remove one
+  - call: branch.diff_summary
+    args: { branch_a: default, branch_b: experiment }
+    note: one added, one removed, one modified, without listing them

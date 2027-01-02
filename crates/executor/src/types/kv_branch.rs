@@ -746,6 +746,105 @@ impl BranchComparisonItem {
     }
 }
 
+/// How many entities differ for one capability within one space: the counts
+/// of a [`SpaceComparisonItem`], without the entities.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "idl-tooling", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SpaceComparisonSummaryItem {
+    space: String,
+    capability: ComparedCapability,
+    added: u64,
+    removed: u64,
+    modified: u64,
+}
+
+impl SpaceComparisonSummaryItem {
+    /// Creates a space comparison summary item.
+    pub const fn new(
+        space: String,
+        capability: ComparedCapability,
+        added: u64,
+        removed: u64,
+        modified: u64,
+    ) -> Self {
+        Self {
+            space,
+            capability,
+            added,
+            removed,
+            modified,
+        }
+    }
+
+    /// Returns the space this summary covers.
+    pub fn space(&self) -> &str {
+        &self.space
+    }
+
+    /// Returns the capability this summary covers.
+    pub const fn capability(&self) -> ComparedCapability {
+        self.capability
+    }
+
+    /// How many entities are present on branch B but not branch A.
+    pub const fn added(&self) -> u64 {
+        self.added
+    }
+
+    /// How many entities are present on branch A but not branch B.
+    pub const fn removed(&self) -> u64 {
+        self.removed
+    }
+
+    /// How many entities are present on both branches with differing values.
+    pub const fn modified(&self) -> u64 {
+        self.modified
+    }
+}
+
+/// How far two branches have drifted, exposed through the command boundary:
+/// a [`BranchComparisonItem`]'s counts without its entities.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "idl-tooling", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BranchComparisonSummaryItem {
+    branch_a: String,
+    branch_b: String,
+    spaces: Vec<SpaceComparisonSummaryItem>,
+}
+
+impl BranchComparisonSummaryItem {
+    /// Creates a branch comparison summary item.
+    pub const fn new(
+        branch_a: String,
+        branch_b: String,
+        spaces: Vec<SpaceComparisonSummaryItem>,
+    ) -> Self {
+        Self {
+            branch_a,
+            branch_b,
+            spaces,
+        }
+    }
+
+    /// Returns the first branch of the comparison (the `A` side).
+    pub fn branch_a(&self) -> &str {
+        &self.branch_a
+    }
+
+    /// Returns the second branch of the comparison (the `B` side).
+    pub fn branch_b(&self) -> &str {
+        &self.branch_b
+    }
+
+    /// Returns the per-capability, per-space summaries that count at least
+    /// one difference.
+    pub fn spaces(&self) -> &[SpaceComparisonSummaryItem] {
+        &self.spaces
+    }
+}
+
 /// The conflict-resolution strategy for a promotion, exposed through the command
 /// boundary.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
