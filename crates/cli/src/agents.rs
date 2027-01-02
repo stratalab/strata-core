@@ -745,6 +745,16 @@ mod surface_guard {
             wire_only > 0,
             "the catalog has wire-only commands to hold apart"
         );
+        // The header's counts are the catalog's, split the same way.
+        let verbs = catalog.commands().len() - wire_only;
+        assert!(
+            guide.contains(&format!("{verbs} are CLI verbs")),
+            "verb count"
+        );
+        assert!(
+            guide.contains(&format!("The other {wire_only} have no CLI verb")),
+            "wire-only count"
+        );
     }
 
     /// #2570: doctor takes its database as the global target, so the guide's
