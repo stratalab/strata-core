@@ -6,7 +6,7 @@ use serde_json::json;
 use strata_core::Timestamp;
 use strata_engine::{
     Database, EngineErrorClass, EventBatchAppendEntry, EventPayload, EventRangeDirection,
-    EventRangePage, EventSequence, EventService, EventType,
+    EventRangePage, EventSequence, EventService, EventType, EventVersionedRecord,
 };
 
 use common::{branch, open_cache_database, open_durable_database, space};
@@ -1274,6 +1274,206 @@ fn assert_empty_range(page: strata_engine::EngineResult<EventRangePage>) {
     assert!(page.events().is_empty());
     assert!(!page.has_more());
     assert!(page.cursor().is_none());
+}
+
+/// Every page shape equals the log it pages, read back event by event (#3736).
+///
+/// Pages seek: an untyped page from its cursor, a typed page through the type
+/// index, a reverse page in windows back from the end. The reference here
+/// uses none of that — it is `get`/`get_at` at every sequence below the log's
+/// length — so a seek that starts, stops or filters in the wrong place shows
+/// up as a page that differs from it. The log has three types at uneven
+/// density, a forced space delete that restarts its sequences over a longer
+/// old log, and a commit to read it as of.
+#[test]
+fn every_event_page_shape_matches_the_log_read_event_by_event() {
+    run_database_modes(|database| {
+        let (latest, old, then) = seed_restarted_log(database);
+        let mut events = event_service(database, "default", "tenant_a");
+        check_list_pages(&mut events, &latest, None);
+        check_list_pages(&mut events, &old, Some(then));
+        check_range_pages(&mut events, &latest);
+    });
+}
+
+const PAGE_TYPES: [Option<&str>; 5] = [None, Some("a"), Some("b"), Some("c"), Some("absent")];
+const PAGE_LIMITS: [Option<usize>; 6] = [None, Some(1), Some(2), Some(3), Some(7), Some(100)];
+
+/// A log of 23 events in three types at uneven density, forced-deleted and
+/// restarted with 11 events typed one step off: the latest log and the old
+/// one read back event by event, and the commit that ended the old one.
+fn seed_restarted_log(
+    database: &mut Database,
+) -> (
+    Vec<EventVersionedRecord>,
+    Vec<EventVersionedRecord>,
+    Timestamp,
+) {
+    let kind = |index: u64| match index % 5 {
+        0 | 3 => "a",
+        1 => "b",
+        _ => "c",
+    };
+    let mut then = None;
+    {
+        let mut events = event_service(database, "default", "tenant_a");
+        for index in 0..23 {
+            let appended = events
+                .append(event_type(kind(index)), payload(json!({"old": index})))
+                .expect("old append succeeds");
+            then = Some(appended.commit().timestamp());
+        }
+    }
+    let then = then.expect("the old log has events");
+    database
+        .spaces(branch("default"))
+        .expect("space service opens")
+        .delete(&space("tenant_a"), true)
+        .expect("forced space delete succeeds");
+    let mut events = event_service(database, "default", "tenant_a");
+    for index in 0..11 {
+        events
+            .append(event_type(kind(index + 1)), payload(json!({"new": index})))
+            .expect("new append succeeds");
+    }
+    let latest = (0..11)
+        .map(|sequence| {
+            events
+                .get(EventSequence::new(sequence))
+                .expect("point read")
+                .expect("the new log is dense")
+        })
+        .collect();
+    let old = (0..23)
+        .map(|sequence| {
+            events
+                .get_at(EventSequence::new(sequence), then)
+                .expect("point read as of")
+                .expect("the old log is dense")
+        })
+        .collect();
+    (latest, old, then)
+}
+
+/// The page a read of `matching` events with `limit` must return.
+fn expected_page(
+    mut matching: Vec<EventVersionedRecord>,
+    limit: Option<usize>,
+) -> (Vec<EventVersionedRecord>, bool, Option<EventSequence>) {
+    let has_more = limit.is_some_and(|limit| matching.len() > limit);
+    if let Some(limit) = limit {
+        matching.truncate(limit);
+    }
+    let cursor = has_more.then(|| matching.last().expect("a page").sequence());
+    (matching, has_more, cursor)
+}
+
+fn page_parts(page: &EventRangePage) -> (Vec<EventVersionedRecord>, bool, Option<EventSequence>) {
+    (page.events().to_vec(), page.has_more(), page.cursor())
+}
+
+/// `list_page` — and, for latest reads, `get_by_type` — for every type,
+/// cursor and limit, against `log` read as of `as_of`.
+fn check_list_pages(
+    events: &mut EventService<'_>,
+    log: &[EventVersionedRecord],
+    as_of: Option<Timestamp>,
+) {
+    let length = u64::try_from(log.len()).expect("length fits");
+    for name in PAGE_TYPES {
+        let filter = name.map(event_type);
+        let afters = std::iter::once(None)
+            .chain((0..=length + 1).map(|after| Some(EventSequence::new(after))));
+        for after in afters {
+            for limit in PAGE_LIMITS {
+                let matching = log
+                    .iter()
+                    .filter(|event| {
+                        filter
+                            .as_ref()
+                            .is_none_or(|kind| event.event_type() == kind)
+                            && after.is_none_or(|after| event.sequence() > after)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let page = events
+                    .list_page(filter.as_ref(), after, limit, as_of)
+                    .expect("list page succeeds");
+                assert_eq!(
+                    page_parts(&page),
+                    expected_page(matching.clone(), limit),
+                    "list_page(type {name:?}, after {after:?}, limit {limit:?}, as_of {as_of:?})"
+                );
+                if let (Some(kind), None) = (filter.as_ref(), as_of) {
+                    let by_type = events
+                        .get_by_type(kind, after, limit)
+                        .expect("typed read succeeds");
+                    assert_eq!(
+                        by_type,
+                        expected_page(matching, limit).0,
+                        "get_by_type({kind}, after {after:?}, limit {limit:?})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `range` in both directions for every type, window and limit, against the
+/// latest log.
+fn check_range_pages(events: &mut EventService<'_>, latest: &[EventVersionedRecord]) {
+    let length = u64::try_from(latest.len()).expect("length fits");
+    let starts = [0, 1, 2, 5, length - 1, length, length + 3];
+    let ends = [
+        None,
+        Some(0),
+        Some(1),
+        Some(4),
+        Some(length - 1),
+        Some(length),
+        Some(40),
+    ];
+    for name in PAGE_TYPES {
+        let filter = name.map(event_type);
+        for (start, end, limit, direction) in starts.into_iter().flat_map(|start| {
+            ends.into_iter().flat_map(move |end| {
+                PAGE_LIMITS.into_iter().flat_map(move |limit| {
+                    [EventRangeDirection::Forward, EventRangeDirection::Reverse]
+                        .map(|direction| (start, end, limit, direction))
+                })
+            })
+        }) {
+            let mut matching = latest
+                .iter()
+                .filter(|event| {
+                    let sequence = event.sequence().as_u64();
+                    sequence >= start
+                        && end.is_none_or(|end| sequence < end)
+                        && filter
+                            .as_ref()
+                            .is_none_or(|kind| event.event_type() == kind)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if direction == EventRangeDirection::Reverse {
+                matching.reverse();
+            }
+            let page = events
+                .range(
+                    EventSequence::new(start),
+                    end.map(EventSequence::new),
+                    limit,
+                    direction,
+                    filter.as_ref(),
+                )
+                .expect("range succeeds");
+            assert_eq!(
+                page_parts(&page),
+                expected_page(matching, limit),
+                "range({start}..{end:?}, type {name:?}, limit {limit:?}, {direction:?})"
+            );
+        }
+    }
 }
 
 fn run_database_modes(exercise: fn(&mut Database)) {

@@ -11,7 +11,7 @@
 > **Maintenance**: Update when the *architecture* changes, not when code is refactored.
 > If a new compaction strategy is added, add invariants for it. If a function is renamed, do nothing.
 >
-> **Categories**: LSM (9), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (19, one retired), SCALE (14), DUR (22), NAME (6) = 105 entries, 104 active
+> **Categories**: LSM (9), CMP (8), COW (9), MVCC (10), ACID (8), ARCH (20, one retired), SCALE (14), DUR (22), NAME (6) = 106 entries, 105 active
 >
 > **2026-08-19 V1 refresh**: a four-way audit of every entry against the post-promotion codebase
 > re-anchored the pre-V1 families (LSM/CMP/COW/MVCC/ACID/ARCH/SCALE) to V1 mechanisms, retired
@@ -1945,6 +1945,51 @@ cache mode), `interrupted_create_rolled_back_at_reopen_leaves_the_name_reusable`
 `interrupted_fork_rolled_back_at_reopen_leaves_the_name_reusable`
 (`tests/control_plane_lifecycle.rs`, durable). Origin: U12 (`roll_back_forked_branch`); #3951;
 #3954; #3946.
+
+### ARCH-020: An event log's type index names every live event, and no live event lies at or above its head's next sequence
+
+An event log is three row classes: the events (`RowClass::Event`, keyed by big-endian
+sequence), the type index (`RowClass::EventIndex`, keyed `type ‖ sequence`, one row per
+event) and the log's head (`RowClass::EventMetadata`, carrying `next_sequence` and the chain's
+head hash). Every commit that puts an event puts its index row and the rewritten head in the
+same batch, the head's `next_sequence` past every event it counts: `batch_append` and
+`replay_append` (`data/event/service.rs`; clone-artifact import appends through
+`replay_append`). Nothing else writes these classes — events are not promotable
+(`EventBranchAdapter::supports_promotion` is `false`), and a fork inherits all three
+together. The space sweep is the only deleter, and it tombstones a log's events before its
+head and its index rows, in commits of `DELETE_CHUNK_ROWS` (ARCH-017).
+
+So at every version a reader can select, two things hold, and event pages rely on both
+(#3736). **Every live event has a live index row of its own type**: a typed page
+(`list_page`, `get_by_type(_at)`, a typed `range`) takes its membership from the index and
+reads each event it names, as `list_types` takes the log's types from it (#3595). **Every
+live event lies below the head's `next_sequence`**: `list_page` and `range` stop there, read
+in one view with the page (#3782), so the old log's tombstones above a restarted log's end
+are never read. The converse of the first does not hold mid-sweep: a delete part-way
+through its sweep, as a crash between chunks or an `as_of` between two of them sees it,
+leaves index rows naming events already tombstoned. A typed read treats such an event as
+absent, as it is, and reads on (`indexed_event_from_row`), so it returns what an untyped
+read of that type returns. An index row naming a live event of another type is corruption
+(`data_loss.engine.event_index_key`).
+
+The regression is an event put without its index row or its head in the same batch; a
+delete of any of the three classes outside the sweep; a sweep that tombstones index rows
+before events (a typed read would then miss events an untyped read still returns); or
+promotion carrying events without their index rows and head.
+
+**Audit**: In `data/event/service.rs`, each `event_address` put in `batch_append` and
+`replay_append` shares its mutation list with a `type_index_address` put for the same
+sequence and one `metadata_address` put. Grep `RowClass::Event`, `RowClass::EventIndex` and
+`RowClass::EventMetadata` in engine `src` outside tests: the only deleter is
+`data_delete_prefixes` (`control/space.rs`), which lists `Event` before `EventMetadata` and
+`EventIndex`. Verify `EventBranchAdapter::supports_promotion` is `false`, and that
+`list_page` reads the head in the same view as its scans. Tests:
+`every_event_page_shape_matches_the_log_read_event_by_event` (`tests/engine_event.rs`, cache
+and durable, across a forced delete that restarts the log);
+`a_typed_read_of_a_space_delete_part_way_through_pages_past_the_swept_events`,
+`a_typed_page_reads_past_tombstones_without_reading_past_its_lookahead` and
+`an_event_page_scans_exactly_its_rows_and_the_lookahead` (`data/event/page_work_tests.rs`);
+`an_indexed_event_is_read_from_its_own_row` (`data/event/service.rs`). Origin: #3595; #3736.
 
 ---
 

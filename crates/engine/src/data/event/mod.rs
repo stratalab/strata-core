@@ -5,6 +5,8 @@ mod adapter;
 mod concurrent_append_tests;
 mod hash;
 mod outcome;
+#[cfg(test)]
+mod page_work_tests;
 mod record;
 mod service;
 mod types;
