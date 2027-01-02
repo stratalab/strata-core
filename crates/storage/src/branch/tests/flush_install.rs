@@ -171,10 +171,10 @@ fn frozen_rows_match_tables_rejects_mutated_and_duplicated_rows() {
     ));
 }
 
-/// Truth table for `contains_internal_key` — the probe behind both install
-/// validation and the recovery fork-rebuild elision. One quadrant per home the
-/// key can live in (active, frozen, owned) plus the absent case, and an
-/// absent-key control against a populated stack.
+/// Truth table for `contains_internal_key`, which asks every owned table: the
+/// absence probe an install runs, asking only the tables its range overlaps
+/// (#3911). One quadrant per home the key can live in (active, frozen, owned)
+/// plus the absent case, and an absent-key control against a populated stack.
 #[test]
 fn contains_internal_key_probes_the_whole_local_stack() {
     let branch = branch_id(235);

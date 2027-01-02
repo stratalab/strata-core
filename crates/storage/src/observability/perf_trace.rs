@@ -75,6 +75,7 @@ pub struct StoragePerfSnapshot {
     append_batch_validate_ns: u64,
     append_insert_rows_ns: u64,
     append_absent_internal_key_checks: u64,
+    absent_internal_key_owned_table_probes: u64,
     mutable_insert_duplicate_checks: u64,
     commit_batches_prepared: u64,
     commit_user_mutation_rows: u64,
@@ -591,6 +592,12 @@ impl StoragePerfSnapshot {
     /// Internal-key absence checks performed before append/install.
     pub const fn append_absent_internal_key_checks(self) -> u64 {
         self.append_absent_internal_key_checks
+    }
+
+    /// Owned tables asked whether they hold keys an absence check is
+    /// checking (#3911).
+    pub const fn absent_internal_key_owned_table_probes(self) -> u64 {
+        self.absent_internal_key_owned_table_probes
     }
 
     /// Duplicate-key checks performed by mutable table insertion.
@@ -2677,6 +2684,8 @@ static APPEND_INSERT_ROWS_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
 static APPEND_ABSENT_INTERNAL_KEY_CHECKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
+static ABSENT_INTERNAL_KEY_OWNED_TABLE_PROBES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "perf-trace")]
 static MUTABLE_INSERT_DUPLICATE_CHECKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "perf-trace")]
 static COMMIT_BATCHES_PREPARED: AtomicU64 = AtomicU64::new(0);
@@ -3582,6 +3591,7 @@ pub fn reset() {
     APPEND_BATCH_VALIDATE_NS.store(0, Ordering::Relaxed);
     APPEND_INSERT_ROWS_NS.store(0, Ordering::Relaxed);
     APPEND_ABSENT_INTERNAL_KEY_CHECKS.store(0, Ordering::Relaxed);
+    ABSENT_INTERNAL_KEY_OWNED_TABLE_PROBES.store(0, Ordering::Relaxed);
     MUTABLE_INSERT_DUPLICATE_CHECKS.store(0, Ordering::Relaxed);
     COMMIT_BATCHES_PREPARED.store(0, Ordering::Relaxed);
     COMMIT_USER_MUTATION_ROWS.store(0, Ordering::Relaxed);
@@ -4022,6 +4032,8 @@ pub fn snapshot() -> StoragePerfSnapshot {
         append_batch_validate_ns: APPEND_BATCH_VALIDATE_NS.load(Ordering::Relaxed),
         append_insert_rows_ns: APPEND_INSERT_ROWS_NS.load(Ordering::Relaxed),
         append_absent_internal_key_checks: APPEND_ABSENT_INTERNAL_KEY_CHECKS
+            .load(Ordering::Relaxed),
+        absent_internal_key_owned_table_probes: ABSENT_INTERNAL_KEY_OWNED_TABLE_PROBES
             .load(Ordering::Relaxed),
         mutable_insert_duplicate_checks: MUTABLE_INSERT_DUPLICATE_CHECKS.load(Ordering::Relaxed),
         commit_batches_prepared: COMMIT_BATCHES_PREPARED.load(Ordering::Relaxed),
@@ -4762,6 +4774,17 @@ pub(crate) fn record_append_absent_internal_key_check() {
         return;
     }
     APPEND_ABSENT_INTERNAL_KEY_CHECKS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(not(feature = "perf-trace"))]
+pub(crate) fn record_absent_internal_key_owned_table_probe() {}
+
+#[cfg(feature = "perf-trace")]
+pub(crate) fn record_absent_internal_key_owned_table_probe() {
+    if !recording_enabled() {
+        return;
+    }
+    ABSENT_INTERNAL_KEY_OWNED_TABLE_PROBES.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(not(feature = "perf-trace"))]
