@@ -6,10 +6,10 @@
 //! the child. A source whose chain would not fit a child materializes its
 //! deepest layers first, so the chain the child references fits (#3917). The
 //! durable order is the source's manifest, the branch catalog, then the
-//! child's manifest; a failure at any step fails the fork
-//! and leaves no child. A crash between the catalog and the child's manifest
-//! leaves a catalog record with no manifest, which the next open reattaches
-//! (`reattach_fork_children`, `bootstrap.rs`).
+//! child's manifest; a failure at any step fails the fork and leaves no live
+//! child (`undo_failed_fork`). A crash between the catalog and the child's
+//! manifest leaves a catalog record with no manifest, which the next open
+//! reattaches (`reattach_fork_children`, `bootstrap.rs`).
 //!
 //! The fork lives outside `bootstrap.rs`, which the source guards keep free of
 //! maintenance: flushing and materializing the source are maintenance.
@@ -69,11 +69,23 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
             return Err(error);
         }
         if let Err(error) = self.publish_branch_catalog() {
-            self.undo_failed_fork(destination, previous, FailedForkPublish::BranchCatalog);
+            self.undo_failed_fork(
+                destination,
+                destination_generation,
+                created_at,
+                previous,
+                FailedForkPublish::BranchCatalog,
+            );
             return Err(error);
         }
         if let Err(error) = self.publish_fork_child_table_manifest(&outcome) {
-            self.undo_failed_fork(destination, previous, FailedForkPublish::ChildManifest);
+            self.undo_failed_fork(
+                destination,
+                destination_generation,
+                created_at,
+                previous,
+                FailedForkPublish::ChildManifest,
+            );
             return Err(error);
         }
         self.republish_all_branch_snapshots(); // BS2.3: publish the new/forked branch snapshot.
@@ -295,28 +307,50 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// can still have landed (a rename whose directory sync failed reports
     /// failure with the bytes in place), so the undo removes what the fork
     /// may have written, newest first: the child's manifest, then the child's
-    /// catalog entry, by republishing the catalog without it.
+    /// catalog entry, by republishing the catalog without it. A republish
+    /// that fails leaves the disk naming the child until the next catalog
+    /// publish, and an open before then reattaches it, so the fork records
+    /// health debt, which stops pruning: the source keeps the tables that
+    /// reattach references.
     ///
-    /// A manifest that cannot be removed keeps the child, in memory and in
-    /// the catalog: dropping it would leave a manifest naming a branch the
-    /// catalog does not, which every later open refuses. A republish that
-    /// fails leaves the disk naming the child until the next catalog publish,
-    /// and an open before then reattaches it. Either way the fork records
-    /// health debt, which stops pruning, so the source keeps the tables the
-    /// next open recovers the child over.
+    /// #3951: a manifest that cannot be removed may survive, and the catalog
+    /// cannot drop the branch it names: every later open would refuse a
+    /// manifest of a branch the catalog does not know. Nor can the child stay
+    /// live: it would be a layered branch whose manifest may not be durable,
+    /// which a crash empties once the child has committed or a checkpoint has
+    /// recorded its base. So the fork deletes the child, at the generation it
+    /// forked: no engine path commits to a deleted branch, no checkpoint
+    /// records it, and its manifest is dead. The fork holds the child's
+    /// publish slot, so the delete leaves the manifest for the next open to
+    /// remove (#3834), or the next fork of the id. The generation is spent, so
+    /// a retry forks at the next one (ARCH-019). A delete whose publish fails
+    /// leaves the disk naming the live child, as a republish that fails does,
+    /// and records debt for the same reason.
     fn undo_failed_fork(
         &mut self,
         destination: BranchId,
+        destination_generation: CommitBranchGeneration,
+        created_at: Option<CommitVersion>,
         previous: LifecycleForkDestinationRecord,
         failed: FailedForkPublish,
     ) {
         if failed == FailedForkPublish::ChildManifest
             && self.remove_stale_fork_child_manifest(destination).is_err()
         {
-            self.republish_all_branch_snapshots();
-            self.record_failed_fork_debt(
-                "a failed fork's child manifest could not be removed; the child stays",
-            );
+            // Deleted at the version it was created at: no caller saw it.
+            if self
+                .tombstone_branch(
+                    destination,
+                    CommitBranchGenerationGuard::exact(destination_generation),
+                    created_at,
+                )
+                .is_err()
+            {
+                self.record_failed_fork_debt(
+                    "a failed fork could not durably delete its child; \
+                     the next open may recover it",
+                );
+            }
             return;
         }
         self.branch_catalog.undo_fork(destination, previous);

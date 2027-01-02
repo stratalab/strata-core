@@ -65,7 +65,9 @@ impl<'a> BranchService<'a> {
     pub fn create(&mut self, name: BranchName) -> Result<BranchCreateOutcome, EngineError> {
         self.control.require_healthy()?;
         self.reject_duplicate_active(&name)?;
-        let generation = self.control.next_generation_for_name(&name);
+        let generation = self
+            .control
+            .next_generation_for_name(self.persistence, &name)?;
         let record = BranchCatalogRecord::root(name, generation);
         self.reject_aliasing_storage_branch(&record)?;
 
@@ -110,7 +112,9 @@ impl<'a> BranchService<'a> {
                 format!("source branch `{source}` does not exist"),
             )
         })?;
-        let generation = self.control.next_generation_for_name(&name);
+        let generation = self
+            .control
+            .next_generation_for_name(self.persistence, &name)?;
         let placeholder_parent = BranchParentRecord::new(
             source_record.name().clone(),
             source_record.branch_id(),
@@ -562,7 +566,9 @@ impl<'a> BranchService<'a> {
                 format!("source branch `{source}` does not exist"),
             )
         })?;
-        let generation = self.control.next_generation_for_name(&name);
+        let generation = self
+            .control
+            .next_generation_for_name(self.persistence, &name)?;
         let pending = BranchCatalogRecord::root(name.clone(), generation);
         let storage_branch_id = pending.storage_branch_id();
         self.reject_aliasing_storage_branch(&pending)?;
@@ -672,10 +678,10 @@ impl<'a> BranchService<'a> {
     /// catalog row (finding U12).
     ///
     /// The storage branch is deleted (tombstoned) and a matching deleted catalog
-    /// record is published, which both removes the orphan and advances the
-    /// name's generation past the storage tombstone — storage's recreate guard
-    /// requires a strictly higher generation, so without this the name would be
-    /// permanently poisoned (a clean retry would fail). The deleted record is
+    /// record is published, so the engine's catalog agrees with storage's
+    /// tombstone. A retry forks past the tombstone either way: storage's
+    /// recreate guard requires a strictly higher generation, and the next
+    /// generation is derived past storage's (ARCH-019). The deleted record is
     /// keyed by name, so a successful retry overwrites it. If the storage
     /// rollback itself fails, fail closed and leave the pending marker for reopen
     /// recovery to reconcile.

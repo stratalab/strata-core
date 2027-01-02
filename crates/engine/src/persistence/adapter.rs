@@ -847,6 +847,45 @@ impl StoragePersistence {
         }
     }
 
+    /// The generation storage holds for `branch_id`, live or deleted, or
+    /// `None` when it holds no record of it (ARCH-019).
+    pub(crate) fn branch_generation(
+        &self,
+        branch_id: BranchId,
+    ) -> Result<Option<u64>, EngineError> {
+        Ok(self
+            .stored_branch(branch_id)?
+            .map(|(generation, _)| generation))
+    }
+
+    /// The generation storage holds `branch_id` live at, or `None` when it
+    /// holds no live branch there (ARCH-019).
+    pub(crate) fn live_branch_generation(
+        &self,
+        branch_id: BranchId,
+    ) -> Result<Option<u64>, EngineError> {
+        Ok(self
+            .stored_branch(branch_id)?
+            .and_then(|(generation, live)| live.then_some(generation)))
+    }
+
+    /// Storage's generation for `branch_id` and whether the branch is live.
+    /// Like [`Self::branch_exists`] it reads past the fault seam: it is a fact
+    /// the caller checks, not an operation a fault schedule counts.
+    fn stored_branch(&self, branch_id: BranchId) -> Result<Option<(u64, bool)>, EngineError> {
+        let request = BranchRequest::new(branch_id, BranchAction::Describe, None);
+        match self.runtime.branch(&request) {
+            Ok(outcome) => Ok(outcome.branch().map(|branch| {
+                (
+                    branch.generation().as_u64(),
+                    branch.status() == StorageBranchStatus::Active,
+                )
+            })),
+            Err(StorageApiError::BranchNotFound { .. }) => Ok(None),
+            Err(error) => Err(map_storage_error(error)),
+        }
+    }
+
     pub(crate) fn create_branch(
         &mut self,
         branch_id: BranchId,

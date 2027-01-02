@@ -1,7 +1,7 @@
 //! Fork redesign step 2 (#3475, #3915): the durable fork's failure and
 //! recovery contract. A fork flushes its source and publishes the source's
 //! manifest, then publishes its catalog, then the child's manifest; each
-//! failure fails the fork and leaves no child. A child a crash left without a
+//! failure fails the fork and leaves no live child. A child a crash left without a
 //! manifest is reattached at the next open, unless a checkpoint already
 //! recorded it as holding a durable base: then the lost manifest is a fault.
 
@@ -84,7 +84,10 @@ fn reopen(initial: BranchId, backend: &'static CheckpointTestBackend) -> Runtime
     shell.complete_recovery(&outcome).expect("open runtime")
 }
 
-fn table_manifest_object(backend: &CheckpointTestBackend, branch: BranchId) -> ObjectName {
+fn table_manifest_object_if_any(
+    backend: &CheckpointTestBackend,
+    branch: BranchId,
+) -> Option<ObjectName> {
     let component = format!("{branch}");
     backend
         .object_snapshot()
@@ -94,7 +97,10 @@ fn table_manifest_object(backend: &CheckpointTestBackend, branch: BranchId) -> O
             name.contains(&component) && name.ends_with("manifest")
         })
         .cloned()
-        .expect("the branch's table manifest object")
+}
+
+fn table_manifest_object(backend: &CheckpointTestBackend, branch: BranchId) -> ObjectName {
+    table_manifest_object_if_any(backend, branch).expect("the branch's table manifest object")
 }
 
 /// The table objects `branch`'s durable table manifest names: its own tables
@@ -117,13 +123,57 @@ fn durable_table_objects(backend: &CheckpointTestBackend, branch: BranchId) -> V
         .collect()
 }
 
-/// The catalog names no such branch, not even a tombstone: a failed fork is
-/// undone exactly, so the retry forks at the same generation.
+/// The catalog names no such branch, not even a tombstone: a failed fork the
+/// undo can remove is undone exactly, so the retry forks at the same
+/// generation. One whose landed manifest cannot be removed deletes its child
+/// instead (`assert_deleted_child`).
 fn assert_no_child(runtime: &Runtime, child: BranchId, what: &str) {
     assert!(
         runtime.branch_catalog().lookup_descriptor(child).is_err(),
         "{what}: a failed fork leaves no child"
     );
+}
+
+/// #3951: the catalog holds the child's tombstone at `generation`.
+fn assert_deleted_child(runtime: &Runtime, child: BranchId, generation: u64, what: &str) {
+    let descriptor = runtime
+        .branch_catalog()
+        .lookup_descriptor(child)
+        .unwrap_or_else(|_| panic!("{what}: the catalog names the child"));
+    assert_eq!(
+        descriptor.status(),
+        LifecycleBranchStatus::Deleted,
+        "{what}: the failed fork's child is deleted"
+    );
+    assert_eq!(descriptor.generation().get(), generation, "{what}");
+}
+
+fn has_table_manifest(backend: &CheckpointTestBackend, branch: BranchId) -> bool {
+    table_manifest_object_if_any(backend, branch).is_some()
+}
+
+/// The next fork's child manifest lands and fails, and the undo's removal of
+/// it fails too.
+fn arm_a_child_manifest_that_stays(backend: &CheckpointTestBackend) {
+    backend.land_then_fail_table_manifest_replacement_on_call(
+        backend.table_manifest_replace_call_count() + 1,
+    );
+    backend.fail_delete_on_call(backend.delete_call_count() + 1);
+}
+
+/// A fork of a flushed `source` into a new `child` whose manifest stays.
+fn fail_a_fork_whose_child_manifest_stays(
+    runtime: &mut Runtime,
+    backend: &CheckpointTestBackend,
+    source: BranchId,
+    child: BranchId,
+) -> CommitVersion {
+    let version = commit(runtime, source, b"source-row");
+    flush(runtime, source, "source-flush");
+    arm_a_child_manifest_that_stays(backend);
+    fork(runtime, source, child, 1, version).expect_err("the child's manifest failed");
+    assert!(has_table_manifest(backend, child), "the manifest stayed");
+    version
 }
 
 fn inherited_layers(runtime: &Runtime, branch: BranchId) -> usize {
@@ -333,35 +383,129 @@ fn test_a_fork_whose_child_manifest_lands_but_fails_leaves_no_manifest_behind() 
     assert!(reads(&runtime, child, b"source-row"));
 }
 
-/// The same landed manifest, but its removal fails too. The fork keeps the
-/// child, in memory and in the catalog, rather than drop the branch a manifest
-/// on disk names, and records health debt, which stops pruning, so the
-/// source's tables stay for the next open to recover the child over.
+/// #3951: the same landed manifest, but its removal fails too. The fork
+/// deletes the child rather than keep a live one whose manifest may not be
+/// durable: the generation is spent, and the next open removes the deleted
+/// branch's manifest. Before, the fork kept the child live, writable, over
+/// that manifest.
 #[test]
-fn test_a_fork_whose_landed_child_manifest_cannot_be_removed_keeps_the_child() {
+fn test_a_fork_whose_landed_child_manifest_cannot_be_removed_deletes_the_child() {
     let backend = backend();
     let initial = branch_id(0xd5);
     let child = branch_id(0xd6);
     let mut runtime = open_runtime(initial, backend);
+    let version = fail_a_fork_whose_child_manifest_stays(&mut runtime, backend, initial, child);
+
+    assert_deleted_child(&runtime, child, 1, "in memory");
+    assert!(runtime.current_recovery_health().is_healthy());
+    let error = fork(&mut runtime, initial, child, 1, version)
+        .expect_err("the failed fork's generation is spent");
+    assert_eq!(
+        error.code(),
+        "failed_precondition.lifecycle.branch_generation"
+    );
+    runtime.close().expect("close");
+
+    let mut runtime = reopen(initial, backend);
+    assert_deleted_child(&runtime, child, 1, "after a reopen");
+    assert!(
+        !has_table_manifest(backend, child),
+        "the open removes the deleted branch's manifest"
+    );
+    fork(&mut runtime, initial, child, 2, version).expect("the retry forks at the next generation");
+    assert!(reads(&runtime, child, b"source-row"));
+}
+
+/// #3951: a checkpoint after that fork does not record the deleted child as
+/// holding a durable base, so a crash that drops the manifest that stayed
+/// leaves nothing for the open to refuse. Before, the child was live, the
+/// checkpoint recorded its base, and strict recovery refused the open.
+#[test]
+fn test_a_failed_forks_child_is_not_a_checkpointed_base_when_its_manifest_is_lost() {
+    let backend = backend();
+    let initial = branch_id(0xe0);
+    let child = branch_id(0xe1);
+    let mut runtime = open_runtime(initial, backend);
+    fail_a_fork_whose_child_manifest_stays(&mut runtime, backend, initial, child);
+    commit(&mut runtime, initial, b"later-row");
+    runtime.close().expect("close checkpoints");
+    backend.remove_object(&table_manifest_object(backend, child));
+
+    let runtime = reopen(initial, backend);
+    assert!(runtime.open_outcome().recovery_health().is_healthy());
+    assert_deleted_child(&runtime, child, 1, "after a reopen");
+    assert!(reads(&runtime, initial, b"source-row"));
+    assert!(reads(&runtime, initial, b"later-row"));
+}
+
+/// #3951: the same fork, and the delete's catalog publish fails too. The
+/// durable catalog still names the child live over the manifest that stayed,
+/// so the fork records health debt, which stops pruning: the next open
+/// recovers the child from that manifest, over source tables the session
+/// kept. The engine never recorded the child (#3946).
+#[test]
+fn test_a_failed_fork_whose_child_cannot_be_durably_deleted_records_debt() {
+    let backend = backend();
+    let initial = branch_id(0xe2);
+    let child = branch_id(0xe3);
+    let mut runtime = open_runtime(initial, backend);
     let version = commit(&mut runtime, initial, b"source-row");
     flush(&mut runtime, initial, "source-flush");
-    backend.land_then_fail_table_manifest_replacement_on_call(
-        backend.table_manifest_replace_call_count() + 1,
-    );
-    backend.fail_delete_on_call(backend.delete_call_count() + 1);
+    arm_a_child_manifest_that_stays(backend);
+    // The fork's own catalog publish lands; the delete's fails.
+    backend
+        .fail_branch_catalog_replacement_on_call(backend.branch_catalog_replace_call_count() + 2);
 
     fork(&mut runtime, initial, child, 1, version).expect_err("the child's manifest failed");
-    assert!(
-        reads(&runtime, child, b"source-row"),
-        "the child stays in memory"
-    );
+    assert_deleted_child(&runtime, child, 1, "in memory");
     assert!(!runtime.current_recovery_health().is_healthy());
     runtime.close().expect("close");
     let runtime = reopen(initial, backend);
     assert!(
         reads(&runtime, child, b"source-row"),
-        "the child recovers from its manifest"
+        "the open recovers the child the disk still names"
     );
+}
+
+/// #3951: the fork deletes its child at the fork's `created_at`, so an open
+/// that replays an earlier generation's commits from the WAL tail finds them
+/// at or below the tombstone's `deleted_at` and accepts them. A tombstone
+/// without one would refuse them as a resurrection, and the open would fail.
+#[test]
+fn test_a_failed_reforks_deleted_child_keeps_its_earlier_generations_wal_replayable() {
+    let generation = |n| CommitBranchGeneration::new(n).expect("generation");
+    let backend = backend();
+    let initial = branch_id(0xe4);
+    let child = branch_id(0xe5);
+    let mut runtime = open_runtime(initial, backend);
+    let version = commit(&mut runtime, initial, b"source-row");
+    fork(&mut runtime, initial, child, 1, version).expect("fork");
+    let child_version = commit(&mut runtime, child, b"child-row");
+    runtime
+        .delete_branch(
+            child,
+            CommitBranchGenerationGuard::exact(generation(1)),
+            Some(child_version),
+        )
+        .expect("delete");
+    arm_a_child_manifest_that_stays(backend);
+    runtime
+        .fork_at_retained_version(
+            initial,
+            child,
+            generation(2),
+            version,
+            CommitVersion::ZERO,
+            Some(child_version),
+        )
+        .expect_err("the child's manifest failed");
+    assert_deleted_child(&runtime, child, 2, "in memory");
+    // A crash: the child's commit is in the WAL tail only.
+    drop(runtime);
+
+    let runtime = reopen(initial, backend);
+    assert_deleted_child(&runtime, child, 2, "after a reopen");
+    assert!(reads(&runtime, initial, b"source-row"));
 }
 
 /// When the catalog lands and its publish fails, the fork republishes the

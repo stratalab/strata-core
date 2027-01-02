@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{ControlDiagnostics, ControlHealthStatus, SpaceCatalogDiagnostics};
 use crate::branch::catalog::{
-    BranchCatalogRecord, BranchMergeRecord, BranchOperationKind, BranchStatus,
-    DEFAULT_BRANCH_GENERATION, SYSTEM_BRANCH_ID,
+    storage_branch_id_for_name, BranchCatalogRecord, BranchMergeRecord, BranchOperationKind,
+    BranchStatus, DEFAULT_BRANCH_GENERATION, SYSTEM_BRANCH_ID,
 };
 use crate::branch::BranchName;
 use crate::diagnostics::{EngineError, EngineErrorClass};
@@ -153,9 +153,27 @@ impl ControlPlane {
         )
     }
 
-    pub(crate) fn next_generation_for_name(&self, name: &BranchName) -> u64 {
-        self.lookup_any_branch(name)
-            .map_or(DEFAULT_BRANCH_GENERATION, |record| record.generation() + 1)
+    /// The generation a create or fork of `name` runs at: one past both the
+    /// engine's record of the name and storage's (ARCH-019). Storage re-creates
+    /// a deleted branch only above its tombstone's generation, and it holds
+    /// tombstones the engine never recorded: the child a failed fork deleted
+    /// (#3951), the branch reopen recovery rolled back (#3954). Without
+    /// storage's, the name's next create or fork would ask for a spent
+    /// generation, refused for good.
+    pub(crate) fn next_generation_for_name(
+        &self,
+        persistence: &StoragePersistence,
+        name: &BranchName,
+    ) -> Result<u64, EngineError> {
+        let recorded = self
+            .lookup_any_branch(name)
+            .map_or(DEFAULT_BRANCH_GENERATION, |record| record.generation() + 1);
+        let stored = persistence
+            .branch_generation(storage_branch_id_for_name(name))?
+            .map_or(DEFAULT_BRANCH_GENERATION, |generation| {
+                generation.saturating_add(1)
+            });
+        Ok(recorded.max(stored))
     }
 
     pub(crate) fn insert_branch(&mut self, record: BranchCatalogRecord) {
@@ -540,10 +558,14 @@ fn recover_one_pending_branch_operation(
         }
     } else {
         // Interrupted create or fork: the branch was never published. Roll back
-        // the half-created storage branch (if any) so it cannot leak, then clear
-        // the marker. The branch never becomes visible.
-        if persistence.branch_exists(storage_branch_id)? {
-            persistence.delete_branch(storage_branch_id, pending.generation())?;
+        // the storage branch the name holds (if any) so it cannot leak, then clear
+        // the marker. The branch never becomes visible. It is rolled back at the
+        // generation storage holds (ARCH-019): the pending operation's own, or
+        // an older one a failed fork left live that the engine never recorded
+        // (#3946), below the marker's since the marker's is past storage's. The
+        // name is unpublished, so no caller reaches either.
+        if let Some(generation) = persistence.live_branch_generation(storage_branch_id)? {
+            persistence.delete_branch(storage_branch_id, generation)?;
         }
         clear_pending_branch_marker(persistence, pending.name(), None)
     }
@@ -643,7 +665,8 @@ mod tests {
     use super::{bootstrap_new_database, control_address, load_existing_database, ControlPlane};
     use crate::api::ControlHealthStatus;
     use crate::branch::catalog::{
-        BranchCatalogRecord, BranchMergeRecord, BranchOperationKind, SYSTEM_BRANCH_ID,
+        storage_branch_id_for_name, BranchCatalogRecord, BranchMergeRecord, BranchOperationKind,
+        BranchStatus, DEFAULT_BRANCH_GENERATION, SYSTEM_BRANCH_ID,
     };
     use crate::branch::BranchName;
     use crate::control::records::{
@@ -755,6 +778,99 @@ mod tests {
             .branch_exists(record.storage_branch_id())
             .expect("exists check"));
         assert!(pending_names(&mut persistence).is_empty());
+        // #3954: the engine recorded nothing, so the name's next generation
+        // is past storage's tombstone.
+        assert_eq!(
+            control
+                .next_generation_for_name(&persistence, record.name())
+                .expect("next generation"),
+            2
+        );
+    }
+
+    /// ARCH-019: a name's next generation is one past the engine's record or
+    /// storage's, whichever is higher.
+    #[test]
+    fn next_generation_is_one_past_the_engines_record_or_storages() {
+        let (mut persistence, _) =
+            StoragePersistence::open(PersistenceOpenTarget::Cache).expect("cache opens");
+        bootstrap_default(&mut persistence);
+        let mut control =
+            load_existing_database(&mut persistence, None).expect("initial load succeeds");
+        let name = BranchName::new("feature").expect("valid branch");
+        let next = |control: &ControlPlane, persistence: &StoragePersistence| {
+            control
+                .next_generation_for_name(persistence, &name)
+                .expect("next generation")
+        };
+        assert_eq!(next(&control, &persistence), DEFAULT_BRANCH_GENERATION);
+
+        // The engine's record is ahead: storage holds nothing for the name.
+        control.insert_branch(
+            BranchCatalogRecord::root(name.clone(), 5).with_storage_facts(
+                5,
+                BranchStatus::Deleted,
+                None,
+                None,
+                0,
+            ),
+        );
+        assert_eq!(next(&control, &persistence), 6);
+
+        // Storage's is ahead: a branch at 7 the engine never recorded.
+        let storage_branch_id = storage_branch_id_for_name(&name);
+        persistence
+            .create_branch(storage_branch_id, 7)
+            .expect("storage branch created");
+        persistence
+            .delete_branch(storage_branch_id, 7)
+            .expect("storage branch deleted");
+        assert_eq!(next(&control, &persistence), 8);
+    }
+
+    /// ARCH-019: an interrupted create whose marker is past an older live
+    /// storage branch the engine never recorded (a failed fork's survivor,
+    /// #3946) rolls that branch back at storage's generation. Deleting at the
+    /// marker's failed every open.
+    #[test]
+    fn interrupted_create_over_an_older_unrecorded_storage_branch_rolls_it_back() {
+        let (mut persistence, _) =
+            StoragePersistence::open(PersistenceOpenTarget::Cache).expect("cache opens");
+        bootstrap_default(&mut persistence);
+        let name = BranchName::new("feature").expect("valid branch");
+        let storage_branch_id = storage_branch_id_for_name(&name);
+        // A live storage branch at 2 with no engine record.
+        persistence
+            .create_branch(storage_branch_id, 1)
+            .expect("storage branch created");
+        persistence
+            .delete_branch(storage_branch_id, 1)
+            .expect("storage branch deleted");
+        persistence
+            .create_branch(storage_branch_id, 2)
+            .expect("storage branch re-created");
+        // The retry's marker is past it, and its storage create never ran.
+        let record = BranchCatalogRecord::root(name.clone(), 3);
+        ControlPlane::begin_branch_operation(
+            &mut persistence,
+            &record,
+            BranchOperationKind::CreateOrFork,
+        )
+        .expect("pending row writes");
+
+        let control =
+            load_existing_database(&mut persistence, None).expect("recovery opens the database");
+        assert!(control.lookup_branch(&name).is_none());
+        assert!(!persistence
+            .branch_exists(storage_branch_id)
+            .expect("exists check"));
+        assert!(pending_names(&mut persistence).is_empty());
+        assert_eq!(
+            control
+                .next_generation_for_name(&persistence, &name)
+                .expect("next generation"),
+            3
+        );
     }
 
     #[test]

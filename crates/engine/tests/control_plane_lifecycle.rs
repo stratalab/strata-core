@@ -165,6 +165,88 @@ fn fork_failure_after_storage_creation_rolls_back_and_leaves_name_reusable() {
     db.close().expect("close succeeds");
 }
 
+/// #3954: a create interrupted after its storage branch exists (the catalog
+/// record's commit fails) leaves its pending marker, and reopen recovery rolls
+/// the storage branch back. That leaves a storage tombstone the engine never
+/// records. The name stays usable: the next create runs past the tombstone.
+#[cfg(feature = "localfs")]
+#[test]
+fn interrupted_create_rolled_back_at_reopen_leaves_the_name_reusable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    {
+        let mut db = open_durable_database(dir.path()).expect("durable opens");
+        // The pending marker commits, storage creates the branch, and the
+        // catalog record's commit fails: the marker stays for the reopen.
+        db.inject_commit_fault_after_for_test(1, StorageFaultKind::Unavailable);
+        assert!(
+            db.branches()
+                .expect("branch service opens")
+                .create(branch("feature"))
+                .is_err(),
+            "the create fails after its storage branch exists"
+        );
+        db.close().expect("close succeeds");
+    }
+
+    let mut db = open_durable_database(dir.path()).expect("recovery reopens the database");
+    let created = db
+        .branches()
+        .expect("branch service opens")
+        .create(branch("feature"))
+        .expect("the rolled-back name can be created again");
+    assert_eq!(
+        created.branch().generation(),
+        2,
+        "the create runs past the storage branch recovery rolled back"
+    );
+    db.close().expect("close succeeds");
+}
+
+/// #3954: the same for a fork, whose retry forks past the tombstone.
+#[cfg(feature = "localfs")]
+#[test]
+fn interrupted_fork_rolled_back_at_reopen_leaves_the_name_reusable() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    {
+        let mut db = open_durable_database(dir.path()).expect("durable opens");
+        db.kv(branch("default"), space("default"))
+            .expect("kv service opens")
+            .put(
+                KvKey::new(b"seed".to_vec()).expect("valid key"),
+                KvValue::new(b"v".to_vec()),
+            )
+            .expect("seed commit");
+        db.inject_commit_fault_after_for_test(1, StorageFaultKind::Unavailable);
+        assert!(
+            db.branches()
+                .expect("branch service opens")
+                .fork_current(&branch("default"), branch("feature"))
+                .is_err(),
+            "the fork fails after its storage branch exists"
+        );
+        db.close().expect("close succeeds");
+    }
+
+    let mut db = open_durable_database(dir.path()).expect("recovery reopens the database");
+    let forked = db
+        .branches()
+        .expect("branch service opens")
+        .fork_current(&branch("default"), branch("feature"))
+        .expect("the rolled-back name can be forked again");
+    assert_eq!(
+        forked.branch().generation(),
+        2,
+        "the fork runs past the storage branch recovery rolled back"
+    );
+    let seed = db
+        .kv(branch("feature"), space("default"))
+        .expect("kv service opens")
+        .get(&KvKey::new(b"seed".to_vec()).expect("valid key"))
+        .expect("read");
+    assert!(seed.is_some(), "the retried fork reads its source");
+    db.close().expect("close succeeds");
+}
+
 /// V1 cutover (hard rule 42): pre-V1 development databases are rejected
 /// with the structured layout code, never silently overlaid.
 #[test]

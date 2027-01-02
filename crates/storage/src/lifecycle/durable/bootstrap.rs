@@ -1437,6 +1437,17 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     ) -> Result<crate::lifecycle::LifecycleBranchDeleteOutcome, LifecycleError> {
         require_admitted(self.state, LifecycleOperationKind::OrdinaryMaintenance)?;
         let _quiesce = self.guard_set.try_begin_quiesce().map_err(commit_error)?;
+        self.tombstone_branch(branch_id, generation_guard, deleted_at)
+    }
+
+    /// [`Self::delete_branch`] under the caller's quiesce: also the fork that
+    /// deletes a child it could not undo (#3951, `undo_failed_fork`).
+    pub(super) fn tombstone_branch(
+        &mut self,
+        branch_id: BranchId,
+        generation_guard: CommitBranchGenerationGuard,
+        deleted_at: Option<CommitVersion>,
+    ) -> Result<crate::lifecycle::LifecycleBranchDeleteOutcome, LifecycleError> {
         let outcome = self
             .branch_catalog
             .delete_branch(branch_id, generation_guard, deleted_at)?;
@@ -1482,7 +1493,8 @@ impl<S> LifecycleDurableLocalRuntime<'_, S> {
     /// cannot write the manifest back after the removal, and a deleted branch
     /// starts no new publish. A busy slot is that persist: its record finds the
     /// branch deleted and removes the manifest it wrote, unless the persist
-    /// ends uncertain (#3837). A manifest left that way, or by a failed
+    /// ends uncertain (#3837). Or it is the fork's own, when a failed fork
+    /// deletes its child (#3951), whose manifest the fork could not remove. A manifest left that way, or by a failed
     /// removal, waits for the next open (`remove_dead_table_manifests`); until
     /// then the tables are only kept, never lost. The seeded branch's manifest stays: recovery reads it
     /// before the branch catalog loads, whatever the branch's status.
