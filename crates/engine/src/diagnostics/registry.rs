@@ -30,202 +30,531 @@ pub struct ErrorCodeRegistryEntry {
     pub details_schema: &'static str,
 }
 
-/// One class and the codes that map to it.
-struct CodeGroup {
-    class: EngineErrorClass,
-    codes: &'static [&'static str],
+/// What the registry says about one code: its message template and remedy.
+///
+/// Every row declares it (#3223). The text used to be derived from the code's
+/// spelling — `code.contains(".kv_")` and so on — so a new code got guidance
+/// by accident: right when its name happened to contain a keyword, the class's
+/// generic sentence when it did not. 30 codes landed on the generic text that
+/// way, among them `conflict.engine.promotion`, whose hint told a caller to
+/// reload and retry a merge that no reload changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CodeText {
+    /// The code's own message and remedy.
+    Own {
+        message: &'static str,
+        fix: &'static str,
+    },
+    /// Deliberately the class's message and remedy. Only for the
+    /// storage-boundary codes (`*.engine.persistence`, `data_loss.*`,
+    /// `internal.*`), whose per-instance message carries the detail.
+    ClassGeneric,
 }
 
-const INVALID_INPUT_CODES: &[&str] = &[
-    "invalid_argument.engine.branch_catalog",
-    "invalid_argument.engine.branch_delete",
-    "invalid_argument.engine.branch_name",
-    "invalid_argument.engine.branch_name_reserved",
-    "invalid_argument.engine.branch_point",
-    "invalid_argument.engine.config_key",
-    "invalid_argument.engine.event_batch",
-    "invalid_argument.engine.event_payload",
-    "invalid_argument.engine.event_payload_too_large",
-    "invalid_argument.engine.event_record",
-    "invalid_argument.engine.event_type",
-    "invalid_argument.engine.graph_binding",
-    "invalid_argument.engine.graph_cursor",
-    "invalid_argument.engine.graph_edge_endpoint",
-    "invalid_argument.engine.graph_edge_type",
-    "invalid_argument.engine.graph_edge_type_reserved",
-    "invalid_argument.engine.graph_edge_weight",
-    "invalid_argument.engine.graph_name",
-    "invalid_argument.engine.graph_name_reserved",
-    "invalid_argument.engine.graph_node_id",
-    "invalid_argument.engine.graph_pagerank_options",
-    "invalid_argument.engine.graph_personalization",
-    "invalid_argument.engine.graph_properties",
-    "invalid_argument.engine.graph_properties_too_large",
-    "invalid_argument.engine.graph_property_name",
-    "invalid_argument.engine.graph_type_hint",
-    "invalid_argument.engine.graph_type_name",
-    "invalid_argument.engine.graph_type_name_reserved",
-    "invalid_argument.engine.json_array_too_large",
-    "invalid_argument.engine.json_batch",
-    "invalid_argument.engine.json_batch_duplicate_document",
-    "invalid_argument.engine.json_document",
-    "invalid_argument.engine.json_document_id",
-    "invalid_argument.engine.json_document_too_deep",
-    "invalid_argument.engine.json_document_too_large",
-    "invalid_argument.engine.json_index",
-    "invalid_argument.engine.json_index_name",
-    "invalid_argument.engine.json_index_name_reserved",
-    "invalid_argument.engine.json_path",
-    "invalid_argument.engine.json_path_not_found",
-    "invalid_argument.engine.json_path_too_long",
-    "invalid_argument.engine.json_path_type",
-    "invalid_argument.engine.json_value",
-    "invalid_argument.engine.kv_batch",
-    "invalid_argument.engine.kv_batch_duplicate_key",
-    "invalid_argument.engine.kv_key",
-    "invalid_argument.engine.persistence",
-    "invalid_argument.engine.product_space",
-    "invalid_argument.engine.product_space_reserved",
-    "invalid_argument.engine.space_catalog",
-    "invalid_argument.engine.space_delete_default",
-    "invalid_argument.engine.vector_artifact",
-    "invalid_argument.engine.vector_artifact_budget",
-    "invalid_argument.engine.vector_batch",
-    "invalid_argument.engine.vector_collection",
-    "invalid_argument.engine.vector_collection_reserved",
-    "invalid_argument.engine.embedding_model",
-    "invalid_argument.engine.vector_dimension",
-    "invalid_argument.engine.vector_embedding",
-    "invalid_argument.engine.vector_filter",
-    "invalid_argument.engine.vector_index_manifest",
-    "invalid_argument.engine.vector_key",
-    "invalid_argument.engine.vector_metadata",
-    "invalid_argument.engine.vector_metadata_field",
-    "invalid_argument.engine.vector_metadata_patch",
-    "invalid_argument.engine.vector_metadata_too_large",
-    "invalid_argument.engine.vector_record",
+const fn own(message: &'static str, fix: &'static str) -> CodeText {
+    CodeText::Own { message, fix }
+}
+
+const GENERIC: CodeText = CodeText::ClassGeneric;
+
+// Texts several codes share; each row names the one it uses.
+const GRAPH_INPUT: CodeText = own(
+    "The graph request is invalid.",
+    "Use valid graph, node, edge, and binding identifiers and keep graph properties within limits.",
+);
+const VECTOR_INPUT: CodeText = own(
+    "The vector request is invalid.",
+    "Use the collection dimension, valid vector keys, and metadata/filter values supported by the collection.",
+);
+const VECTOR_ARTIFACT: CodeText = own(
+    "The vector index artifact or manifest cannot be used.",
+    "Rebuild vector index artifacts or fall back to exact search before retrying indexed queries.",
+);
+const EVENT_INPUT: CodeText = own(
+    "The event request is invalid.",
+    "Use a valid event type, payload, and metadata within the documented event limits.",
+);
+const JSON_DOCUMENT_INPUT: CodeText = own(
+    "The JSON document request is invalid.",
+    "Use a valid JSON document id and a JSON value within the configured size and depth limits.",
+);
+const SPACE_OPERATION: CodeText = own(
+    "The requested space operation cannot be completed.",
+    "Use an existing non-reserved space, or delete/move contained data before deleting the space.",
+);
+const JSON_PATH: CodeText = own(
+    "The JSON path is invalid or cannot be applied to the selected value.",
+    "Use a valid JSON path that points to an existing value of the expected type.",
+);
+const JSON_INDEX_INPUT: CodeText = own(
+    "The JSON index request is invalid.",
+    "Use a non-reserved JSON index name and definition compatible with the indexed field.",
+);
+const BRANCH_NAME: CodeText = own(
+    "The branch name is invalid.",
+    "Use a non-empty branch name that does not use reserved prefixes or invalid characters.",
+);
+const KV_INPUT: CodeText = own(
+    "The KV request is invalid.",
+    "Use non-empty KV keys and keep batch structure within the documented limits.",
+);
+const CONTROL_RECORD: CodeText = own(
+    "The database layout is incompatible with this runtime.",
+    "Open the database with the Strata version that wrote it, or a newer one; this version cannot read that record.",
+);
+
+/// One class and the codes that map to it, each with its text.
+struct CodeGroup {
+    class: EngineErrorClass,
+    codes: &'static [(&'static str, CodeText)],
+}
+
+const INVALID_INPUT_CODES: &[(&str, CodeText)] = &[
+    (
+        "invalid_argument.engine.branch_catalog",
+        own(
+            "The branch catalog has more entries than it can record.",
+            "Delete branches you no longer need; the catalog records at most 65,535 branch names.",
+        ),
+    ),
+    (
+        "invalid_argument.engine.branch_delete",
+        own(
+            "This branch cannot be deleted.",
+            "Neither the default branch nor the last active branch can be deleted; delete a different branch.",
+        ),
+    ),
+    ("invalid_argument.engine.branch_name", BRANCH_NAME),
+    ("invalid_argument.engine.branch_name_reserved", BRANCH_NAME),
+    (
+        "invalid_argument.engine.branch_point",
+        own(
+            "The two branches have no branch point, so one cannot be previewed or merged into the other.",
+            "Preview and merge work between a branch and its direct parent or child; `branch diff` compares any two branches. To get a branch you can merge back, use `branch fork <source> <name>`: `branch create` makes an unrelated root branch.",
+        ),
+    ),
+    (
+        "invalid_argument.engine.config_key",
+        own(
+            "The config key is empty.",
+            "Name a config key, such as `default_branch` or `durable`.",
+        ),
+    ),
+    ("invalid_argument.engine.event_batch", EVENT_INPUT),
+    ("invalid_argument.engine.event_payload", EVENT_INPUT),
+    ("invalid_argument.engine.event_payload_too_large", EVENT_INPUT),
+    ("invalid_argument.engine.event_record", EVENT_INPUT),
+    ("invalid_argument.engine.event_type", EVENT_INPUT),
+    ("invalid_argument.engine.graph_binding", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_cursor", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_edge_endpoint", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_edge_type", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_edge_type_reserved", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_edge_weight", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_name", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_name_reserved", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_node_id", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_pagerank_options", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_personalization", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_properties", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_properties_too_large", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_property_name", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_type_hint", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_type_name", GRAPH_INPUT),
+    ("invalid_argument.engine.graph_type_name_reserved", GRAPH_INPUT),
+    (
+        "invalid_argument.engine.json_array_too_large",
+        own(
+            "A JSON array in the document is larger than the maximum array size.",
+            "Keep each JSON array to at most 1,000,000 elements, or split the data across documents.",
+        ),
+    ),
+    (
+        "invalid_argument.engine.json_batch",
+        own(
+            "The JSON batch is empty.",
+            "Include at least one document in the batch.",
+        ),
+    ),
+    (
+        "invalid_argument.engine.json_batch_duplicate_document",
+        own(
+            "The JSON batch contains duplicate document ids.",
+            "Remove duplicate document ids from the batch so each document appears once.",
+        ),
+    ),
+    ("invalid_argument.engine.json_document", JSON_DOCUMENT_INPUT),
+    ("invalid_argument.engine.json_document_id", JSON_DOCUMENT_INPUT),
+    ("invalid_argument.engine.json_document_too_deep", JSON_DOCUMENT_INPUT),
+    ("invalid_argument.engine.json_document_too_large", JSON_DOCUMENT_INPUT),
+    ("invalid_argument.engine.json_index", JSON_INDEX_INPUT),
+    ("invalid_argument.engine.json_index_name", JSON_INDEX_INPUT),
+    ("invalid_argument.engine.json_index_name_reserved", JSON_INDEX_INPUT),
+    ("invalid_argument.engine.json_path", JSON_PATH),
+    ("invalid_argument.engine.json_path_not_found", JSON_PATH),
+    ("invalid_argument.engine.json_path_too_long", JSON_PATH),
+    ("invalid_argument.engine.json_path_type", JSON_PATH),
+    ("invalid_argument.engine.json_value", JSON_DOCUMENT_INPUT),
+    ("invalid_argument.engine.kv_batch", KV_INPUT),
+    (
+        "invalid_argument.engine.kv_batch_duplicate_key",
+        own(
+            "The KV batch contains duplicate keys.",
+            "Remove duplicate keys from the batch so each key appears once.",
+        ),
+    ),
+    ("invalid_argument.engine.kv_key", KV_INPUT),
+    ("invalid_argument.engine.persistence", GENERIC),
+    ("invalid_argument.engine.product_space", SPACE_OPERATION),
+    ("invalid_argument.engine.product_space_reserved", SPACE_OPERATION),
+    ("invalid_argument.engine.space_catalog", SPACE_OPERATION),
+    ("invalid_argument.engine.space_delete_default", SPACE_OPERATION),
+    ("invalid_argument.engine.vector_artifact", VECTOR_ARTIFACT),
+    ("invalid_argument.engine.vector_artifact_budget", VECTOR_ARTIFACT),
+    ("invalid_argument.engine.vector_batch", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_collection", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_collection_reserved", VECTOR_INPUT),
+    (
+        "invalid_argument.engine.embedding_model",
+        own(
+            "The embedding model id is invalid.",
+            "Use a non-empty model id such as `openai:text-embedding-3-small` or `miniLM`.",
+        ),
+    ),
+    ("invalid_argument.engine.vector_dimension", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_embedding", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_filter", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_index_manifest", VECTOR_ARTIFACT),
+    ("invalid_argument.engine.vector_key", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_metadata", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_metadata_field", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_metadata_patch", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_metadata_too_large", VECTOR_INPUT),
+    ("invalid_argument.engine.vector_record", VECTOR_INPUT),
 ];
 
-const NOT_FOUND_CODES: &[&str] = &[
-    "not_found.engine.branch",
-    "not_found.engine.graph",
-    "not_found.engine.graph_node",
-    "not_found.engine.json_document",
-    "not_found.engine.persistence",
-    "not_found.engine.vector_collection",
+const NOT_FOUND_CODES: &[(&str, CodeText)] = &[
+    (
+        "not_found.engine.branch",
+        own(
+            "The requested branch was not found.",
+            "List branches or use the default branch, then retry with an existing branch name.",
+        ),
+    ),
+    (
+        "not_found.engine.graph",
+        own(
+            "The requested graph was not found.",
+            "List graphs, then retry with an existing graph name.",
+        ),
+    ),
+    (
+        "not_found.engine.graph_node",
+        own(
+            "The requested graph node was not found.",
+            "List the graph's nodes, then retry with an existing node id.",
+        ),
+    ),
+    (
+        "not_found.engine.json_document",
+        own(
+            "The requested JSON document was not found.",
+            "List documents or create the document before reading it.",
+        ),
+    ),
+    ("not_found.engine.persistence", GENERIC),
+    (
+        "not_found.engine.vector_collection",
+        own(
+            "The requested vector collection was not found.",
+            "List vector collections or create the collection before issuing vector operations.",
+        ),
+    ),
 ];
 
-const ALREADY_EXISTS_CODES: &[&str] = &["already_exists.engine.persistence"];
-
-const CONFLICT_CODES: &[&str] = &[
-    "conflict.engine.artifact_import",
-    "already_exists.engine.branch",
-    "already_exists.engine.graph",
-    "already_exists.engine.json_document",
-    "already_exists.engine.json_index",
-    "already_exists.engine.vector_collection",
-    "conflict.engine.branch_generation",
-    "conflict.engine.persistence",
-    "conflict.engine.promotion",
-    "failed_precondition.engine.graph_negative_weight",
-    "failed_precondition.engine.graph_ontology_edge_type",
-    "failed_precondition.engine.graph_ontology_endpoint_type",
-    "failed_precondition.engine.graph_ontology_freeze",
-    "failed_precondition.engine.graph_ontology_frozen",
-    "failed_precondition.engine.graph_ontology_node_type",
-    "failed_precondition.engine.graph_ontology_required_property",
-    "failed_precondition.engine.embedding_model_mismatch",
-    "failed_precondition.engine.embedding_model_missing",
-    "failed_precondition.engine.space_not_empty",
-    "failed_precondition.engine.vector_collection_not_empty",
-    "failed_precondition.engine.graph_not_empty",
+const ALREADY_EXISTS_CODES: &[(&str, CodeText)] = &[
+    // Fires only for a storage branch the control plane does not know
+    // (`BranchAlreadyExists` is storage's sole `AlreadyExists` variant);
+    // retrying cannot help under `Never`, so the remedy is the resource one.
+    (
+        "already_exists.engine.persistence",
+        own(
+            "The resource already exists.",
+            "Use the existing branch or choose a different branch name.",
+        ),
+    ),
 ];
 
-const HISTORY_UNAVAILABLE_CODES: &[&str] = &[
-    "history_unavailable.engine.after_latest_commit",
-    "history_unavailable.engine.before_first_commit",
-    "history_unavailable.engine.persistence_history",
-    "history_unavailable.engine.undated_history",
+const CONFLICT_CODES: &[(&str, CodeText)] = &[
+    (
+        "conflict.engine.artifact_import",
+        own(
+            "The import target branch already holds content.",
+            "Import into a new or empty branch; an import never merges into existing content.",
+        ),
+    ),
+    (
+        "already_exists.engine.branch",
+        own(
+            "A branch with this name already exists.",
+            "Choose a different branch name or delete the existing branch first.",
+        ),
+    ),
+    (
+        "already_exists.engine.graph",
+        own(
+            "A graph with this name already exists.",
+            "Choose a different graph name or delete the existing graph first.",
+        ),
+    ),
+    (
+        "already_exists.engine.json_document",
+        own(
+            "A JSON document already exists at this id.",
+            "Update the existing document, or use a different document id.",
+        ),
+    ),
+    (
+        "already_exists.engine.json_index",
+        own(
+            "A JSON index with this name already exists.",
+            "Drop the existing index or choose a different index name.",
+        ),
+    ),
+    (
+        "already_exists.engine.vector_collection",
+        own(
+            "A vector collection with this name already exists.",
+            "Use the existing collection, or choose a different collection name.",
+        ),
+    ),
+    (
+        "conflict.engine.branch_generation",
+        own(
+            "The branch was deleted or recreated before the write could commit.",
+            "Re-read the branch and retry the write against the branch as it is now.",
+        ),
+    ),
+    ("conflict.engine.persistence", GENERIC),
+    (
+        "conflict.engine.promotion",
+        own(
+            "The merge found conflicts, so nothing was applied.",
+            "Run `branch preview <source> <target>` to see the conflicts, then resolve them on the source branch, or merge with `--strategy source-wins` to take the source side. A conflicting vector collection refuses under every strategy.",
+        ),
+    ),
+    ("failed_precondition.engine.graph_negative_weight", GRAPH_INPUT),
+    ("failed_precondition.engine.graph_ontology_edge_type", GRAPH_INPUT),
+    ("failed_precondition.engine.graph_ontology_endpoint_type", GRAPH_INPUT),
+    ("failed_precondition.engine.graph_ontology_freeze", GRAPH_INPUT),
+    ("failed_precondition.engine.graph_ontology_frozen", GRAPH_INPUT),
+    ("failed_precondition.engine.graph_ontology_node_type", GRAPH_INPUT),
+    ("failed_precondition.engine.graph_ontology_required_property", GRAPH_INPUT),
+    (
+        "failed_precondition.engine.embedding_model_mismatch",
+        own(
+            "The embedding model does not match the one this vector collection records.",
+            "Embed with the model the collection records (see `vector collection stats`), or create a separate collection for the other model.",
+        ),
+    ),
+    (
+        "failed_precondition.engine.embedding_model_missing",
+        own(
+            "This vector collection records no embedding model, so text cannot be embedded for it.",
+            "Declare the collection's model with `vector collection set-embedding-model <collection> <model>`, or pass a vector instead of text.",
+        ),
+    ),
+    ("failed_precondition.engine.space_not_empty", SPACE_OPERATION),
+    ("failed_precondition.engine.vector_collection_not_empty", VECTOR_INPUT),
+    ("failed_precondition.engine.graph_not_empty", GRAPH_INPUT),
 ];
 
-const UNSUPPORTED_CODES: &[&str] = &[
-    "unsupported.engine.persistence_capability",
-    "unsupported.engine.graph_binding_cross_branch",
+const HISTORY_UNAVAILABLE_CODES: &[(&str, CodeText)] = &[
+    (
+        "history_unavailable.engine.after_latest_commit",
+        own(
+            "The requested time or version is after the branch's latest commit.",
+            "Request a time or version at or before the branch's latest commit, or use the latest state instead (omit `as_of` and `as_of_time` on a read, or fork without a version); a later point does not clamp to it.",
+        ),
+    ),
+    (
+        "history_unavailable.engine.before_first_commit",
+        own(
+            "The requested time or version is before the branch's first commit.",
+            "Request a time or version at or after the branch's first commit. `as_of_time` is the wall-clock time a commit was made, not a time inside your data; to replay history, pass `as_of` set to a commit's `timestamp`.",
+        ),
+    ),
+    (
+        "history_unavailable.engine.persistence_history",
+        own(
+            "The requested time or version is outside the branch's retained history.",
+            "Request history inside the retained window.",
+        ),
+    ),
+    (
+        "history_unavailable.engine.undated_history",
+        own(
+            "The requested wall-clock time falls among commits that record no wall-clock time.",
+            "Pass `as_of` set to a commit's `timestamp` instead; these commits have no recorded wall-clock time (they predate its recording, or a crash lost it), so `as_of_time` cannot place them.",
+        ),
+    ),
 ];
 
-const RESOURCE_EXHAUSTED_CODES: &[&str] = &[
-    "resource_exhausted.engine.graph_analytics_budget",
-    "resource_exhausted.engine.persistence_budget",
+const UNSUPPORTED_CODES: &[(&str, CodeText)] = &[
+    (
+        "unsupported.engine.persistence_capability",
+        own(
+            "The selected persistence backend does not support the requested capability.",
+            "Open the database with a backend that supports the requested persistence capability.",
+        ),
+    ),
+    (
+        "unsupported.engine.graph_binding_cross_branch",
+        own(
+            "Cross-branch graph relationship bindings are not supported.",
+            "Bind graph relationships to targets on the node's own branch; cross-branch bindings are not supported in V1.",
+        ),
+    ),
 ];
 
-const CORRUPTION_CODES: &[&str] = &[
-    "corruption.engine.artifact_payload",
-    "corruption.engine.persistence_recovery",
-    "data_loss.engine.branch_catalog",
-    "data_loss.engine.branch_id",
-    "data_loss.engine.control_name",
-    "data_loss.engine.control_plane",
-    "data_loss.engine.control_plane_missing",
-    "data_loss.engine.event_index_key",
-    "data_loss.engine.event_key",
-    "data_loss.engine.event_metadata",
-    "data_loss.engine.event_record",
-    "data_loss.engine.graph_binding_key",
-    "data_loss.engine.graph_binding_record",
-    "data_loss.engine.graph_edge_key",
-    "data_loss.engine.graph_edge_record",
-    "data_loss.engine.graph_index",
-    "data_loss.engine.graph_key",
-    "data_loss.engine.graph_metadata",
-    "data_loss.engine.graph_node_key",
-    "data_loss.engine.graph_node_record",
-    "data_loss.engine.graph_ontology_record",
-    "data_loss.engine.graph_reverse_edge_key",
-    "data_loss.engine.graph_type_index_key",
-    "data_loss.engine.graph_type_index_record",
-    "data_loss.engine.json_document",
-    "data_loss.engine.json_index",
-    "data_loss.engine.json_index_key",
-    "data_loss.engine.json_key",
-    "data_loss.engine.kv_key",
-    "data_loss.engine.kv_value",
-    "data_loss.engine.space_catalog",
-    "data_loss.engine.vector_artifact",
-    "data_loss.engine.vector_artifacts",
-    "data_loss.engine.vector_collection",
-    "data_loss.engine.vector_collection_key",
-    "data_loss.engine.vector_index_manifest",
-    "data_loss.engine.vector_index_manifest_key",
-    "data_loss.engine.vector_key",
-    "data_loss.engine.vector_record",
+const RESOURCE_EXHAUSTED_CODES: &[(&str, CodeText)] = &[
+    (
+        "resource_exhausted.engine.graph_analytics_budget",
+        own(
+            "The graph request is invalid.",
+            "Lower the graph analytics workload (fewer nodes, lower iteration count) or raise the configured analytics budget.",
+        ),
+    ),
+    (
+        "resource_exhausted.engine.persistence_budget",
+        own(
+            "The operation exceeded a configured persistence resource budget.",
+            "Reduce memory or disk pressure, lower the workload size, or raise the configured resource budget.",
+        ),
+    ),
 ];
 
-const AMBIGUOUS_COMMIT_CODES: &[&str] = &["ambiguous_commit.engine.persistence"];
-
-const UNAVAILABLE_CODES: &[&str] = &[
-    "failed_precondition.engine.persistence",
-    "failed_precondition.engine.writer_lock",
-    "unavailable.engine.control_plane",
-    "unavailable.engine.persistence",
-    "unavailable.engine.vector_artifacts",
+const CORRUPTION_CODES: &[(&str, CodeText)] = &[
+    (
+        "corruption.engine.artifact_payload",
+        own(
+            "The branch artifact's payload failed validation.",
+            "The artifact is damaged or was not written by Strata's exporter; fetch or export it again.",
+        ),
+    ),
+    ("corruption.engine.persistence_recovery", GENERIC),
+    ("data_loss.engine.branch_catalog", GENERIC),
+    ("data_loss.engine.branch_id", GENERIC),
+    ("data_loss.engine.control_name", GENERIC),
+    ("data_loss.engine.control_plane", GENERIC),
+    ("data_loss.engine.control_plane_missing", GENERIC),
+    ("data_loss.engine.event_index_key", GENERIC),
+    ("data_loss.engine.event_key", GENERIC),
+    ("data_loss.engine.event_metadata", GENERIC),
+    ("data_loss.engine.event_record", GENERIC),
+    ("data_loss.engine.graph_binding_key", GENERIC),
+    ("data_loss.engine.graph_binding_record", GENERIC),
+    ("data_loss.engine.graph_edge_key", GENERIC),
+    ("data_loss.engine.graph_edge_record", GENERIC),
+    ("data_loss.engine.graph_index", GENERIC),
+    ("data_loss.engine.graph_key", GENERIC),
+    ("data_loss.engine.graph_metadata", GENERIC),
+    ("data_loss.engine.graph_node_key", GENERIC),
+    ("data_loss.engine.graph_node_record", GENERIC),
+    ("data_loss.engine.graph_ontology_record", GENERIC),
+    ("data_loss.engine.graph_reverse_edge_key", GENERIC),
+    ("data_loss.engine.graph_type_index_key", GENERIC),
+    ("data_loss.engine.graph_type_index_record", GENERIC),
+    ("data_loss.engine.json_document", GENERIC),
+    ("data_loss.engine.json_index", GENERIC),
+    ("data_loss.engine.json_index_key", GENERIC),
+    ("data_loss.engine.json_key", GENERIC),
+    ("data_loss.engine.kv_key", GENERIC),
+    ("data_loss.engine.kv_value", GENERIC),
+    ("data_loss.engine.space_catalog", GENERIC),
+    ("data_loss.engine.vector_artifact", GENERIC),
+    ("data_loss.engine.vector_artifacts", GENERIC),
+    ("data_loss.engine.vector_collection", GENERIC),
+    ("data_loss.engine.vector_collection_key", GENERIC),
+    ("data_loss.engine.vector_index_manifest", GENERIC),
+    ("data_loss.engine.vector_index_manifest_key", GENERIC),
+    ("data_loss.engine.vector_key", GENERIC),
+    ("data_loss.engine.vector_record", GENERIC),
 ];
 
-const INCOMPATIBLE_LAYOUT_CODES: &[&str] = &[
-    "failed_precondition.engine.branch_status",
-    "failed_precondition.engine.capability_registry",
-    "failed_precondition.engine.control_payload_version",
-    "failed_precondition.engine.default_branch",
-    "failed_precondition.engine.format_version",
-    "failed_precondition.engine.layout_version",
-    "failed_precondition.engine.migration_registry",
-    "failed_precondition.engine.storage_registry",
-    "failed_precondition.engine.vector_artifact",
-    "failed_precondition.engine.vector_index_manifest",
+const AMBIGUOUS_COMMIT_CODES: &[(&str, CodeText)] =
+    &[("ambiguous_commit.engine.persistence", GENERIC)];
+
+const UNAVAILABLE_CODES: &[(&str, CodeText)] = &[
+    ("failed_precondition.engine.persistence", GENERIC),
+    // #3393 gave lock contention its own code; its remedy is a different
+    // process, not a wait (#3403).
+    (
+        "failed_precondition.engine.writer_lock",
+        own(
+            "Another process has this database open for writing.",
+            "Another process holds this database's writer lock. Connect to the running owner, or close it before opening the database for writing.",
+        ),
+    ),
+    (
+        "unavailable.engine.control_plane",
+        own(
+            "A branch operation failed partway, so this database handle refuses further commands.",
+            "Close and reopen the database; reopening recovers the branch catalog from its last durable state.",
+        ),
+    ),
+    ("unavailable.engine.persistence", GENERIC),
+    ("unavailable.engine.vector_artifacts", VECTOR_ARTIFACT),
 ];
 
-const CLOSED_RUNTIME_CODES: &[&str] = &["failed_precondition.engine.runtime_closed"];
+const INCOMPATIBLE_LAYOUT_CODES: &[(&str, CodeText)] = &[
+    (
+        "failed_precondition.engine.branch_status",
+        own(
+            "A branch records a status this version of Strata does not know.",
+            "Open the database with the Strata version that wrote it, or a newer one; this version cannot read that record.",
+        ),
+    ),
+    ("failed_precondition.engine.capability_registry", CONTROL_RECORD),
+    ("failed_precondition.engine.control_payload_version", CONTROL_RECORD),
+    (
+        "failed_precondition.engine.default_branch",
+        own(
+            "The requested default branch is not the one this database records.",
+            "Open the database without a default-branch option, or pass the default branch it records.",
+        ),
+    ),
+    // #3659: only a build that reads the newer format can open it.
+    (
+        "failed_precondition.engine.format_version",
+        own(
+            "A newer version of Strata wrote this database.",
+            "Open the database with the Strata version that wrote it or a newer one; downgrades are not supported.",
+        ),
+    ),
+    // #3275: a pre-V1 directory is rejected, never migrated (hard rule 41).
+    (
+        "failed_precondition.engine.layout_version",
+        own(
+            "The database layout is incompatible with this runtime.",
+            "Point Strata at an empty directory or an existing V1 database; pre-V1 databases are not migrated.",
+        ),
+    ),
+    ("failed_precondition.engine.migration_registry", CONTROL_RECORD),
+    ("failed_precondition.engine.storage_registry", CONTROL_RECORD),
+    ("failed_precondition.engine.vector_artifact", VECTOR_ARTIFACT),
+    ("failed_precondition.engine.vector_index_manifest", VECTOR_ARTIFACT),
+];
 
-const INTERNAL_CODES: &[&str] = &["internal.engine.persistence"];
+const CLOSED_RUNTIME_CODES: &[(&str, CodeText)] = &[(
+    "failed_precondition.engine.runtime_closed",
+    own(
+        "This database handle is closed.",
+        "Open the database again to get a new handle.",
+    ),
+)];
+
+const INTERNAL_CODES: &[(&str, CodeText)] = &[("internal.engine.persistence", GENERIC)];
 
 const GROUPS: &[CodeGroup] = &[
     CodeGroup {
@@ -282,28 +611,27 @@ const GROUPS: &[CodeGroup] = &[
     },
 ];
 
+/// The registered row for `code`: its class, its `'static` spelling and its text.
+fn row_for_code(code: &str) -> Option<(EngineErrorClass, &'static str, CodeText)> {
+    GROUPS.iter().find_map(|group| {
+        group
+            .codes
+            .iter()
+            .find(|(registered, _)| *registered == code)
+            .map(|(registered, text)| (group.class, *registered, *text))
+    })
+}
+
 /// Returns the registered class for `code`, or `None` if it is not registered.
 pub(crate) fn class_for_code(code: &str) -> Option<EngineErrorClass> {
-    GROUPS
-        .iter()
-        .find(|group| group.codes.contains(&code))
-        .map(|group| group.class)
+    row_for_code(code).map(|(class, _, _)| class)
 }
 
 /// Returns the public registry entry for `code`.
 #[must_use]
 pub fn error_code_registry_entry(code: &str) -> Option<ErrorCodeRegistryEntry> {
-    GROUPS
-        .iter()
-        .find_map(|group| {
-            group
-                .codes
-                .iter()
-                .copied()
-                .find(|registered| *registered == code)
-                .map(|registered| (group.class, registered))
-        })
-        .map(|(legacy_class, registered)| registry_entry(legacy_class, registered))
+    row_for_code(code)
+        .map(|(legacy_class, registered, text)| registry_entry(legacy_class, registered, text))
 }
 
 /// The row a live `EngineError` for `code` carries, with the legacy class the
@@ -317,14 +645,13 @@ pub fn error_code_registry_entry(code: &str) -> Option<ErrorCodeRegistryEntry> {
 /// builds fail here. A release build classifies it as an internal failure
 /// rather than panic inside a database.
 pub(crate) fn registry_row(code: &'static str) -> (EngineErrorClass, ErrorCodeRegistryEntry) {
-    let class = class_for_code(code);
-    debug_assert!(
-        class.is_some(),
-        "engine error code `{code}` is unregistered"
-    );
+    let row = row_for_code(code);
+    debug_assert!(row.is_some(), "engine error code `{code}` is unregistered");
     // Rationale: see above — unreachable for any code literal in the tree.
-    let class = class.unwrap_or(EngineErrorClass::Internal);
-    (class, registry_entry(class, code))
+    let (class, text) = row.map_or((EngineErrorClass::Internal, GENERIC), |(class, _, text)| {
+        (class, text)
+    });
+    (class, registry_entry(class, code, text))
 }
 
 /// Returns every public engine error-code registry entry.
@@ -333,19 +660,22 @@ pub fn error_code_registry_entries() -> impl Iterator<Item = ErrorCodeRegistryEn
         group
             .codes
             .iter()
-            .copied()
-            .map(move |code| registry_entry(group.class, code))
+            .map(move |(code, text)| registry_entry(group.class, code, *text))
     })
 }
 
-fn registry_entry(legacy_class: EngineErrorClass, code: &'static str) -> ErrorCodeRegistryEntry {
+fn registry_entry(
+    legacy_class: EngineErrorClass,
+    code: &'static str,
+    text: CodeText,
+) -> ErrorCodeRegistryEntry {
     ErrorCodeRegistryEntry {
         code,
         class: public_class_for_code(legacy_class, code),
         retry_policy: retry_policy_for_code(code, legacy_class),
         commit_outcome: commit_outcome_for_code(code, legacy_class),
-        message_template: message_template_for_code(code, legacy_class),
-        suggested_fix: suggested_fix_for_code(code, legacy_class),
+        message_template: message_template(text, legacy_class),
+        suggested_fix: suggested_fix(text, legacy_class),
         docs_slug: code,
         details_schema: details_schema_for_code(code),
     }
@@ -442,360 +772,70 @@ fn commit_outcome_for_code(code: &str, class: EngineErrorClass) -> CommitOutcome
     }
 }
 
-/// Message text for `not_found.*` / `already_exists.*` codes.
-///
-/// These are matched before the capability-keyword arms so a not-found or
-/// already-exists failure reports its actual class semantics instead of the
-/// "…request is invalid" phrasing that only suits `invalid_argument` /
-/// `corruption` codes (see finding U19).
-///
-/// The embedding-model codes are here for a different reason: no keyword arm
-/// matches `embedding_model`, so without an entry each fell through to the
-/// class-generic sentence, and a caller reading only `message_template` /
-/// `suggested_fix` — the docs page, the MCP tool description — was told to
-/// "reload current state and retry", which is not a thing that fixes it.
-///
-/// The out-of-timeline history codes are here so each names the end of
-/// history it missed rather than the `NotFound` sentence (#3588).
-fn class_prefixed_message(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "failed_precondition.engine.embedding_model_mismatch" => {
-            "The embedding model does not match the one this vector collection records."
-        }
-        "failed_precondition.engine.embedding_model_missing" => {
-            "This vector collection records no embedding model, so text cannot be embedded for it."
-        }
-        "invalid_argument.engine.embedding_model" => "The embedding model id is invalid.",
-        "not_found.engine.branch" => "The requested branch was not found.",
-        "not_found.engine.graph" => "The requested graph was not found.",
-        "not_found.engine.graph_node" => "The requested graph node was not found.",
-        "not_found.engine.json_document" => "The requested JSON document was not found.",
-        "not_found.engine.vector_collection" => "The requested vector collection was not found.",
-        "not_found.engine.persistence" => "The requested resource was not found.",
-        "already_exists.engine.branch" => "A branch with this name already exists.",
-        "already_exists.engine.graph" => "A graph with this name already exists.",
-        "already_exists.engine.json_document" => "A JSON document already exists at this id.",
-        "already_exists.engine.json_index" => "A JSON index with this name already exists.",
-        "already_exists.engine.vector_collection" => {
-            "A vector collection with this name already exists."
-        }
-        "already_exists.engine.persistence" => "The resource already exists.",
-        "history_unavailable.engine.before_first_commit" => {
-            "The requested time or version is before the branch's first commit."
-        }
-        "history_unavailable.engine.after_latest_commit" => {
-            "The requested time or version is after the branch's latest commit."
-        }
-        "history_unavailable.engine.undated_history" => {
-            "The requested wall-clock time falls among commits that record no wall-clock time."
-        }
-        _ => return None,
-    })
-}
-
-/// Suggested-fix text for the `history_unavailable.*` codes. Each names the
-/// edge of history a request fell off, because the remedy differs: only the
-/// retained-window row is about pruning, and the other three must not send a
-/// caller after history that never existed (#3588).
-fn history_suggested_fix(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "history_unavailable.engine.persistence_history" => {
-            "Request history inside the retained window."
-        }
-        "history_unavailable.engine.before_first_commit" => {
-            "Request a time or version at or after the branch's first commit. `as_of_time` is \
-             the wall-clock time a commit was made, not a time inside your data; to replay \
-             history, pass `as_of` set to a commit's `timestamp`."
-        }
-        "history_unavailable.engine.after_latest_commit" => {
-            "Request a time or version at or before the branch's latest commit, or use the \
-             latest state instead (omit `as_of` and `as_of_time` on a read, or fork without a \
-             version); a later point does not clamp to it."
-        }
-        "history_unavailable.engine.undated_history" => {
-            "Pass `as_of` set to a commit's `timestamp` instead; these commits have no recorded \
-             wall-clock time (they predate its recording, or a crash lost it), so `as_of_time` \
-             cannot place them."
-        }
-        _ => return None,
-    })
-}
-
-/// Suggested-fix text for `not_found.*` / `already_exists.*` codes (see U19),
-/// and for the embedding-model codes, whose fix is a specific command.
-fn class_prefixed_suggested_fix(code: &str) -> Option<&'static str> {
-    if let Some(fix) = history_suggested_fix(code) {
-        return Some(fix);
-    }
-    Some(match code {
-        "failed_precondition.engine.embedding_model_mismatch" => {
-            "Embed with the model the collection records (see `vector collection stats`), or \
-             create a separate collection for the other model."
-        }
-        "failed_precondition.engine.embedding_model_missing" => {
-            "Declare the collection's model with `vector collection set-embedding-model \
-             <collection> <model>`, or pass a vector instead of text."
-        }
-        "invalid_argument.engine.embedding_model" => {
-            "Use a non-empty model id such as `openai:text-embedding-3-small` or `miniLM`."
-        }
-        // #3393 gave lock contention its own code so it would stop reading as a
-        // transient backend problem, but left it on the availability class's
-        // remedy — "retry after the required backend is available" — which is
-        // the very advice the new code existed to replace. The remedy is a
-        // different process, not a wait (#3403).
-        "failed_precondition.engine.writer_lock" => {
-            "Another process holds this database's writer lock. Connect to the running owner, \
-             or close it before opening the database for writing."
-        }
-        // #3403: these were reached through the substring chain, which now runs
-        // only for caller-input classes. They are condition-specific remedies,
-        // not input advice, so they belong here as explicit rows — which is
-        // also what stops the next code that happens to contain ".vector_" or
-        // "budget" from inheriting them by accident.
-        "failed_precondition.engine.vector_artifact"
-        | "failed_precondition.engine.vector_index_manifest"
-        | "unavailable.engine.vector_artifacts" => {
-            "Rebuild vector index artifacts or fall back to exact search before retrying \
-             indexed queries."
-        }
-        "resource_exhausted.engine.persistence_budget" => {
-            "Reduce memory or disk pressure, lower the workload size, or raise the configured \
-             resource budget."
-        }
-        "resource_exhausted.engine.graph_analytics_budget" => {
-            "Lower the graph analytics workload (fewer nodes, lower iteration count) or raise \
-             the configured analytics budget."
-        }
-        "unsupported.engine.persistence_capability" => {
-            "Open the database with a backend that supports the requested persistence capability."
-        }
-        "unsupported.engine.graph_binding_cross_branch" => {
-            "Bind graph relationships to targets on the node's own branch; cross-branch \
-             bindings are not supported in V1."
-        }
-        "not_found.engine.branch" => {
-            "List branches or use the default branch, then retry with an existing branch name."
-        }
-        "not_found.engine.graph" => "List graphs, then retry with an existing graph name.",
-        "not_found.engine.graph_node" => {
-            "List the graph's nodes, then retry with an existing node id."
-        }
-        "not_found.engine.json_document" => {
-            "List documents or create the document before reading it."
-        }
-        "not_found.engine.vector_collection" => {
-            "List vector collections or create the collection before issuing vector operations."
-        }
-        "not_found.engine.persistence" => {
-            "List the requested resource type, then retry with an existing resource id."
-        }
-        // #3275: a pre-V1 directory is rejected, never migrated (hard rule 41),
-        // so this row must not share the compatible-version arm below.
-        "failed_precondition.engine.layout_version" => {
-            "Point Strata at an empty directory or an existing V1 database; pre-V1 databases \
-             are not migrated."
-        }
-        // #3659: a newer Strata wrote the database; only a build that reads
-        // its format can open it, so neither "retry" nor "migrate" applies.
-        "failed_precondition.engine.format_version" => {
-            "Open the database with the Strata version that wrote it or a newer one; \
-             downgrades are not supported."
-        }
-        "already_exists.engine.branch" => {
-            "Choose a different branch name or delete the existing branch first."
-        }
-        "already_exists.engine.graph" => {
-            "Choose a different graph name or delete the existing graph first."
-        }
-        "already_exists.engine.json_document" => {
-            "Update the existing document, or use a different document id."
-        }
-        "already_exists.engine.json_index" => {
-            "Drop the existing index or choose a different index name."
-        }
-        "already_exists.engine.vector_collection" => {
-            "Use the existing collection, or choose a different collection name."
-        }
-        // Fires only for a storage branch the control plane does not know
-        // (`BranchAlreadyExists` is storage's sole `AlreadyExists` variant);
-        // retrying cannot help under `Never`, so the remedy is the resource one.
-        "already_exists.engine.persistence" => {
-            "Use the existing branch or choose a different branch name."
-        }
-        _ => return None,
-    })
-}
-
-fn message_template_for_code(code: &str, class: EngineErrorClass) -> &'static str {
-    if let Some(message) = class_prefixed_message(code) {
-        return message;
-    }
-    if code.contains("branch_name") {
-        "The branch name is invalid."
-    } else if code.contains("product_space") || code.contains(".space_") {
-        "The requested space operation cannot be completed."
-    } else if code.contains("kv_batch_duplicate_key") {
-        "The KV batch contains duplicate keys."
-    } else if code.contains(".kv_") {
-        "The KV request is invalid."
-    } else if code.contains(".json_path") {
-        "The JSON path is invalid or cannot be applied to the selected value."
-    } else if code.contains(".json_document") || code.contains(".json_value") {
-        "The JSON document request is invalid."
-    } else if code.contains(".json_index") {
-        "The JSON index request is invalid."
-    } else if code.contains(".vector_artifact") || code.contains(".vector_index_manifest") {
-        "The vector index artifact or manifest cannot be used."
-    } else if code.contains(".vector_collection") && code.starts_with("not_found.") {
-        "The requested vector collection was not found."
-    } else if code.contains(".vector_") {
-        "The vector request is invalid."
-    } else if code.contains(".event_") {
-        "The event request is invalid."
-    } else if code.contains("graph_binding_cross_branch") {
-        "Cross-branch graph relationship bindings are not supported."
-    } else if code.contains(".graph_") {
-        "The graph request is invalid."
-    } else if code.contains("persistence_budget") {
-        "The operation exceeded a configured persistence resource budget."
-    } else if code.contains("persistence_capability") {
-        "The selected persistence backend does not support the requested capability."
-    } else if code.contains("runtime_closed") {
-        "The runtime is closed."
-    } else if code.contains("layout")
-        || code.contains("registry")
-        || code.contains("control_payload_version")
-    {
-        "The database layout is incompatible with this runtime."
-    } else {
-        match class {
-            EngineErrorClass::InvalidInput => "The request contains invalid input.",
-            EngineErrorClass::NotFound => "The requested resource was not found.",
-            EngineErrorClass::Conflict => "The request conflicts with current state.",
-            EngineErrorClass::Unavailable => "The required engine capability is unavailable.",
-            EngineErrorClass::AmbiguousCommit => "The commit outcome could not be proven.",
-            EngineErrorClass::IncompatibleLayout => {
-                "The stored layout is incompatible with this runtime."
-            }
-            EngineErrorClass::Corruption => "Stored data failed validation.",
-            EngineErrorClass::ClosedRuntime => "The runtime is closed.",
-            EngineErrorClass::Internal => "An internal engine error occurred.",
-        }
+fn message_template(text: CodeText, class: EngineErrorClass) -> &'static str {
+    match text {
+        CodeText::Own { message, .. } => message,
+        CodeText::ClassGeneric => class_message(class),
     }
 }
 
 /// The single authority for a code's remediation hint: what `strata agents
 /// errors` documents and what a live `EngineError` carries (#3237). Reached
 /// only through the row (`registry_entry`); no site calls it directly (#3280).
-fn suggested_fix_for_code(code: &str, class: EngineErrorClass) -> &'static str {
-    if let Some(fix) = class_prefixed_suggested_fix(code) {
-        return fix;
-    }
-    // The chain below answers "which input do I correct?". That is a remedy
-    // only when the caller's input is what went wrong. Every code names the
-    // primitive it belongs to, so for any other class the chain matches on
-    // that name and hands back advice written for a different condition
-    // entirely: `data_loss.engine.graph_node_record` matched `.graph_` and
-    // told the caller to "use valid graph identifiers" for a record that
-    // failed to decode — 31 of the 37 `data_loss` codes carried an
-    // input-validation remedy this way (#3403).
-    if !remedy_follows_caller_input(class) {
-        return class_suggested_fix(class);
-    }
-    if code.contains("branch_name") {
-        "Use a non-empty branch name that does not use reserved prefixes or invalid characters."
-    } else if code.contains("product_space") || code.contains(".space_") {
-        "Use an existing non-reserved space, or delete/move contained data before deleting the space."
-    } else if code.contains("kv_batch_duplicate_key") {
-        "Remove duplicate keys from the batch so each key appears once."
-    } else if code.contains(".kv_") {
-        "Use non-empty KV keys and keep batch structure within the documented limits."
-    } else if code.contains(".json_path") {
-        "Use a valid JSON path that points to an existing value of the expected type."
-    } else if code.contains(".json_document") || code.contains(".json_value") {
-        "Use a valid JSON document id and a JSON value within the configured size and depth limits."
-    } else if code.contains(".json_index") {
-        "Use a non-reserved JSON index name and definition compatible with the indexed field."
-    } else if code.contains(".vector_artifact") || code.contains(".vector_index_manifest") {
-        "Rebuild vector index artifacts or fall back to exact search before retrying indexed queries."
-    } else if code.contains(".vector_collection") && code.starts_with("not_found.") {
-        "List vector collections or create the collection before issuing vector operations."
-    } else if code.contains(".vector_") {
-        "Use the collection dimension, valid vector keys, and metadata/filter values supported by the collection."
-    } else if code.contains(".event_") {
-        "Use a valid event type, payload, and metadata within the documented event limits."
-    } else if code.contains("graph_binding_cross_branch") {
-        "Bind graph relationships to targets on the node's own branch; cross-branch bindings are not supported in V1."
-    } else if code.contains(".graph_") {
-        "Use valid graph, node, edge, and binding identifiers and keep graph properties within limits."
-    } else if code.contains("persistence_budget") {
-        "Reduce memory or disk pressure, lower the workload size, or raise the configured resource budget."
-    } else if code.contains("persistence_capability") {
-        "Open the database with a backend that supports the requested persistence capability."
-    } else if code.contains("runtime_closed") {
-        "Open a new database handle before issuing more commands."
-    } else if code.contains("layout")
-        || code.contains("registry")
-        || code.contains("control_payload_version")
-    {
-        "Open the database with a compatible Strata version or run the required migration."
-    } else {
-        class_suggested_fix(class)
+fn suggested_fix(text: CodeText, class: EngineErrorClass) -> &'static str {
+    match text {
+        CodeText::Own { fix, .. } => fix,
+        CodeText::ClassGeneric => class_suggested_fix(class),
     }
 }
 
-/// Whether a code in this class fails because of something the CALLER sent.
-///
-/// Only those classes take the primitive-specific "correct your input" chain.
-/// A condition about stored state or the runtime — corruption and data loss,
-/// an internal fault, an ambiguous commit, an unavailable dependency, an
-/// incompatible layout, a closed handle — is not fixed by changing an
-/// argument, and its class remedy is the accurate one (#3403).
-const fn remedy_follows_caller_input(class: EngineErrorClass) -> bool {
+const fn class_message(class: EngineErrorClass) -> &'static str {
     match class {
-        EngineErrorClass::InvalidInput
-        | EngineErrorClass::NotFound
-        | EngineErrorClass::Conflict => true,
-        EngineErrorClass::Unavailable
-        | EngineErrorClass::AmbiguousCommit
-        | EngineErrorClass::IncompatibleLayout
-        | EngineErrorClass::Corruption
-        | EngineErrorClass::ClosedRuntime
-        | EngineErrorClass::Internal => false,
+        EngineErrorClass::InvalidInput => "The request contains invalid input.",
+        EngineErrorClass::NotFound => "The requested resource was not found.",
+        EngineErrorClass::Conflict => "The request conflicts with current state.",
+        EngineErrorClass::Unavailable => "The required engine capability is unavailable.",
+        EngineErrorClass::AmbiguousCommit => "The commit outcome could not be proven.",
+        EngineErrorClass::IncompatibleLayout => {
+            "The stored layout is incompatible with this runtime."
+        }
+        EngineErrorClass::Corruption => "Stored data failed validation.",
+        EngineErrorClass::ClosedRuntime => "The runtime is closed.",
+        EngineErrorClass::Internal => "An internal engine error occurred.",
     }
 }
 
 const fn class_suggested_fix(class: EngineErrorClass) -> &'static str {
     match class {
-            EngineErrorClass::InvalidInput => {
-                "Correct the invalid field named by the error message and retry the operation."
-            }
-            EngineErrorClass::NotFound => {
-                "List the requested resource type, then retry with an existing resource id."
-            }
-            EngineErrorClass::Conflict => {
-                "Reload current state and retry against the latest branch, space, or collection version."
-            }
-            EngineErrorClass::Unavailable => {
-                "Retry after the required backend, control plane, or persistence capability is available."
-            }
-            EngineErrorClass::AmbiguousCommit => {
-                "Re-open or inspect database state before assuming whether the write committed."
-            }
-            EngineErrorClass::IncompatibleLayout => {
-                "Open the database with a compatible Strata version or run the required migration."
-            }
-            EngineErrorClass::Corruption => {
-                "Stop writing to the database and inspect recovery diagnostics before continuing."
-            }
-            EngineErrorClass::ClosedRuntime => {
-                "Open a new database handle before issuing more commands."
-            }
-            EngineErrorClass::Internal => {
-                "Capture the reference id and report this as a Strata internal error."
-            }
+        EngineErrorClass::InvalidInput => {
+            "Correct the invalid field named by the error message and retry the operation."
         }
+        EngineErrorClass::NotFound => {
+            "List the requested resource type, then retry with an existing resource id."
+        }
+        EngineErrorClass::Conflict => {
+            "Reload current state and retry against the latest branch, space, or collection version."
+        }
+        EngineErrorClass::Unavailable => {
+            "Retry after the required backend, control plane, or persistence capability is available."
+        }
+        EngineErrorClass::AmbiguousCommit => {
+            "Re-open or inspect database state before assuming whether the write committed."
+        }
+        // No arm says "migrate": pre-V1 databases are never migrated (hard rule 41).
+        EngineErrorClass::IncompatibleLayout => {
+            "Open the database with a compatible Strata version."
+        }
+        EngineErrorClass::Corruption => {
+            "Stop writing to the database and inspect recovery diagnostics before continuing."
+        }
+        EngineErrorClass::ClosedRuntime => {
+            "Open a new database handle before issuing more commands."
+        }
+        EngineErrorClass::Internal => {
+            "Capture the reference id and report this as a Strata internal error."
+        }
+    }
 }
 
 fn details_schema_for_code(code: &str) -> &'static str {
@@ -828,6 +868,137 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    /// The remedy the registry row for `code` carries, asserting the class the
+    /// caller names is the registered one.
+    fn suggested_fix_for_code(code: &str, class: EngineErrorClass) -> &'static str {
+        let (registered, _, text) = row_for_code(code).expect("code is registered");
+        assert_eq!(
+            registered, class,
+            "{code} is registered under another class"
+        );
+        suggested_fix(text, class)
+    }
+
+    const LEGACY_CLASSES: [EngineErrorClass; 9] = [
+        EngineErrorClass::InvalidInput,
+        EngineErrorClass::NotFound,
+        EngineErrorClass::Conflict,
+        EngineErrorClass::Unavailable,
+        EngineErrorClass::AmbiguousCommit,
+        EngineErrorClass::IncompatibleLayout,
+        EngineErrorClass::Corruption,
+        EngineErrorClass::ClosedRuntime,
+        EngineErrorClass::Internal,
+    ];
+
+    /// #3223: a code's text is declared on its row, and a user-facing code
+    /// never borrows a class's generic sentence. The generic text is a
+    /// deliberate marker, allowed only on the storage-boundary codes, whose
+    /// per-instance message carries the detail: marking a user-facing code
+    /// generic to quiet this test fails it too.
+    #[test]
+    fn a_user_facing_code_has_its_own_message_and_remedy() {
+        let generic_messages: BTreeSet<_> =
+            LEGACY_CLASSES.iter().map(|c| class_message(*c)).collect();
+        let generic_fixes: BTreeSet<_> = LEGACY_CLASSES
+            .iter()
+            .map(|c| class_suggested_fix(*c))
+            .collect();
+        let storage_boundary = |code: &str| {
+            code.starts_with("data_loss.")
+                || code.starts_with("internal.")
+                || code.ends_with(".engine.persistence")
+                || code == "corruption.engine.persistence_recovery"
+        };
+        let mut generic = 0;
+        for group in GROUPS {
+            for (code, text) in group.codes {
+                match text {
+                    CodeText::Own { message, fix } => {
+                        assert!(
+                            !generic_messages.contains(message),
+                            "{code} carries a class's generic message: {message:?}"
+                        );
+                        assert!(
+                            !generic_fixes.contains(fix),
+                            "{code} carries a class's generic remedy: {fix:?}"
+                        );
+                    }
+                    CodeText::ClassGeneric => {
+                        generic += 1;
+                        assert!(
+                            storage_boundary(code),
+                            "{code} is user-facing and must have its own text"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            generic > 0,
+            "the storage-boundary codes take the generic text"
+        );
+    }
+
+    /// #3223: the three remedies that were wrong, and the branch-point hint
+    /// that sends a `branch create` user to `branch fork` (#3203, #3178).
+    #[test]
+    fn the_merge_and_batch_remedies_name_what_fixes_them() {
+        let entry = |code| error_code_registry_entry(code).expect("registered");
+
+        let promotion = entry("conflict.engine.promotion");
+        assert!(promotion.suggested_fix.contains("--strategy source-wins"));
+        assert!(promotion.suggested_fix.contains("branch preview"));
+        assert!(!promotion.suggested_fix.contains("Reload"));
+
+        let duplicate = entry("invalid_argument.engine.json_batch_duplicate_document");
+        assert!(duplicate.suggested_fix.contains("duplicate document ids"));
+
+        let history = entry("history_unavailable.engine.persistence_history");
+        assert_ne!(
+            history.message_template,
+            entry("not_found.engine.persistence").message_template
+        );
+        assert!(history.message_template.contains("retained history"));
+
+        let branch_point = entry("invalid_argument.engine.branch_point");
+        assert!(branch_point
+            .suggested_fix
+            .contains("`branch fork <source> <name>`"));
+        assert!(branch_point.suggested_fix.contains("direct parent"));
+    }
+
+    /// #3223: a storage-boundary code reads as stored-data trouble, not as a
+    /// bad request: `data_loss.engine.graph_node_record` used to say "The
+    /// graph request is invalid." because its name contains `.graph_`.
+    #[test]
+    fn a_data_loss_code_reports_stored_data_not_an_invalid_request() {
+        let mut data_loss = 0;
+        for entry in error_code_registry_entries().filter(|e| e.code.starts_with("data_loss.")) {
+            data_loss += 1;
+            assert_eq!(
+                (entry.message_template, entry.suggested_fix),
+                (
+                    "Stored data failed validation.",
+                    "Stop writing to the database and inspect recovery diagnostics before \
+                     continuing."
+                ),
+                "{}",
+                entry.code
+            );
+        }
+        assert!(data_loss > 0);
+        let internal =
+            error_code_registry_entry("internal.engine.persistence").expect("registered");
+        assert_eq!(
+            (internal.message_template, internal.suggested_fix),
+            (
+                "An internal engine error occurred.",
+                "Capture the reference id and report this as a Strata internal error."
+            )
+        );
+    }
 
     const CLASS_PREFIXES: &[&str] = &[
         "invalid_argument",
@@ -1050,7 +1221,12 @@ mod tests {
     fn registered_codes() -> Vec<(&'static str, EngineErrorClass)> {
         GROUPS
             .iter()
-            .flat_map(|group| group.codes.iter().map(move |code| (*code, group.class)))
+            .flat_map(|group| {
+                group
+                    .codes
+                    .iter()
+                    .map(move |(code, _)| (*code, group.class))
+            })
             .collect()
     }
 
@@ -1233,12 +1409,14 @@ mod tests {
             layout.contains("pre-V1"),
             "names the pre-V1 rejection: {layout}"
         );
-        // The control-plane registry codes keep the compatible-version arm.
-        assert!(suggested_fix_for_code(
+        // The control-plane record codes name the version that wrote the
+        // record; none says "migrate" (#3223).
+        let record = suggested_fix_for_code(
             "failed_precondition.engine.migration_registry",
             EngineErrorClass::IncompatibleLayout,
-        )
-        .contains("compatible Strata version"));
+        );
+        assert!(record.contains("version that wrote it"), "{record}");
+        assert!(!record.contains("migrat"), "{record}");
 
         let history = suggested_fix_for_code(
             "history_unavailable.engine.persistence_history",
@@ -1301,13 +1479,11 @@ mod tests {
             4,
             "each history row has its own remedy"
         );
-        // Each remedy is an explicit row of the history table, not a fallback
-        // that happens to differ: a code missing from the table would inherit
-        // the class remedy and still look distinct above.
+        // Each remedy is the row's own, not a class fallback that happens to
+        // differ from its neighbours.
         for entry in rows.iter().map(|(entry, _)| entry).chain([&retained]) {
-            assert_eq!(
-                Some(entry.suggested_fix),
-                history_suggested_fix(entry.code),
+            assert!(
+                matches!(row_for_code(entry.code), Some((_, _, CodeText::Own { .. }))),
                 "{}",
                 entry.code
             );

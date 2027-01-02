@@ -941,11 +941,11 @@ raw proposed        9
 Errors (stderr, exit 1, unchanged; message/hint from the registry):
 
 ```text
-conflict.engine.promotion: The request conflicts with current state. (err_…)
-  hint: Reload current state and retry against the latest branch, space, or collection version.
+conflict.engine.promotion: The merge found conflicts, so nothing was applied. (err_…)
+  hint: Run `branch preview <source> <target>` to see the conflicts, then resolve them on the source branch, or merge with `--strategy source-wins` to take the source side. A conflicting vector collection refuses under every strategy.
   ref: https://stratadb.org/e/conflict.engine.promotion
-invalid_argument.engine.branch_point: The request contains invalid input. (err_…)
-  hint: Correct the invalid field named by the error message and retry the operation.
+invalid_argument.engine.branch_point: The two branches have no branch point, so one cannot be previewed or merged into the other. (err_…)
+  hint: Preview and merge work between a branch and its direct parent or child; `branch diff` compares any two branches. To get a branch you can merge back, use `branch fork <source> <name>`: `branch create` makes an unrelated root branch.
   ref: https://stratadb.org/e/invalid_argument.engine.branch_point
 ```
 
