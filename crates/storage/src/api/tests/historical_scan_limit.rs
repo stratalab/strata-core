@@ -476,22 +476,6 @@ fn limited_as_of_scan_below_the_retained_floor_still_raises() {
     assert_eq!(at_floor.len(), 1, "at-floor page still resolves");
 }
 
-/// How many merge-emitted rows a page with `limit` needs: every oracle entry up to and
-/// including the `limit`-th live one (tombstones are emitted but never fill a slot).
-#[cfg(feature = "perf-trace")]
-fn rows_needed_for_page(oracle: &[StorageReadRow], limit: usize) -> usize {
-    let mut live = 0;
-    for (index, row) in oracle.iter().enumerate() {
-        if !row.is_tombstone() {
-            live += 1;
-            if live == limit {
-                return index + 1;
-            }
-        }
-    }
-    oracle.len()
-}
-
 /// The work bound itself: a limited `as_of` page makes the storage merge emit only the rows the
 /// page needs, not the whole prefix. Before #3560 every row below was the full prefix.
 #[cfg(feature = "perf-trace")]
@@ -502,7 +486,10 @@ fn limited_as_of_scan_does_page_sized_merge_work() {
         let oracle = prefix_scan(&fixture.runtime, bound, None);
         assert!(oracle.len() > 250, "the prefix is large at {bound:?}");
         for limit in [1, 5, 20] {
-            let needed = rows_needed_for_page(&oracle, limit);
+            // A tombstone fills a slot as a live row does: the page is the first `limit` rows
+            // of the oracle, and the merge emits exactly those (#3974). None of them is
+            // TTL-expired at these bounds.
+            let needed = limit;
 
             let capture = perf_trace::begin_test_capture();
             let page = prefix_scan(&fixture.runtime, bound, Some(limit));
@@ -534,5 +521,74 @@ fn limited_as_of_scan_does_page_sized_merge_work() {
                 range_perf.scan_rows_visited()
             );
         }
+    }
+}
+
+/// A prefix whose first 290 keys are deleted: a run of tombstones ahead of ten live rows.
+fn tombstone_run_fixture() -> (StorageRuntime<'static>, CommitVersion) {
+    let mut runtime = StorageRuntime::open_ephemeral()
+        .expect("open ephemeral runtime")
+        .into_runtime();
+    commit(
+        &mut runtime,
+        (0..KEYS).map(|i| put(row_key(i), b"a", None)).collect(),
+        10,
+    );
+    maintain(&mut runtime, MaintenanceTask::Flush);
+    let deleted = commit(
+        &mut runtime,
+        (0..290).map(|i| delete(row_key(i))).collect(),
+        20,
+    )
+    .commit_version();
+    (runtime, deleted)
+}
+
+/// A page over a run of tombstones is the oracle's prefix, and pages concatenate to the oracle,
+/// on both the latest and the resolved-bound arm: counting a tombstone toward the walk's limit
+/// changes where the walk stops, never what a page holds (#3974).
+#[test]
+fn a_limited_scan_over_a_tombstone_run_is_the_oracle_prefix() {
+    let (runtime, deleted) = tombstone_run_fixture();
+    for bound in [ReadBound::Latest, ReadBound::AtVersion(deleted)] {
+        let oracle = prefix_scan(&runtime, bound, None);
+        assert_eq!(
+            oracle.len(),
+            KEYS,
+            "the oracle holds the tombstones and the live rows"
+        );
+        assert!(oracle[..290].iter().all(StorageReadRow::is_tombstone));
+        for limit in [1, 7, 289, 290, 291, 295] {
+            assert_eq!(
+                prefix_scan(&runtime, bound, Some(limit)),
+                &oracle[..limit],
+                "prefix page of {limit} at {bound:?}"
+            );
+        }
+        assert_eq!(
+            paged_range(&runtime, bound, 7),
+            oracle,
+            "pages at {bound:?}"
+        );
+    }
+}
+
+/// The work bound over a tombstone run: a page the run fills makes the merge emit that page,
+/// not the run. Before #3974 it emitted the whole run and the `limit`-th live row after it.
+#[cfg(feature = "perf-trace")]
+#[test]
+fn a_limited_scan_over_a_tombstone_run_emits_only_its_page() {
+    let (runtime, deleted) = tombstone_run_fixture();
+    for bound in [ReadBound::Latest, ReadBound::AtVersion(deleted)] {
+        let capture = perf_trace::begin_test_capture();
+        let page = range_page(&runtime, b"row-", bound, 7);
+        let perf = perf_trace::snapshot();
+        drop(capture);
+        assert_eq!(page.len(), 7);
+        assert_eq!(
+            perf.scan_rows_returned(),
+            7,
+            "rows the merge emitted at {bound:?}"
+        );
     }
 }

@@ -973,6 +973,14 @@ and neighbor pages joined them when they moved from materialize-and-slice to see
 cursor, seeking by "skip N rows", or requesting `limit` raw rows once and filtering after is
 the violation.
 
+The re-seek is linear only because storage stops where its page does. A raw scan with a
+`limit` returns the first `limit` rows the caller keeps, tombstones included
+(`map_scan_rows`), and its branch walk stops at that row: a tombstone counts toward the walk's
+limit, and only a row TTL-expired at the caller's frontier does not
+(`row_counts_toward_scan_limit`, `branch/read.rs`). When the walk read on to the `limit`-th
+*live* row, a loop paging a run of T tombstones re-walked the rest of the run on every call,
+about T²/limit rows, though it received the same rows (#3974).
+
 **Audit**: Verify every cursor-paginated read derives its seek key from the cursor and the
 key layout only — `bucket_seek_start(fixed_prefix, len, bound, inclusive)` in
 `persistence/scan_ordered.rs` and the `text_bucket_*` / `next_prefix` /
@@ -982,7 +990,15 @@ at `exclusive_after_key` of the last raw row and filters tombstones after the sc
 `tombstone_heavy_walk_fills_pages_with_live_rows` (`tests/engine_graph_cursor_contract.rs`),
 `kv_list_page_cursor_walk_and_tombstone_skip_cross_raw_page_boundary`
 (`tests/kv_pagination.rs`), and `both_direction_walk_crosses_legs_and_holds_at_version`
-(`tests/engine_graph_cursor_contract.rs`) for the same-cursor-at-every-`as_of` half.
+(`tests/engine_graph_cursor_contract.rs`) for the same-cursor-at-every-`as_of` half. For the
+storage walk: verify both merge loops in `branch/read.rs` stop on
+`row_counts_toward_scan_limit`, and that it counts exactly the rows
+`row_is_expired_at_selected_frontier` keeps
+(`a_row_counts_toward_the_scan_limit_exactly_when_the_scan_mapping_keeps_it`,
+`api/runtime/data.rs`). Tests: `a_limited_scan_stops_at_its_limit_th_row_tombstones_included`
+(`branch/tests/scan_runtime.rs`), `a_limited_scan_over_a_tombstone_run_is_the_oracle_prefix`
+and, under `perf-trace`, `a_limited_scan_over_a_tombstone_run_emits_only_its_page`
+(`api/tests/historical_scan_limit.rs`).
 
 ---
 

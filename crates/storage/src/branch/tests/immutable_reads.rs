@@ -871,13 +871,14 @@ fn branch_borrowed_range_scan_applies_visible_limit_like_read_view() {
         .expect("borrowed scan");
 
     assert_eq!(borrowed_rows, expected_rows);
+    // `limit-a` is expired at the frontier and fills no slot; the tombstone `limit-c` fills the
+    // second (#3974).
     assert_eq!(
         history_user_keys(&borrowed_rows),
         vec![
             b"limit-a".to_vec(),
             b"limit-b".to_vec(),
             b"limit-c".to_vec(),
-            b"limit-d".to_vec(),
         ]
     );
 }
@@ -1016,9 +1017,9 @@ fn expected_borrowed_visible_limit_rows(
     let mut limited = Vec::new();
     let mut visible_rows = 0usize;
     for row in rows {
-        let counts_for_limit = !row.row().is_tombstone()
-            && (row.row().expires_at() == Timestamp::EPOCH
-                || row.row().expires_at() > visible_limit_timestamp);
+        let counts_for_limit = row.row().is_tombstone()
+            || row.row().expires_at() == Timestamp::EPOCH
+            || row.row().expires_at() > visible_limit_timestamp;
         limited.push(row.clone());
         if counts_for_limit {
             visible_rows = visible_rows.saturating_add(1);
