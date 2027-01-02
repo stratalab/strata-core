@@ -208,7 +208,7 @@ strata init
 
 **MSRV 1.91, develop on 1.94.** 1.91 is the compatibility promise — CI verifies
 every PR builds the library and binary targets on it. Contributors build with
-the 1.94.1 pin in `rust-toolchain.toml` so lints and formatting are reproducible;
+the 1.94.1 pin in `rust-toolchain.toml` so lints and formatting are reproducible; <!-- not-this-release -->
 running the test suite may need it. Both numbers are intended (#3150).
 
 ## How it works
@@ -221,19 +221,19 @@ Deeper internals live in [`docs/architecture/`](docs/architecture/).
 
 ## Status
 
-Strata 1.2.2 is released. The on-disk format, error codes, and CLI surface documented here are stable contracts. The four distributions are not on one release train:
+Strata 1.2.8 is released. The on-disk format, error codes, and CLI surface documented here are stable contracts. The four distributions are not on one release train:
 
 | Surface | How you get it | Where it is |
 |---|---|---|
-| CLI (`strata`) | `curl … \| sh`, `brew install stratalab/tap/strata` | 1.2.2, released |
+| CLI (`strata`) | `curl … \| sh`, `brew install stratalab/tap/strata` | 1.2.8, released |
 | Python (`stratadb`) | `pip install stratadb` | on PyPI, its own train |
 | Rust (`stratadb`) | path dependency on this repo | **name claimed, API not yet published** — see below |
 | Node / TypeScript | — | not shipped |
 
 `cargo add stratadb` resolves, but only to a placeholder: the crates.io names
 [`stratadb`](https://crates.io/crates/stratadb), `stratadb-core`,
-`stratadb-storage` and `stratadb-engine` are claimed at `0.0.1` and carry
-documentation only. The Rust API itself lands in 1.3.0, when the in-tree crates
+`stratadb-storage` and `stratadb-engine` are claimed at `0.0.1` and carry <!-- not-this-release -->
+documentation only. The Rust API itself lands in 1.3.0, when the in-tree crates <!-- not-this-release -->
 stop being `publish = false`. Until then, use the CLI or the Python package.
 
 Nothing about a crates.io name is reserved by intent — a name belongs to
